@@ -293,12 +293,17 @@ fn parse_type_arg(input: &str) -> ParseResult<'_, TypeArg> {
 }
 
 fn parse_function_type(input: &str) -> ParseResult<'_, Type> {
-    if let Ok((after_params, params)) = delimited(
+    let parenthesized = delimited(
         expect_token(Token::LParen),
         separated_list0(expect_token(Token::Comma), parse_type),
         expect_token(Token::RParen),
-    )(input)
-    {
+    )(input);
+    // A confirmed failure inside the parentheses (for example a stale `Unit`)
+    // must reach the user instead of being retried as a plain type atom.
+    if let Err(err @ nom::Err::Failure(_)) = parenthesized {
+        return Err(err);
+    }
+    if let Ok((after_params, params)) = parenthesized {
         if let Ok((after_arrow, _)) = expect_token::<'_>(Token::ThinArrow)(after_params) {
             let (input, return_type) = parse_type(after_arrow)?;
             return Ok((input, Type::Function(params, Box::new(return_type))));
@@ -565,12 +570,18 @@ fn block_expr_body(input: &str) -> ParseResult<'_, BlockExpr> {
         }
 
         // Try to parse an assignment
-        if let Ok((after_assign, assign_stmt)) = assignment_stmt(remaining) {
-            statements.push(assign_stmt);
-            // A semicolon explicitly terminates an otherwise extendable value.
-            let (after_semi, _) = opt(expect_token(Token::Semicolon))(after_assign)?;
-            remaining = after_semi;
-            continue;
+        match assignment_stmt(remaining) {
+            Ok((after_assign, assign_stmt)) => {
+                statements.push(assign_stmt);
+                // A semicolon explicitly terminates an otherwise extendable value.
+                let (after_semi, _) = opt(expect_token(Token::Semicolon))(after_assign)?;
+                remaining = after_semi;
+                continue;
+            }
+            // Past `name =` the statement is an assignment, so a confirmed
+            // failure in its right side belongs to the user.
+            Err(err @ nom::Err::Failure(_)) => return Err(err),
+            Err(_) => {}
         }
 
         // Ordinary whitespace, including newlines, never terminates an
@@ -1084,17 +1095,25 @@ fn with_expr(input: &str) -> ParseResult<'_, Expr> {
     let (input, context_name) = ident(input)?;
 
     // Prefer `with Context { bindings } { body }` when a second block follows.
-    if let Ok((after_bindings, bindings)) = context_bindings_block(input) {
-        if let Ok((after_body, body)) = block_expr(after_bindings) {
-            return Ok((
-                after_body,
-                Expr::new(ExprKind::With(WithExpr {
-                    context_name,
-                    bindings,
-                    body,
-                })),
-            ));
-        }
+    // A confirmed failure (`nom::Err::Failure`) in the bindings or in the body
+    // is a user-facing syntax error and must not be retried as another form.
+    match context_bindings_block(input) {
+        Ok((after_bindings, bindings)) => match block_expr(after_bindings) {
+            Ok((after_body, body)) => {
+                return Ok((
+                    after_body,
+                    Expr::new(ExprKind::With(WithExpr {
+                        context_name,
+                        bindings,
+                        body,
+                    })),
+                ));
+            }
+            Err(err @ nom::Err::Failure(_)) => return Err(err),
+            Err(_) => {}
+        },
+        Err(err @ nom::Err::Failure(_)) => return Err(err),
+        Err(_) => {}
     }
 
     // Fall back to the existing `with Context { body }` form. If another block
@@ -1694,7 +1713,29 @@ fn pipe_stage<'a>(input: &'a str, op: PipeOp, object: &Expr) -> ParseResult<'a, 
         }
     }
 
+    let target_start = input;
     let (input, target) = pipe_target(input)?;
+    // A verb followed by an argument list on the same line is the traditional
+    // call syntax; without this check the `(...)` would parse as a separate
+    // expression after the pipe.
+    let verb_name = match &target {
+        PipeTarget::Ident(name) => Some(name.as_str()),
+        PipeTarget::Expr(expr) => match &expr.kind {
+            ExprKind::Ident(name) => Some(name.as_str()),
+            ExprKind::FieldAccess(_, _) | ExprKind::VariantRef(_) => Some(""),
+            _ => None,
+        },
+    };
+    if let Some(name) = verb_name {
+        if !has_newline_before_next_token(input)
+            && matches!(lex_token(input), Ok((_, Token::LParen | Token::Unit)))
+        {
+            if name == "Ok" || name == "Err" {
+                return user_syntax_failure(target_start, STALE_RESULT_VALUE_ERROR);
+            }
+            return user_syntax_failure(target_start, TRADITIONAL_CALL_ERROR);
+        }
+    }
     Ok((
         input,
         Expr::new(ExprKind::Pipe(PipeExpr {

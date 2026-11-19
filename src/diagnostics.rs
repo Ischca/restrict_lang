@@ -1450,4 +1450,96 @@ fun make_quote: () -> Quote = {
             );
         }
     }
+
+    fn assert_traditional_call_at(source: &str, line: usize, column: usize) {
+        let (found_line, found_column, message) = parse_failure_position(source);
+        assert!(message.contains("traditional calls like"), "{message}");
+        assert_eq!((found_line, found_column), (line, column), "{message}");
+    }
+
+    const CONTEXT_PRELUDE: &str = "context C { x: Int32 }\nfun g: (a: Int32) -> Int32 = { a }\n";
+
+    #[test]
+    fn with_body_keeps_the_traditional_call_error() {
+        let source = format!(
+            "{CONTEXT_PRELUDE}export fun main: () -> Int32 = {{\n    with C {{ x: 1 }} {{\n        val s = g(1)\n        s\n    }}\n}}\n"
+        );
+        assert_traditional_call_at(&source, 5, 17);
+    }
+
+    #[test]
+    fn with_body_keeps_other_confirmed_errors() {
+        let cases = [
+            ("val s = xs[0 1]", "index"),
+            ("val s = o ?? |> abs", "`??` needs a fallback value"),
+            ("let y = 1", "let"),
+        ];
+        for (body, expected) in cases {
+            let source = format!(
+                "{CONTEXT_PRELUDE}export fun main: () -> Int32 = {{\n    with C {{ x: 1 }} {{\n        {body}\n        1\n    }}\n}}\n"
+            );
+            let (line, _, message) = parse_failure_position(&source);
+            assert_eq!(line, 5, "{body}: {message}");
+            assert!(message.contains(expected), "{body}: {message}");
+        }
+    }
+
+    #[test]
+    fn with_binding_initializer_keeps_the_traditional_call_error() {
+        let source = format!(
+            "{CONTEXT_PRELUDE}export fun main: () -> Int32 = {{\n    with C {{ x: g(1) }} {{\n        1\n    }}\n}}\n"
+        );
+        assert_traditional_call_at(&source, 4, 17);
+    }
+
+    #[test]
+    fn assignment_right_side_keeps_the_traditional_call_error() {
+        let source = "fun f: (n: Int32) -> Int32 = { n }\nexport fun main: () -> Int32 = {\n    mut val a = 0\n    a = f(1)\n    a\n}\n";
+        assert_traditional_call_at(source, 4, 9);
+    }
+
+    #[test]
+    fn assignment_in_while_body_keeps_the_traditional_call_error() {
+        let source = "fun g: (n: Int32) -> Int32 = { n }\nexport fun main: () -> Int32 = {\n    mut val i = 0\n    (i < 2) while { i = g(i) }\n    i\n}\n";
+        assert_traditional_call_at(source, 4, 25);
+    }
+
+    #[test]
+    fn pipe_target_with_traditional_call_is_a_located_error() {
+        let source =
+            "fun f: (n: Int32) -> Int32 = {\n    n + 1\n}\n\nexport fun main: () -> Int32 = {\n    1 |> f(1)\n}\n";
+        assert_traditional_call_at(source, 6, 10);
+    }
+
+    #[test]
+    fn pipe_target_with_empty_call_is_a_located_error() {
+        let source =
+            "fun f: () -> Int32 = {\n    1\n}\n\nexport fun main: () -> Int32 = {\n    1 |> f()\n}\n";
+        assert_traditional_call_at(source, 6, 10);
+    }
+
+    #[test]
+    fn pipe_followed_by_a_new_line_statement_still_parses() {
+        let source = "fun f: (n: Int32) -> Int32 = {\n    n + 1\n}\n\nfun g: (a: Int32, b: Int32) -> Int32 = {\n    a + b\n}\n\nexport fun main: () -> Int32 = {\n    val x = 1 |> f\n    (x, 2) g\n}\n";
+        let (rest, _) = parse_program(source).expect("should parse");
+        assert!(rest.trim().is_empty(), "{rest:?}");
+    }
+
+    #[test]
+    fn pipe_scoped_verb_clause_still_parses() {
+        let source = "export fun main: () -> Int32 = {\n    val xs = [1, 2] |> map { it + 1 }\n    xs[0]\n}\n";
+        let (rest, _) = parse_program(source).expect("should parse");
+        assert!(rest.trim().is_empty(), "{rest:?}");
+    }
+
+    #[test]
+    fn stale_unit_inside_a_parenthesized_type_is_located() {
+        for ty in ["(Unit) -> Int32", "(Int32, Unit) -> Int32"] {
+            let source = format!("fun f: (g: {ty}) -> Int32 = {{ 1 }}\n");
+            let (line, column, message) = parse_failure_position(&source);
+            assert!(message.contains("stale syntax `Unit`"), "{ty}: {message}");
+            assert_eq!(line, 1, "{ty}: {message}");
+            assert_eq!(column, 13 + ty.find("Unit").unwrap() - 1, "{ty}: {message}");
+        }
+    }
 }

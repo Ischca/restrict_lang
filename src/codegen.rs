@@ -10570,6 +10570,12 @@ impl WasmCodeGen {
     fn variant_payload_wasm_type(&self, ty: Option<&Type>) -> Result<WasmType, CodeGenError> {
         match ty {
             Some(ty) => self.convert_type(ty),
+            // KNOWN LIMITATION: the payload type is unknown when the scrutinee
+            // has no source type, for example the `Err` side of an unannotated
+            // `val result = (1) Result::Ok`. Pointer payloads (lists, strings,
+            // records) are correct as i32, but an `Int64` or `Float64` payload
+            // ends up with an invalid i32 ABI. Resolving it needs the payload
+            // type from the match arms, which codegen does not infer yet.
             None => Ok(WasmType::I32),
         }
     }
@@ -11650,13 +11656,9 @@ impl WasmCodeGen {
                 }
                 self.infer_ident_source_type_from_expr_usage(name, &unary.expr)
             }
-            ExprKind::Cast(cast) => {
-                if Self::expr_is_ident(&cast.expr, name) {
-                    Some(cast.target.clone())
-                } else {
-                    self.infer_ident_source_type_from_expr_usage(name, &cast.expr)
-                }
-            }
+            // `x as T` says nothing about the type of `x`: the cast converts
+            // from whatever `x` is to `T`.
+            ExprKind::Cast(cast) => self.infer_ident_source_type_from_expr_usage(name, &cast.expr),
             ExprKind::Call(call) => self
                 .expected_source_for_ident_in_expr(name, expr, None)
                 .or_else(|| {
@@ -17485,8 +17487,20 @@ impl WasmCodeGen {
                         "missing Wasm ABI metadata for local '{}'",
                         name
                     )))
-                } else {
+                } else if self.functions.contains_key(name)
+                    || self.function_source_sigs.contains_key(name)
+                    || self.lookup_generic_function_alias(name).is_some()
+                    || self.lookup_deferred_lambda_alias(name).is_some()
+                    || matches!(name.as_str(), "identity" | "map" | "filter" | "fold")
+                {
+                    // A function used as a value is a table index. The
+                    // generic prelude functions are not in `functions`.
                     Ok(WasmType::I32)
+                } else {
+                    Err(CodeGenError::CannotInferType(format!(
+                        "cannot determine the type of '{}'",
+                        name
+                    )))
                 }
             }
             ExprKind::FieldAccess(object, field) => self.infer_field_access_type(object, field),
@@ -17534,7 +17548,13 @@ impl WasmCodeGen {
                         return Ok(sig.result.unwrap_or(WasmType::I32));
                     }
                 }
-                Ok(WasmType::I32)
+                if matches!(call.function.kind, ExprKind::VariantRef(_)) {
+                    // A variant constructor yields a pointer to the variant.
+                    return Ok(WasmType::I32);
+                }
+                Err(CodeGenError::CannotInferType(
+                    "cannot determine the result type of this call".to_string(),
+                ))
             }
             ExprKind::Pipe(pipe) => match &pipe.target {
                 PipeTarget::Ident(name) => {
@@ -17545,7 +17565,10 @@ impl WasmCodeGen {
                     if let Some(sig) = self.functions.get(name) {
                         Ok(sig.result.unwrap_or(WasmType::I32))
                     } else {
-                        self.infer_expr_type(&pipe.expr)
+                        Err(CodeGenError::CannotInferType(format!(
+                            "cannot determine the result type of piping into '{}'",
+                            name
+                        )))
                     }
                 }
                 PipeTarget::Expr(target) => {
@@ -17558,10 +17581,34 @@ impl WasmCodeGen {
                             return Ok(sig.result.unwrap_or(WasmType::I32));
                         }
                     }
-                    Ok(WasmType::I32)
+                    Err(CodeGenError::CannotInferType(
+                        "cannot determine the result type of this pipe".to_string(),
+                    ))
                 }
             },
-            _ => Ok(WasmType::I32), // Pointers, records, strings, lists, and unit use i32 ABI.
+            ExprKind::WithLifetime(with_lifetime) => self.infer_block_result_type(&with_lifetime.body),
+            ExprKind::Await(_) | ExprKind::Spawn(_) => Err(CodeGenError::UnsupportedFeature(
+                "async await/spawn operations are experimental and outside the v0.0.1 codegen surface"
+                    .to_string(),
+            )),
+            // Every remaining form is a pointer (strings, records, lists, ranges,
+            // arrays, closures, variants), a character, a unit, or never
+            // produces a value, so it uses the i32 ABI.
+            ExprKind::StringLit(_)
+            | ExprKind::CharLit(_)
+            | ExprKind::VariantRef(_)
+            | ExprKind::RecordLit(_)
+            | ExprKind::Clone(_)
+            | ExprKind::Freeze(_)
+            | ExprKind::PrototypeClone(_)
+            | ExprKind::ListLit(_)
+            | ExprKind::RangeLit(_)
+            | ExprKind::ArrayLit(_)
+            | ExprKind::Lambda(_)
+            | ExprKind::While(_)
+            | ExprKind::Break
+            | ExprKind::Continue
+            | ExprKind::Return(_) => Ok(WasmType::I32),
         }
     }
 
@@ -18046,13 +18093,11 @@ impl WasmCodeGen {
                 if name == "List" || name == "Option" || name == "Range" =>
             {
                 let item_ty = params.first()?.clone();
-                let mapped_ty = self
-                    .infer_callable_return_source_type_with_bindings(
-                        mapper_expr,
-                        std::slice::from_ref(&item_ty),
-                        bindings,
-                    )
-                    .unwrap_or(item_ty);
+                let mapped_ty = self.infer_callable_return_source_type_with_bindings(
+                    mapper_expr,
+                    std::slice::from_ref(&item_ty),
+                    bindings,
+                )?;
                 let out_container = if name == "Range" {
                     "List".to_string()
                 } else {
@@ -18620,11 +18665,29 @@ impl WasmCodeGen {
                                 })
                             }
                         } else {
-                            None
+                            // Immediate application of a callable expression,
+                            // such as `value |> (|item| ...)`.
+                            self.infer_callable_return_source_type_with_bindings(
+                                target,
+                                std::slice::from_ref(&arg_ty),
+                                bindings,
+                            )
                         }
                     }
                 }
             }
+            ExprKind::FieldAccess(object, field) => {
+                let object_ty = self.infer_expr_source_type_with_bindings(object, bindings)?;
+                self.instantiated_record_field_type(&object_ty, field)
+            }
+            ExprKind::ListLit(items) => items
+                .first()
+                .and_then(|first| self.infer_expr_source_type_with_bindings(first, bindings))
+                .map(|ty| Type::Generic("List".to_string(), vec![ty])),
+            ExprKind::ArrayLit(items) => items
+                .first()
+                .and_then(|first| self.infer_expr_source_type_with_bindings(first, bindings))
+                .map(|ty| Type::Generic("Array".to_string(), vec![ty])),
             ExprKind::Then(then) => self.infer_then_source_type_with_bindings(then, bindings),
             ExprKind::Match(match_expr) => {
                 self.infer_match_source_type_with_bindings(match_expr, bindings)
@@ -19016,6 +19079,14 @@ impl WasmCodeGen {
     }
 
     fn infer_block_result_type(&self, block: &BlockExpr) -> Result<WasmType, CodeGenError> {
+        // The block's own `val` bindings are not in scope while only inferring,
+        // so the Wasm-level inference below would not know their type. The
+        // source-level inference adds them statement by statement, so it
+        // decides first.
+        if let Some(source_ty) = self.infer_block_source_type(block) {
+            return self.convert_type(&source_ty);
+        }
+
         if let Some(expr) = &block.expr {
             return self.infer_expr_type(expr);
         }
@@ -19070,7 +19141,10 @@ impl WasmCodeGen {
             }
         }
 
-        Ok(WasmType::I32)
+        Err(CodeGenError::CannotInferType(format!(
+            "cannot determine the type of field '{}'",
+            field
+        )))
     }
 
     fn infer_binary_expr_type(&self, binary: &BinaryExpr) -> Result<WasmType, CodeGenError> {
@@ -21107,11 +21181,14 @@ impl WasmCodeGen {
             }
             Pattern::ListCons(head, tail) => {
                 let element_source_ty = self.list_element_source_type(source_ty);
-                let element_wasm_ty = element_source_ty
-                    .as_ref()
-                    .map(|ty| self.convert_type(ty))
-                    .transpose()?
-                    .unwrap_or(fallback_wasm_ty);
+                let element_wasm_ty = match element_source_ty.as_ref() {
+                    Some(ty) => self.convert_type(ty)?,
+                    None => {
+                        return Err(CodeGenError::CannotInferType(
+                            "cannot determine the element type of this list pattern".to_string(),
+                        ))
+                    }
+                };
                 self.collect_pattern_binding_types(
                     head,
                     element_source_ty.as_ref(),
@@ -21122,11 +21199,14 @@ impl WasmCodeGen {
             }
             Pattern::ListExact(patterns) => {
                 let element_source_ty = self.list_element_source_type(source_ty);
-                let element_wasm_ty = element_source_ty
-                    .as_ref()
-                    .map(|ty| self.convert_type(ty))
-                    .transpose()?
-                    .unwrap_or(fallback_wasm_ty);
+                let element_wasm_ty = match element_source_ty.as_ref() {
+                    Some(ty) => self.convert_type(ty)?,
+                    None => {
+                        return Err(CodeGenError::CannotInferType(
+                            "cannot determine the element type of this list pattern".to_string(),
+                        ))
+                    }
+                };
                 for pattern in patterns {
                     self.collect_pattern_binding_types(
                         pattern,
@@ -21994,6 +22074,9 @@ impl WasmCodeGen {
         }
 
         let Some(first) = items.first() else {
+            // An empty literal stores no elements, so its element ABI only
+            // reaches the emitted code as the array header's element-size
+            // word, which the runtime does not read.
             return Ok(WasmType::I32);
         };
 
@@ -22147,7 +22230,9 @@ impl WasmCodeGen {
         }
         match match_expr.arms.first() {
             Some(arm) => self.infer_block_result_type(&arm.body),
-            None => Ok(WasmType::I32),
+            None => Err(CodeGenError::CannotInferType(
+                "cannot determine the result type of a match with no arms".to_string(),
+            )),
         }
     }
 

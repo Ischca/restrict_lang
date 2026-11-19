@@ -157,7 +157,12 @@ index_suffix        = "[" lexeme_gap expression lexeme_gap "]" ;
                          and further indexes: grid[i][j], rec.items[0], xs[i].name.
                          container[index] is sugar for a call of the get function of the
                          container type: List -> list_get, Array -> array_get,
-                         StringMap -> smap_get, IntMap -> imap_get *)
+                         StringMap -> smap_get, IntMap -> imap_get. The get function is
+                         resolved among functions only: a local, parameter, or binder of
+                         the same name does not hide it.
+                         The preceding expression may be a parenthesized single expression:
+                         `(xs)[1]` indexes xs. An argument tuple `(a, b)[0]` is a syntax
+                         error; `(xs) [1]` (with a space) is not an index. *)
 
 field_access        = "." identifier ;
 clone_suffix        = "." "clone" [ record_literal ] [ "freeze" ] ;

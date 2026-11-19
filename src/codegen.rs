@@ -14547,7 +14547,7 @@ impl WasmCodeGen {
 
     fn generate_call_expr(&mut self, call: &CallExpr) -> Result<(), CodeGenError> {
         if let Some(lowered) = self.lower_index_call(call, None)? {
-            return self.generate_call_expr(&lowered);
+            return self.generate_index_getter_call(&lowered, None);
         }
 
         if let ExprKind::VariantRef(path) = &call.function.kind {
@@ -15065,11 +15065,7 @@ impl WasmCodeGen {
     ) -> Result<(), CodeGenError> {
         if let ExprKind::Call(call) = &expr.kind {
             if let Some(lowered) = self.lower_index_call(call, None)? {
-                let lowered_expr = Expr {
-                    id: expr.id,
-                    kind: ExprKind::Call(lowered),
-                };
-                return self.generate_expr_with_expected_source(&lowered_expr, expected_source);
+                return self.generate_index_getter_call(&lowered, Some(expected_source));
             }
         }
 
@@ -16030,6 +16026,71 @@ impl WasmCodeGen {
                 }
             })
             .collect()
+    }
+
+    /// Generate the call of an index get function produced by
+    /// [`Self::lower_index_call`].
+    ///
+    /// The get function is a declared function, resolved in the function
+    /// namespace only. A local binding, parameter, lambda parameter, or pattern
+    /// binder with the same name neither hides it nor is called in its place,
+    /// so the call does not go through the general callee resolution.
+    fn generate_index_getter_call(
+        &mut self,
+        call: &CallExpr,
+        expected_source: Option<&Type>,
+    ) -> Result<(), CodeGenError> {
+        let ExprKind::Ident(getter) = &call.function.kind else {
+            return Err(CodeGenError::InvalidCheckedIr(
+                "an index get call must name its function".to_string(),
+            ));
+        };
+        if !self.functions.contains_key(getter) {
+            return Err(CodeGenError::UndefinedFunction(getter.clone()));
+        }
+        let target_name = match expected_source {
+            Some(expected) => self.resolve_named_function_call_target_with_expected(
+                getter,
+                &call.args,
+                Some(expected),
+            )?,
+            None => self.resolve_named_function_call_target(getter, &call.args)?,
+        };
+        let source_params = match expected_source {
+            Some(expected) => self.concrete_source_params_for_call_target_with_expected(
+                &target_name,
+                &call.args,
+                Some(expected),
+            ),
+            None => self.concrete_source_params_for_call_target(&target_name, &call.args),
+        };
+        match source_params {
+            Some(source_params) => {
+                self.generate_call_args_with_source_params(&call.args, &source_params)?
+            }
+            None => self.generate_call_args_for_target(&call.args, &target_name)?,
+        }
+        self.output
+            .push_str(&format!("    call ${}\n", target_name));
+        Ok(())
+    }
+
+    /// The result type of an index get call, from the declared function only.
+    fn infer_index_getter_source_type(
+        &self,
+        call: &CallExpr,
+        bindings: Option<&HashMap<String, Type>>,
+    ) -> Option<Type> {
+        let ExprKind::Ident(getter) = &call.function.kind else {
+            return None;
+        };
+        let args = call.args.iter().map(|arg| arg.as_ref()).collect::<Vec<_>>();
+        let empty = HashMap::new();
+        self.infer_declared_function_call_source_type_with_bindings(
+            getter,
+            &args,
+            bindings.unwrap_or(&empty),
+        )
     }
 
     /// Lower `container[index]` to a call of the get function of the container
@@ -17446,9 +17507,24 @@ impl WasmCodeGen {
             }
             ExprKind::Call(call) => {
                 if let Some(lowered) = self.lower_index_call(call, None)? {
-                    return self.infer_expr_type(&Expr {
-                        id: expr.id,
-                        kind: ExprKind::Call(lowered),
+                    if let Some(source_ty) = self.infer_index_getter_source_type(&lowered, None) {
+                        return self.convert_type(&source_ty);
+                    }
+                    // The get function is known here, so its declared result
+                    // decides the type. Never guess one for an index access.
+                    let ExprKind::Ident(name) = &lowered.function.kind else {
+                        return Err(CodeGenError::InvalidCheckedIr(
+                            "an index get call must name its function".to_string(),
+                        ));
+                    };
+                    let sig = self
+                        .functions
+                        .get(name)
+                        .ok_or_else(|| CodeGenError::UndefinedFunction(name.clone()))?;
+                    return sig.result.ok_or_else(|| {
+                        CodeGenError::CannotInferType(format!(
+                            "the index get function '{name}' has no result type"
+                        ))
                     });
                 }
 
@@ -17596,10 +17672,7 @@ impl WasmCodeGen {
             }
             ExprKind::Call(call) => {
                 if let Ok(Some(lowered)) = self.lower_index_call(call, None) {
-                    return self.infer_expr_source_type(&Expr {
-                        id: expr.id,
-                        kind: ExprKind::Call(lowered),
-                    });
+                    return self.infer_index_getter_source_type(&lowered, None);
                 }
 
                 if let ExprKind::VariantRef(path) = &call.function.kind {
@@ -17876,6 +17949,19 @@ impl WasmCodeGen {
             _ => {}
         }
 
+        self.infer_declared_function_call_source_type_with_bindings(name, args, bindings)
+    }
+
+    /// The result type of a call of the declared function `name`.
+    ///
+    /// `name` is looked up among declared functions only: local bindings and
+    /// aliases are not consulted.
+    fn infer_declared_function_call_source_type_with_bindings(
+        &self,
+        name: &str,
+        args: &[&Expr],
+        bindings: &HashMap<String, Type>,
+    ) -> Option<Type> {
         let sig = self.function_source_sigs.get(name)?;
         let result = sig.result.as_ref()?;
 
@@ -18310,13 +18396,7 @@ impl WasmCodeGen {
             }
             ExprKind::Call(call) => {
                 if let Ok(Some(lowered)) = self.lower_index_call(call, Some(bindings)) {
-                    return self.infer_expr_source_type_with_bindings(
-                        &Expr {
-                            id: expr.id,
-                            kind: ExprKind::Call(lowered),
-                        },
-                        bindings,
-                    );
+                    return self.infer_index_getter_source_type(&lowered, Some(bindings));
                 }
 
                 if let ExprKind::VariantRef(path) = &call.function.kind {

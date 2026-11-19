@@ -291,7 +291,10 @@ fn format_lex_unparsed_input(source: &str, remaining: &str) -> String {
 }
 
 fn format_parse_unparsed_input(source: &str, remaining: &str) -> String {
-    format_parse_error(source, nom_error_at(remaining))
+    format_parse_error(
+        source,
+        nom_error_at(remaining).map(crate::parser::ParseFailure::from),
+    )
 }
 
 fn nom_error_at(input: &str) -> nom::Err<nom::error::Error<&str>> {

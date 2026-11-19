@@ -809,3 +809,187 @@ export fun run_weights: () -> Float64 = {
     assert_eq!(call_export_i32(source, "run_ids"), 6);
     assert_eq!(call_export::<f64>(source, "run_weights"), 1.5);
 }
+
+#[test]
+fn index_access_on_a_parenthesized_expression_in_wasm() {
+    let source = r#"
+fun mk: (n: Int32) -> List<Int32> = {
+    [n, n + 1, n + 2]
+}
+
+fun double: (n: Int32) -> Int32 = {
+    n * 2
+}
+
+record Item {
+    name: Int32
+}
+
+export fun run_value: () -> Int32 = {
+    val xs = [4, 5, 6]
+    val e = (xs)[1]
+    e
+}
+
+export fun run_call: () -> Int32 = {
+    (1 mk)[1]
+}
+
+export fun run_literal: () -> Int32 = {
+    ([4, 5, 6])[2]
+}
+
+export fun run_expression: () -> Int32 = {
+    mut val xs = [10, 20]
+    (xs)[1] + (xs)[0]
+}
+
+export fun run_chain_index: () -> Int32 = {
+    val grid = [[1, 2], [3, 4]]
+    (grid)[1][0]
+}
+
+export fun run_chain_field: () -> Int32 = {
+    val items = [Item { name: 7 }, Item { name: 9 }]
+    (items)[1].name
+}
+
+export fun run_chain_osv: () -> Int32 = {
+    val xs = [4, 5]
+    (xs)[1] double
+}
+
+export fun run_chain_pipe: () -> Int32 = {
+    val xs = [4, 5]
+    (xs)[0] |> double
+}
+
+export fun run_chain_fallback: () -> Int32 = {
+    val xs = [1 Option::Some, () Option::None]
+    (xs)[1] ?? 3
+}
+"#;
+    assert_eq!(call_export_i32(source, "run_value"), 5);
+    assert_eq!(call_export_i32(source, "run_call"), 2);
+    assert_eq!(call_export_i32(source, "run_literal"), 6);
+    assert_eq!(call_export_i32(source, "run_expression"), 30);
+    assert_eq!(call_export_i32(source, "run_chain_index"), 3);
+    assert_eq!(call_export_i32(source, "run_chain_field"), 9);
+    assert_eq!(call_export_i32(source, "run_chain_osv"), 10);
+    assert_eq!(call_export_i32(source, "run_chain_pipe"), 8);
+    assert_eq!(call_export_i32(source, "run_chain_fallback"), 3);
+}
+
+#[test]
+fn index_access_on_a_parenthesized_list_of_options_takes_fallbacks_in_wasm() {
+    let source = r#"
+fun lookup: (n: Int32) -> Option<Int32> = {
+    (n > 0) then { n Option::Some } else { Option::None }
+}
+
+export fun run_fallback: () -> Int32 = {
+    mut val opts = [1 lookup, 0 lookup]
+    ((opts)[0] ?? 7) + ((opts)[1] ?? 7)
+}
+"#;
+    assert_eq!(call_export_i32(source, "run_fallback"), 8);
+}
+
+#[test]
+fn index_access_on_an_argument_tuple_is_a_located_syntax_error() {
+    let source = "export fun run: () -> Int32 = {\n    val a = (1, 2)[0]\n    a\n}\n";
+    let err = parse_program(source).expect_err("an argument tuple is not a value");
+    let message = restrict_lang::diagnostics::format_parse_error(source, err);
+    assert!(
+        message.contains("an argument tuple such as `(a, b)` is not a value and cannot be indexed"),
+        "{message}"
+    );
+    assert!(message.contains("at line 2, column 19"), "{message}");
+}
+
+#[test]
+fn index_access_ignores_a_parameter_named_like_the_get_function_in_wasm() {
+    let source = r#"
+fun f: (list_get: (List<Int32>, Int32) -> Int32, xs: List<Int32>) -> Int32 = {
+    xs[1]
+}
+
+fun fake: (xs: List<Int32>, i: Int32) -> Int32 = {
+    99
+}
+
+fun g: (array_get: Int32) -> Int32 = {
+    with Arena {
+        val ys: Array<Int32, 3> = [10, 20, 30]
+        ys[2] + array_get
+    }
+}
+
+export fun run_list: () -> Int32 = {
+    (fake, [7, 8]) f
+}
+
+export fun run_array: () -> Int32 = {
+    5 g
+}
+"#;
+    assert_eq!(call_export_i32(source, "run_list"), 8);
+    assert_eq!(call_export_i32(source, "run_array"), 35);
+}
+
+#[test]
+fn index_access_ignores_a_local_value_named_like_the_get_function_in_wasm() {
+    let source = r#"
+export fun run_list: () -> Int32 = {
+    val list_get = 5
+    mut val xs = [7, 8]
+    xs[1] + list_get
+}
+
+export fun run_array: () -> Int32 = {
+    with Arena {
+        val array_get = 4
+        val ys: Array<Int32, 3> = [10, 20, 30]
+        ys[0] + array_get
+    }
+}
+
+export fun run_index_uses_the_local: () -> Int32 = {
+    val list_get = 1
+    mut val xs = [7, 8]
+    xs[list_get]
+}
+
+export fun run_local_function: () -> Int32 = {
+    val list_get = { |xs: List<Int32>, i: Int32| 100 }
+    mut val ys = [7, 8]
+    ys[0]
+}
+"#;
+    assert_eq!(call_export_i32(source, "run_list"), 13);
+    assert_eq!(call_export_i32(source, "run_array"), 14);
+    assert_eq!(call_export_i32(source, "run_index_uses_the_local"), 8);
+    assert_eq!(call_export_i32(source, "run_local_function"), 7);
+}
+
+#[test]
+fn index_access_ignores_lambda_and_pattern_binders_named_like_the_get_function_in_wasm() {
+    let source = r#"
+export fun run_lambda: () -> Int32 = {
+    mut val xs = [7, 8]
+    val add = { |list_get: Int32| xs[1] + list_get }
+    5 add
+}
+
+export fun run_match: () -> Int32 = {
+    mut val xs = [7, 8]
+    val found = 5 Option::Some
+    found match {
+        Some(list_get) => { xs[1] + list_get }
+        None => { 0 }
+    }
+}
+"#;
+    assert_eq!(call_export_i32(source, "run_lambda"), 13);
+    assert_eq!(call_export_i32(source, "run_match"), 13);
+}

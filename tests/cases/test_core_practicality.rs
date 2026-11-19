@@ -877,6 +877,50 @@ fn index_rejects_an_index_of_the_wrong_type() {
 }
 
 #[test]
+fn index_resolves_its_get_function_among_functions_only() {
+    // A local, parameter, lambda parameter, or pattern binder named like the
+    // get function neither hides it nor is called in its place.
+    let source = r#"
+record StringMap<V> {
+    keys: List<String>,
+    values: List<V>
+}
+
+record IntMap<V> {
+    keys: List<Int32>,
+    values: List<V>
+}
+
+fun smap_get: <V>(m: StringMap<V>, key: String) -> Option<V> = {
+    () Option::None
+}
+
+fun imap_get: <V>(m: IntMap<V>, key: Int32) -> Option<V> = {
+    () Option::None
+}
+
+fun with_params: (list_get: Int32, array_get: Int32, smap_get: Int32, imap_get: Int32) -> Int32 = {
+    val xs = [1, 2, 3]
+    val sm: StringMap<Int32> = StringMap { keys: [], values: [] }
+    val im: IntMap<Int32> = IntMap { keys: [], values: [] }
+    mut val ys = [4, 5]
+    xs[0] + list_get + array_get + (sm["k"] ?? smap_get) + (im[1] ?? imap_get) + ys[1]
+}
+
+export fun probe: () -> Int32 = {
+    val add = { |list_get: Int32| [1, 2][1] + list_get }
+    val found = 1 Option::Some
+    val scoped = found match {
+        Some(list_get) => { [3, 4][0] + list_get }
+        None => { 0 }
+    }
+    (1, 2, 3, 4) with_params + (5 add) + scoped
+}
+"#;
+    check_source(source).expect("index get functions are not shadowed by values");
+}
+
+#[test]
 fn index_accepts_a_map_whose_get_function_is_a_user_definition() {
     // `m[k]` is the call `(m, k) smap_get`, so any `smap_get` in scope serves.
     let source = r#"

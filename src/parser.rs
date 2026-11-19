@@ -24,17 +24,79 @@
 //! ```
 
 use crate::ast::*;
-use crate::lexer::{lex_token, skip, Token};
+use crate::lexer::Token;
 use nom::{
     branch::alt,
     combinator::{cut, map, opt, value},
+    error::ErrorKind,
     multi::{many0, many1, separated_list0, separated_list1},
     sequence::{delimited, preceded, tuple},
     IResult,
 };
 
+/// The error type of every parser function.
+///
+/// It has the shape of `nom::error::Error` (`input` is the remaining source
+/// where parsing stopped, `code` the failed combinator) and adds the message
+/// of a Restrict-specific syntax error. `input` of such a failure is the
+/// remaining source at the point the parser actually failed, so a diagnostic
+/// reads the position from it instead of searching the source for the message.
+///
+/// A failure whose `message` is set but whose `located` flag is `false` was
+/// raised by a site that does not hold its own position yet; the diagnostic
+/// layer still searches the source for those (see
+/// [`user_syntax_failure_unlocated`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParseFailure<'a> {
+    pub input: &'a str,
+    pub code: ErrorKind,
+    pub message: Option<&'static str>,
+    pub located: bool,
+}
+
+impl<'a> ParseFailure<'a> {
+    pub fn new(input: &'a str, code: ErrorKind) -> Self {
+        ParseFailure {
+            input,
+            code,
+            message: None,
+            located: false,
+        }
+    }
+}
+
+impl<'a> nom::error::ParseError<&'a str> for ParseFailure<'a> {
+    fn from_error_kind(input: &'a str, kind: ErrorKind) -> Self {
+        ParseFailure::new(input, kind)
+    }
+
+    fn append(_input: &'a str, _kind: ErrorKind, other: Self) -> Self {
+        other
+    }
+}
+
+impl<'a> From<nom::error::Error<&'a str>> for ParseFailure<'a> {
+    fn from(error: nom::error::Error<&'a str>) -> Self {
+        ParseFailure::new(error.input, error.code)
+    }
+}
+
 /// Type alias for parser results.
-type ParseResult<'a, T> = IResult<&'a str, T>;
+type ParseResult<'a, T> = IResult<&'a str, T, ParseFailure<'a>>;
+
+fn lift_error(error: nom::Err<nom::error::Error<&str>>) -> nom::Err<ParseFailure<'_>> {
+    error.map(ParseFailure::from)
+}
+
+/// The lexer's `lex_token`, with its error converted to [`ParseFailure`].
+fn lex_token(input: &str) -> ParseResult<'_, Token> {
+    crate::lexer::lex_token(input).map_err(lift_error)
+}
+
+/// The lexer's `skip`, with its error converted to [`ParseFailure`].
+fn skip(input: &str) -> ParseResult<'_, ()> {
+    crate::lexer::skip(input).map_err(lift_error)
+}
 
 const GENERIC_FORM_ERROR: &str = "generic forms are not supported yet; declare a non-generic form";
 const GENERIC_TAKES_ERROR: &str =
@@ -73,6 +135,9 @@ const ANONYMOUS_SCOPE_ARITY_ERROR: &str =
 const ARGUMENT_TUPLE_SCOPE_ERROR: &str =
     "an argument tuple such as `(a, b)` is not a value and cannot open an anonymous scope; pipe it to a verb such as `(a, b) |> add` or `(values, 0) |> fold { |sum, value| ... }`";
 
+const ARGUMENT_TUPLE_INDEX_ERROR: &str =
+    "an argument tuple such as `(a, b)` is not a value and cannot be indexed; pipe it to a verb such as `(a, b) |> make_list` and index the result, or write a space before `[` to start a separate list literal";
+
 const INDEX_SYNTAX_ERROR: &str =
     "a `[` that directly follows a value starts an index and needs an expression and a closing `]`, as in `xs[0]`; write a space before `[` to start a separate list literal";
 
@@ -90,9 +155,9 @@ fn expect_token<'a>(expected: Token) -> impl Fn(&'a str) -> ParseResult<'a, ()> 
             Ok((input, ()))
         } else {
             // Return error with the original input to allow backtracking
-            Err(nom::Err::Error(nom::error::Error::new(
+            Err(nom::Err::Error(ParseFailure::new(
                 original_input,
-                nom::error::ErrorKind::Tag,
+                ErrorKind::Tag,
             )))
         }
     }
@@ -106,11 +171,33 @@ fn has_newline_before_next_token(input: &str) -> bool {
     consumed.contains('\n') || consumed.contains('\r')
 }
 
-fn user_syntax_failure<'a, T>(message: &'static str) -> ParseResult<'a, T> {
-    Err(nom::Err::Failure(nom::error::Error::new(
-        message,
-        nom::error::ErrorKind::Fail,
-    )))
+/// A syntax error with a Restrict-specific message, located at `at`.
+///
+/// `at` is the remaining source from the token the error is about; leading
+/// whitespace and comments are skipped here so callers can pass the input they
+/// were handed.
+fn user_syntax_failure<'a, T>(at: &'a str, message: &'static str) -> ParseResult<'a, T> {
+    let at = skip(at).map_or(at, |(rest, ())| rest);
+    Err(nom::Err::Failure(ParseFailure {
+        input: at,
+        code: ErrorKind::Fail,
+        message: Some(message),
+        located: true,
+    }))
+}
+
+/// A syntax error with a message but no recorded position.
+///
+/// Only the declaration-level errors that have not been moved to
+/// [`user_syntax_failure`] use this. The diagnostic layer searches the source
+/// for their message.
+fn user_syntax_failure_unlocated<'a, T>(message: &'static str) -> ParseResult<'a, T> {
+    Err(nom::Err::Failure(ParseFailure {
+        input: "",
+        code: ErrorKind::Fail,
+        message: Some(message),
+        located: false,
+    }))
 }
 
 fn starts_with_word(input: &str, word: &str) -> bool {
@@ -155,9 +242,9 @@ fn ident(input: &str) -> ParseResult<'_, String> {
     let (input, token) = lex_token(input)?;
     match token {
         Token::Ident(name) => Ok((input, name)),
-        _ => Err(nom::Err::Error(nom::error::Error::new(
+        _ => Err(nom::Err::Error(ParseFailure::new(
             original_input,
-            nom::error::ErrorKind::Tag,
+            ErrorKind::Tag,
         ))),
     }
 }
@@ -195,9 +282,9 @@ fn parse_type_arg(input: &str) -> ParseResult<'_, TypeArg> {
                 Token::IntLit(value) if value >= 0 => {
                     Ok((input, TypeArg::Type(Type::Named(value.to_string()))))
                 }
-                _ => Err(nom::Err::Error(nom::error::Error::new(
+                _ => Err(nom::Err::Error(ParseFailure::new(
                     original_input,
-                    nom::error::ErrorKind::Tag,
+                    ErrorKind::Tag,
                 ))),
             }
         },
@@ -240,7 +327,7 @@ fn parse_function_type(input: &str) -> ParseResult<'_, Type> {
 
 fn parse_type_atom(input: &str) -> ParseResult<'_, Type> {
     if let Ok((_, Token::Unit)) = lex_token(input) {
-        return user_syntax_failure(STALE_UNIT_ERROR);
+        return user_syntax_failure(input, STALE_UNIT_ERROR);
     }
 
     let (input, name) = ident(input)?;
@@ -285,10 +372,7 @@ fn parse_type_atom(input: &str) -> ParseResult<'_, Type> {
                 Ok((input, Type::Generic(name, types)))
             } else {
                 // Mixed not supported yet
-                Err(nom::Err::Error(nom::error::Error::new(
-                    input,
-                    nom::error::ErrorKind::Tag,
-                )))
+                Err(nom::Err::Error(ParseFailure::new(input, ErrorKind::Tag)))
             }
         }
         None => Ok((input, Type::Named(name))),
@@ -453,13 +537,13 @@ fn block_expr_body(input: &str) -> ParseResult<'_, BlockExpr> {
         }
 
         if starts_with_let_binding(remaining) {
-            return user_syntax_failure(STALE_LET_ERROR);
+            return user_syntax_failure(remaining, STALE_LET_ERROR);
         }
         if starts_with_if_parens(remaining) {
-            return user_syntax_failure(STALE_IF_ERROR);
+            return user_syntax_failure(remaining, STALE_IF_ERROR);
         }
         if starts_with_val_mut(remaining) {
-            return user_syntax_failure(STALE_VAL_MUT_ERROR);
+            return user_syntax_failure(remaining, STALE_VAL_MUT_ERROR);
         }
 
         // Declarations begin with reserved keywords, so they form an
@@ -539,7 +623,7 @@ fn fun_decl_after_keyword(input: &str, is_async: bool) -> ParseResult<'_, FunDec
     let (input, name) = ident(input)?;
 
     if matches!(lex_token(input), Ok((_, Token::Assign))) {
-        return user_syntax_failure(STALE_FUNCTION_DECL_ERROR);
+        return user_syntax_failure_unlocated(STALE_FUNCTION_DECL_ERROR);
     }
     let (input, _) = expect_token(Token::Colon)(input)?;
 
@@ -552,7 +636,7 @@ fn fun_decl_after_keyword(input: &str, is_async: bool) -> ParseResult<'_, FunDec
     let type_params = type_params.unwrap_or_default();
 
     if !matches!(lex_token(input), Ok((_, Token::LParen))) {
-        return user_syntax_failure(STALE_FUNCTION_DECL_ERROR);
+        return user_syntax_failure_unlocated(STALE_FUNCTION_DECL_ERROR);
     }
     let (input, _) = expect_token(Token::LParen)(input)?;
     let (input, params) = separated_list0(expect_token(Token::Comma), param)(input)?;
@@ -702,6 +786,7 @@ pub fn bind_decl(input: &str) -> ParseResult<'_, BindDecl> {
 }
 
 fn literal(input: &str) -> ParseResult<'_, Expr> {
+    let start = input;
     let (input, token) = lex_token(input)?;
     match token {
         Token::IntLit(n) => Ok((input, Expr::new(ExprKind::IntLit(n)))),
@@ -710,11 +795,8 @@ fn literal(input: &str) -> ParseResult<'_, Expr> {
         Token::CharLit(c) => Ok((input, Expr::new(ExprKind::CharLit(c)))),
         Token::True => Ok((input, Expr::new(ExprKind::BoolLit(true)))),
         Token::False => Ok((input, Expr::new(ExprKind::BoolLit(false)))),
-        Token::Unit => user_syntax_failure(STALE_UNIT_ERROR),
-        _ => Err(nom::Err::Error(nom::error::Error::new(
-            input,
-            nom::error::ErrorKind::Tag,
-        ))),
+        Token::Unit => user_syntax_failure(start, STALE_UNIT_ERROR),
+        _ => Err(nom::Err::Error(ParseFailure::new(input, ErrorKind::Tag))),
     }
 }
 
@@ -837,6 +919,7 @@ fn atom_expr(input: &str) -> ParseResult<'_, Expr> {
 }
 
 fn variant_path(input: &str) -> ParseResult<'_, VariantPath> {
+    let start = input;
     let (input, enum_name) = ident(input)?;
     let (input, _) = expect_token(Token::ColonColon)(input)?;
     let (input, variant_name) = alt((
@@ -849,7 +932,7 @@ fn variant_path(input: &str) -> ParseResult<'_, VariantPath> {
         variant_name,
     };
     if path.builtin().is_some() && expect_token::<'_>(Token::Lt)(input).is_ok() {
-        return user_syntax_failure(BUILTIN_CONSTRUCTOR_TYPE_ARGUMENT_ERROR);
+        return user_syntax_failure(start, BUILTIN_CONSTRUCTOR_TYPE_ARGUMENT_ERROR);
     }
     Ok((input, path))
 }
@@ -866,11 +949,8 @@ fn unit_expr(input: &str) -> ParseResult<'_, Expr> {
 
 fn stale_option_value_expr(input: &str) -> ParseResult<'_, Expr> {
     match lex_token(input) {
-        Ok((_, Token::Some | Token::None)) => user_syntax_failure(STALE_OPTION_VALUE_ERROR),
-        _ => Err(nom::Err::Error(nom::error::Error::new(
-            input,
-            nom::error::ErrorKind::Tag,
-        ))),
+        Ok((_, Token::Some | Token::None)) => user_syntax_failure(input, STALE_OPTION_VALUE_ERROR),
+        _ => Err(nom::Err::Error(ParseFailure::new(input, ErrorKind::Tag))),
     }
 }
 
@@ -1022,10 +1102,7 @@ fn with_expr(input: &str) -> ParseResult<'_, Expr> {
     // colon-delimited bindings rather than a regular body block.
     let (input, body) = block_expr(input)?;
     if let Ok((_, Token::LBrace)) = lex_token(input) {
-        return Err(nom::Err::Error(nom::error::Error::new(
-            input,
-            nom::error::ErrorKind::Tag,
-        )));
+        return Err(nom::Err::Error(ParseFailure::new(input, ErrorKind::Tag)));
     }
 
     Ok((
@@ -1100,10 +1177,7 @@ fn pattern(input: &str) -> ParseResult<'_, Pattern> {
             let (input, token) = lex_token(input)?;
             match token {
                 Token::Ident(s) if s == "_" => Ok((input, Pattern::Wildcard)),
-                _ => Err(nom::Err::Error(nom::error::Error::new(
-                    input,
-                    nom::error::ErrorKind::Tag,
-                ))),
+                _ => Err(nom::Err::Error(ParseFailure::new(input, ErrorKind::Tag))),
             }
         },
         some_pattern,
@@ -1169,10 +1243,7 @@ fn result_constructor_pattern<'a>(
 ) -> ParseResult<'a, Pattern> {
     let (input, name) = ident(input)?;
     if name != expected {
-        return Err(nom::Err::Error(nom::error::Error::new(
-            input,
-            nom::error::ErrorKind::Tag,
-        )));
+        return Err(nom::Err::Error(ParseFailure::new(input, ErrorKind::Tag)));
     }
 
     let (input, _) = expect_token(Token::LParen)(input)?;
@@ -1395,10 +1466,7 @@ fn binary_op(input: &str) -> ParseResult<'_, BinaryOp> {
         Token::Ge => Ok((input, BinaryOp::Ge)),
         Token::And => Ok((input, BinaryOp::And)),
         Token::Or => Ok((input, BinaryOp::Or)),
-        _ => Err(nom::Err::Error(nom::error::Error::new(
-            input,
-            nom::error::ErrorKind::Tag,
-        ))),
+        _ => Err(nom::Err::Error(ParseFailure::new(input, ErrorKind::Tag))),
     }
 }
 
@@ -1419,10 +1487,7 @@ fn pipe_op(input: &str) -> ParseResult<'_, PipeOp> {
     match token {
         Token::Pipe => Ok((after, PipeOp::Pipe)),
         Token::Bar if !newline_before => Ok((after, PipeOp::Bar)),
-        _ => Err(nom::Err::Error(nom::error::Error::new(
-            input,
-            nom::error::ErrorKind::Tag,
-        ))),
+        _ => Err(nom::Err::Error(ParseFailure::new(input, ErrorKind::Tag))),
     }
 }
 
@@ -1484,7 +1549,7 @@ fn pipe_expr(input: &str) -> ParseResult<'_, Expr> {
 
     loop {
         if let Ok((after_op, ())) = fallback_op(input) {
-            let (after_stage, stage) = fallback_stage(after_op, expr)?;
+            let (after_stage, stage) = fallback_stage(fallback_op_start(input), after_op, expr)?;
             expr = stage;
             input = after_stage;
             continue;
@@ -1512,6 +1577,11 @@ fn fallback_op(input: &str) -> ParseResult<'_, ()> {
     expect_token(Token::Fallback)(input)
 }
 
+/// The remaining source starting at the `??` that `fallback_op` consumed.
+fn fallback_op_start(input: &str) -> &str {
+    skip(input).map_or(input, |(rest, ())| rest)
+}
+
 /// Apply the stage that follows `??` to `value`.
 ///
 /// `value ?? fallback` is sugar for an `Option` match, so the type checker and
@@ -1523,8 +1593,8 @@ fn fallback_op(input: &str) -> ParseResult<'_, ()> {
 ///
 /// The fallback sits in the `None` arm, which cannot see the `Some` binder, so
 /// the binder name can never capture a name written in the fallback.
-fn fallback_stage(input: &str, value: Expr) -> ParseResult<'_, Expr> {
-    let (input, fallback) = fallback_rhs(input)?;
+fn fallback_stage<'a>(op: &'a str, input: &'a str, value: Expr) -> ParseResult<'a, Expr> {
+    let (input, fallback) = fallback_rhs(op, input)?;
     Ok((input, fallback_match(value, fallback)))
 }
 
@@ -1564,24 +1634,27 @@ const FALLBACK_BINDER: &str = "fallback$payload";
 /// pipe needs parentheses), or a diverging `return`, `break`, or `continue`.
 /// A directly following `??` nests to the right: `a ?? b ?? 0` is
 /// `a ?? (b ?? 0)`. Any other token, including `|>`, ends the right side.
-fn fallback_rhs(input: &str) -> ParseResult<'_, Expr> {
+///
+/// `op` is the source from the `??` this right side belongs to; a missing right
+/// side is reported there.
+fn fallback_rhs<'a>(op: &'a str, input: &'a str) -> ParseResult<'a, Expr> {
     let (input, rhs) = match lex_token(input) {
         Ok((_, Token::Return)) => match return_expr(input) {
             Ok(parsed) => parsed,
-            Err(nom::Err::Error(_)) => return user_syntax_failure(FALLBACK_MISSING_RHS_ERROR),
+            Err(nom::Err::Error(_)) => return user_syntax_failure(op, FALLBACK_MISSING_RHS_ERROR),
             Err(err) => return Err(err),
         },
         Ok((after, Token::Break)) => (after, Expr::new(ExprKind::Break)),
         Ok((after, Token::Continue)) => (after, Expr::new(ExprKind::Continue)),
         _ => match binary_expr(input) {
             Ok(parsed) => parsed,
-            Err(nom::Err::Error(_)) => return user_syntax_failure(FALLBACK_MISSING_RHS_ERROR),
+            Err(nom::Err::Error(_)) => return user_syntax_failure(op, FALLBACK_MISSING_RHS_ERROR),
             Err(err) => return Err(err),
         },
     };
 
     if let Ok((after_op, ())) = fallback_op(input) {
-        let (input, inner) = fallback_rhs(after_op)?;
+        let (input, inner) = fallback_rhs(fallback_op_start(input), after_op)?;
         return Ok((input, fallback_match(rhs, inner)));
     }
     Ok((input, rhs))
@@ -1637,12 +1710,13 @@ fn pipe_stage<'a>(input: &'a str, op: PipeOp, object: &Expr) -> ParseResult<'a, 
 /// `object { it * it }` and `object |> { it * it }` both elaborate to the
 /// immediate application of a unary lambda.
 fn anonymous_scope_application<'a>(input: &'a str, object: Expr) -> ParseResult<'a, Expr> {
+    let scope_start = input;
     let (input, scope) = scoped_lambda_block(input)?;
     let ExprKind::Lambda(lambda) = &scope.kind else {
         unreachable!("scoped lambda parser must produce a lambda expression")
     };
     if lambda.params.len() != 1 {
-        return user_syntax_failure(ANONYMOUS_SCOPE_ARITY_ERROR);
+        return user_syntax_failure(scope_start, ANONYMOUS_SCOPE_ARITY_ERROR);
     }
     Ok((
         input,
@@ -1738,6 +1812,17 @@ fn call_expr(input: &str) -> ParseResult<'_, Expr> {
                 expect_token(Token::RParen),
             )(input)?;
 
+            // A `[` directly after `)` indexes the parenthesized value, as in
+            // `(xs)[1]`. That is read by the single-expression arm below, so a
+            // lone parenthesized expression yields to it here. An argument
+            // tuple is not a value and has nothing to index.
+            if input.starts_with('[') {
+                if args.len() >= 2 {
+                    return user_syntax_failure(input, ARGUMENT_TUPLE_INDEX_ERROR);
+                }
+                return Err(nom::Err::Error(ParseFailure::new(input, ErrorKind::Tag)));
+            }
+
             // `(a, b) |> verb` is the multi-line spelling of `(a, b) verb`.
             // An argument tuple is not a value, so the pipe only supplies its
             // verb; a single parenthesized expression stays an ordinary value
@@ -1745,7 +1830,7 @@ fn call_expr(input: &str) -> ParseResult<'_, Expr> {
             if args.len() >= 2 {
                 if let Ok((after_op, PipeOp::Pipe)) = pipe_op(input) {
                     if matches!(lex_token(after_op), Ok((_, Token::LBrace))) {
-                        return user_syntax_failure(ARGUMENT_TUPLE_SCOPE_ERROR);
+                        return user_syntax_failure(after_op, ARGUMENT_TUPLE_SCOPE_ERROR);
                     }
                     let (after_verb, func) = simple_expr(after_op)?;
                     return scoped_clause_suffixes(
@@ -1759,18 +1844,12 @@ fn call_expr(input: &str) -> ParseResult<'_, Expr> {
             }
 
             if has_newline_before_next_token(input) {
-                return Err(nom::Err::Error(nom::error::Error::new(
-                    input,
-                    nom::error::ErrorKind::Tag,
-                )));
+                return Err(nom::Err::Error(ParseFailure::new(input, ErrorKind::Tag)));
             }
 
             if let Ok((_, tok)) = lex_token(input) {
                 if starts_infix_or_pipe(&tok) || matches!(tok, Token::Not) {
-                    return Err(nom::Err::Error(nom::error::Error::new(
-                        input,
-                        nom::error::ErrorKind::Tag,
-                    )));
+                    return Err(nom::Err::Error(ParseFailure::new(input, ErrorKind::Tag)));
                 }
             }
 
@@ -1785,6 +1864,7 @@ fn call_expr(input: &str) -> ParseResult<'_, Expr> {
         },
         // Single expression or OSV style
         |input| {
+            let start = input;
             let (input, first) = simple_expr(input)?;
 
             // CRITICAL: Reject traditional function call syntax
@@ -1801,10 +1881,10 @@ fn call_expr(input: &str) -> ParseResult<'_, Expr> {
                 {
                     if matches!(&first.kind, ExprKind::Ident(name) if name == "Ok" || name == "Err")
                     {
-                        return user_syntax_failure(STALE_RESULT_VALUE_ERROR);
+                        return user_syntax_failure(start, STALE_RESULT_VALUE_ERROR);
                     }
                     // This is traditional syntax like func() or obj.method() - REJECT IT
-                    return user_syntax_failure(TRADITIONAL_CALL_ERROR);
+                    return user_syntax_failure(start, TRADITIONAL_CALL_ERROR);
                 }
                 _ => {}
             }
@@ -1814,29 +1894,20 @@ fn call_expr(input: &str) -> ParseResult<'_, Expr> {
             // needing `;` (explicit multi-line chaining uses `|>`).
             let (input, rest) = many0(|input| {
                 if has_newline_before_next_token(input) {
-                    return Err(nom::Err::Error(nom::error::Error::new(
-                        input,
-                        nom::error::ErrorKind::Tag,
-                    )));
+                    return Err(nom::Err::Error(ParseFailure::new(input, ErrorKind::Tag)));
                 }
                 // Peek at the next token
                 if let Ok((_, tok)) = lex_token(input) {
                     // Don't parse if it starts with an infix operator.
                     if starts_infix_or_pipe(&tok) || matches!(tok, Token::LBrace) {
-                        return Err(nom::Err::Error(nom::error::Error::new(
-                            input,
-                            nom::error::ErrorKind::Tag,
-                        )));
+                        return Err(nom::Err::Error(ParseFailure::new(input, ErrorKind::Tag)));
                     }
                 }
                 let (after_expr, expr) = simple_expr(input)?;
                 if can_be_direct_osv_verb(&expr) {
                     Ok((after_expr, expr))
                 } else {
-                    Err(nom::Err::Error(nom::error::Error::new(
-                        input,
-                        nom::error::ErrorKind::Tag,
-                    )))
+                    Err(nom::Err::Error(ParseFailure::new(input, ErrorKind::Tag)))
                 }
             })(input)?;
 
@@ -1950,12 +2021,12 @@ fn index_suffix(input: &str) -> ParseResult<'_, Expr> {
     let (after_open, ()) = expect_token(Token::LBracket)(input)?;
     let (after_index, index) = match expression(after_open) {
         Ok(parsed) => parsed,
-        Err(nom::Err::Error(_)) => return user_syntax_failure(INDEX_SYNTAX_ERROR),
+        Err(nom::Err::Error(_)) => return user_syntax_failure(input, INDEX_SYNTAX_ERROR),
         Err(err) => return Err(err),
     };
     match expect_token(Token::RBracket)(after_index) {
         Ok((rest, ())) => Ok((rest, index)),
-        Err(nom::Err::Error(_)) => user_syntax_failure(INDEX_SYNTAX_ERROR),
+        Err(nom::Err::Error(_)) => user_syntax_failure(input, INDEX_SYNTAX_ERROR),
         Err(err) => Err(err),
     }
 }
@@ -2011,7 +2082,7 @@ fn expression(input: &str) -> ParseResult<'_, Expr> {
 fn application_suffixes<'a>(mut input: &'a str, mut expr: Expr) -> ParseResult<'a, Expr> {
     loop {
         if let Ok((after_op, ())) = fallback_op(input) {
-            let (after_stage, stage) = fallback_stage(after_op, expr)?;
+            let (after_stage, stage) = fallback_stage(fallback_op_start(input), after_op, expr)?;
             expr = stage;
             input = after_stage;
             continue;
@@ -2079,10 +2150,7 @@ fn assignment_stmt(input: &str) -> ParseResult<'_, Stmt> {
 fn import_decl(input: &str) -> ParseResult<'_, ImportDecl> {
     let (input, _) = expect_token(Token::Import)(input)?;
     if matches!(lex_token(input), Ok((_, Token::StringLit(_)))) {
-        return Err(nom::Err::Failure(nom::error::Error::new(
-            UNSUPPORTED_IMPORT_ALIAS_ERROR,
-            nom::error::ErrorKind::Fail,
-        )));
+        return user_syntax_failure_unlocated(UNSUPPORTED_IMPORT_ALIAS_ERROR);
     }
 
     let (input, module_path) = separated_list1(expect_token(Token::Dot), ident)(input)?;
@@ -2108,10 +2176,7 @@ fn import_decl(input: &str) -> ParseResult<'_, ImportDecl> {
     };
 
     if matches!(lex_token(input), Ok((_, Token::As))) {
-        return Err(nom::Err::Failure(nom::error::Error::new(
-            UNSUPPORTED_IMPORT_ALIAS_ERROR,
-            nom::error::ErrorKind::Fail,
-        )));
+        return user_syntax_failure_unlocated(UNSUPPORTED_IMPORT_ALIAS_ERROR);
     }
 
     Ok((input, ImportDecl { module_path, items }))
@@ -2120,14 +2185,11 @@ fn import_decl(input: &str) -> ParseResult<'_, ImportDecl> {
 fn export_decl(input: &str) -> ParseResult<'_, TopDecl> {
     let (input, _) = alt((expect_token(Token::Export), expect_token(Token::Pub)))(input)?;
     if matches!(lex_token(input), Ok((_, Token::Import))) {
-        return Err(nom::Err::Failure(nom::error::Error::new(
-            UNSUPPORTED_RE_EXPORT_ERROR,
-            nom::error::ErrorKind::Fail,
-        )));
+        return user_syntax_failure_unlocated(UNSUPPORTED_RE_EXPORT_ERROR);
     }
     let (input, item) = top_decl_inner(input)?;
     if matches!(item, TopDecl::Takes(_)) {
-        return user_syntax_failure(EXPORTED_TAKES_ERROR);
+        return user_syntax_failure_unlocated(EXPORTED_TAKES_ERROR);
     }
     Ok((
         input,
@@ -2143,7 +2205,7 @@ fn form_method_decl(input: &str) -> ParseResult<'_, FormMethodDecl> {
     let (input, _) = expect_token(Token::Colon)(input)?;
 
     if matches!(lex_token(input), Ok((_, Token::Lt))) {
-        return user_syntax_failure(GENERIC_FORM_ERROR);
+        return user_syntax_failure_unlocated(GENERIC_FORM_ERROR);
     }
 
     let (input, params) = delimited(
@@ -2155,7 +2217,7 @@ fn form_method_decl(input: &str) -> ParseResult<'_, FormMethodDecl> {
     let (input, return_type) = parse_type(input)?;
 
     if matches!(lex_token(input), Ok((_, Token::Assign))) {
-        return user_syntax_failure(DEFAULT_FORM_METHOD_ERROR);
+        return user_syntax_failure_unlocated(DEFAULT_FORM_METHOD_ERROR);
     }
 
     Ok((
@@ -2173,7 +2235,7 @@ fn form_decl(input: &str) -> ParseResult<'_, FormDecl> {
     let (input, name) = ident(input)?;
 
     if matches!(lex_token(input), Ok((_, Token::Lt))) {
-        return user_syntax_failure(GENERIC_FORM_ERROR);
+        return user_syntax_failure_unlocated(GENERIC_FORM_ERROR);
     }
 
     let (mut input, _) = expect_token(Token::LBrace)(input)?;
@@ -2184,7 +2246,7 @@ fn form_decl(input: &str) -> ParseResult<'_, FormDecl> {
             return Ok((after_brace, FormDecl { name, methods }));
         }
         if starts_with_word(remaining, "type") {
-            return user_syntax_failure(ASSOCIATED_FORM_TYPE_ERROR);
+            return user_syntax_failure_unlocated(ASSOCIATED_FORM_TYPE_ERROR);
         }
 
         let (remaining, method) = form_method_decl(remaining)?;
@@ -2198,17 +2260,17 @@ fn takes_decl(input: &str) -> ParseResult<'_, TakesDecl> {
     let (input, target) = ident(input)?;
 
     if matches!(lex_token(input), Ok((_, Token::Lt | Token::Tilde))) {
-        return user_syntax_failure(GENERIC_TAKES_ERROR);
+        return user_syntax_failure_unlocated(GENERIC_TAKES_ERROR);
     }
 
     let (input, _) = expect_token(Token::Takes)(input)?;
     let (input, form_name) = ident(input)?;
 
     if matches!(lex_token(input), Ok((_, Token::Lt | Token::Tilde))) {
-        return user_syntax_failure(GENERIC_TAKES_ERROR);
+        return user_syntax_failure_unlocated(GENERIC_TAKES_ERROR);
     }
     if matches!(lex_token(input), Ok((_, Token::Where))) {
-        return user_syntax_failure(CONDITIONAL_TAKES_ERROR);
+        return user_syntax_failure_unlocated(CONDITIONAL_TAKES_ERROR);
     }
 
     let (mut input, _) = expect_token(Token::LBrace)(input)?;
@@ -2226,7 +2288,7 @@ fn takes_decl(input: &str) -> ParseResult<'_, TakesDecl> {
             ));
         }
         if starts_with_word(remaining, "type") {
-            return user_syntax_failure(ASSOCIATED_FORM_TYPE_ERROR);
+            return user_syntax_failure_unlocated(ASSOCIATED_FORM_TYPE_ERROR);
         }
 
         let (remaining, function) = fun_decl(remaining)?;
@@ -2283,13 +2345,13 @@ pub fn parse_program(input: &str) -> ParseResult<'_, Program> {
         }
 
         if starts_with_let_binding(rest) {
-            return user_syntax_failure(STALE_LET_ERROR);
+            return user_syntax_failure(rest, STALE_LET_ERROR);
         }
         if starts_with_if_parens(rest) {
-            return user_syntax_failure(STALE_IF_ERROR);
+            return user_syntax_failure(rest, STALE_IF_ERROR);
         }
         if starts_with_val_mut(rest) {
-            return user_syntax_failure(STALE_VAL_MUT_ERROR);
+            return user_syntax_failure(rest, STALE_VAL_MUT_ERROR);
         }
 
         // Try to parse a declaration
@@ -2502,13 +2564,13 @@ mod tests {
             parse_program("form Showable<T> { fun show: (self: Self) -> String }").unwrap_err();
         assert!(matches!(
             generic_form,
-            nom::Err::Failure(error) if error.input == GENERIC_FORM_ERROR
+            nom::Err::Failure(error) if error.message == Some(GENERIC_FORM_ERROR)
         ));
 
         let associated = parse_program("form Iterable { type Item }").unwrap_err();
         assert!(matches!(
             associated,
-            nom::Err::Failure(error) if error.input == ASSOCIATED_FORM_TYPE_ERROR
+            nom::Err::Failure(error) if error.message == Some(ASSOCIATED_FORM_TYPE_ERROR)
         ));
 
         let default_method =
@@ -2516,7 +2578,7 @@ mod tests {
                 .unwrap_err();
         assert!(matches!(
             default_method,
-            nom::Err::Failure(error) if error.input == DEFAULT_FORM_METHOD_ERROR
+            nom::Err::Failure(error) if error.message == Some(DEFAULT_FORM_METHOD_ERROR)
         ));
 
         let generic_takes = parse_program(
@@ -2525,7 +2587,7 @@ mod tests {
         .unwrap_err();
         assert!(matches!(
             generic_takes,
-            nom::Err::Failure(error) if error.input == GENERIC_TAKES_ERROR
+            nom::Err::Failure(error) if error.message == Some(GENERIC_TAKES_ERROR)
         ));
 
         let conditional = parse_program(
@@ -2534,7 +2596,7 @@ mod tests {
         .unwrap_err();
         assert!(matches!(
             conditional,
-            nom::Err::Failure(error) if error.input == CONDITIONAL_TAKES_ERROR
+            nom::Err::Failure(error) if error.message == Some(CONDITIONAL_TAKES_ERROR)
         ));
 
         let public_takes = parse_program(
@@ -2543,7 +2605,7 @@ mod tests {
         .unwrap_err();
         assert!(matches!(
             public_takes,
-            nom::Err::Failure(error) if error.input == EXPORTED_TAKES_ERROR
+            nom::Err::Failure(error) if error.message == Some(EXPORTED_TAKES_ERROR)
         ));
     }
 
@@ -2900,7 +2962,8 @@ mod tests {
         for source in ["x ??", "x ?? }", "x ?? ;", "(x ??)"] {
             match expression(source) {
                 Err(nom::Err::Failure(err)) => assert_eq!(
-                    err.input, FALLBACK_MISSING_RHS_ERROR,
+                    err.message,
+                    Some(FALLBACK_MISSING_RHS_ERROR),
                     "wrong failure for `{source}`"
                 ),
                 other => panic!("`{source}` must fail with the `??` message, got {other:?}"),
@@ -2995,7 +3058,7 @@ mod tests {
             let Err(nom::Err::Failure(error)) = expression(source) else {
                 panic!("expected an anonymous-scope arity failure for `{source}`");
             };
-            assert_eq!(error.input, ANONYMOUS_SCOPE_ARITY_ERROR);
+            assert_eq!(error.message, Some(ANONYMOUS_SCOPE_ARITY_ERROR));
         }
     }
 
@@ -3004,7 +3067,7 @@ mod tests {
         let Err(nom::Err::Failure(error)) = expression("(left, right) |> { it }") else {
             panic!("expected an argument-tuple scope failure");
         };
-        assert_eq!(error.input, ARGUMENT_TUPLE_SCOPE_ERROR);
+        assert_eq!(error.message, Some(ARGUMENT_TUPLE_SCOPE_ERROR));
     }
 
     #[test]
@@ -3091,7 +3154,7 @@ mod tests {
             let err = expression(source).unwrap_err();
             assert!(matches!(
                 err,
-                nom::Err::Failure(error) if error.input == STALE_OPTION_VALUE_ERROR
+                nom::Err::Failure(error) if error.message == Some(STALE_OPTION_VALUE_ERROR)
             ));
         }
 
@@ -3099,7 +3162,7 @@ mod tests {
             let err = expression(source).unwrap_err();
             assert!(matches!(
                 err,
-                nom::Err::Failure(error) if error.input == STALE_RESULT_VALUE_ERROR
+                nom::Err::Failure(error) if error.message == Some(STALE_RESULT_VALUE_ERROR)
             ));
         }
 
@@ -3534,10 +3597,61 @@ mod tests {
         for source in ["xs[0", "xs[", "xs[]", "xs[0 + ]"] {
             match expression(source) {
                 Err(nom::Err::Failure(err)) => {
-                    assert_eq!(err.input, INDEX_SYNTAX_ERROR, "`{source}`");
+                    assert_eq!(err.message, Some(INDEX_SYNTAX_ERROR), "`{source}`");
                 }
                 other => panic!("`{source}` should be a committed index failure, got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn test_index_on_a_parenthesized_expression() {
+        assert_index_shape("(xs)[1]", "(xs, 1) list_get");
+        assert_index_shape("(1 mk)[1]", "((1 mk), 1) list_get");
+        assert_index_shape("([4, 5, 6])[1]", "([4, 5, 6], 1) list_get");
+        assert_index_shape("(a + b)[0]", "(a + b, 0) list_get");
+    }
+
+    #[test]
+    fn test_index_on_a_parenthesized_expression_chains() {
+        assert_index_shape("(xs)[1].name", "((xs, 1) list_get).name");
+        assert_index_shape("(grid)[0][1]", "((grid, 0) list_get, 1) list_get");
+        assert_index_shape("(xs)[1] double", "((xs, 1) list_get) double");
+        assert_index_shape("(xs)[1] |> double", "((xs, 1) list_get) |> double");
+        assert_eq!(
+            shape(&parse_complete_expression("(m)[\"k\"] ?? 0")),
+            shape(&parse_complete_expression(&fallback_match_text(
+                "(m)[\"k\"]",
+                "0"
+            )))
+        );
+    }
+
+    #[test]
+    fn test_parenthesized_value_before_a_spaced_bracket_keeps_its_meaning() {
+        // With a space, `[1]` is a separate list literal used as a verb, as before.
+        let expr = parse_complete_expression("(xs) [1]");
+        let ExprKind::Call(call) = &expr.kind else {
+            panic!("`(xs) [1]` must stay a direct OSV call");
+        };
+        assert!(matches!(&call.function.kind, ExprKind::ListLit(_)));
+        assert!(!format!("{expr:?}").contains(INDEX_GET_CALLEE));
+    }
+
+    #[test]
+    fn test_argument_tuple_cannot_be_indexed() {
+        for source in ["(a, b)[0]", "(a, b)[0] f"] {
+            let Err(nom::Err::Failure(error)) = expression(source) else {
+                panic!("`{source}` should be a committed failure");
+            };
+            assert_eq!(
+                error.message,
+                Some(ARGUMENT_TUPLE_INDEX_ERROR),
+                "`{source}`"
+            );
+            assert!(error.located);
+            // The failure is at the `[`.
+            assert_eq!(error.input, &source[6..], "`{source}`");
         }
     }
 }

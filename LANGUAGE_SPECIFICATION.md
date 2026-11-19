@@ -1035,10 +1035,28 @@ The rules are:
    indexes: `grid[i][j]`, `rec.items[0]`, `xs[i].name`, `[1, 2, 3][0]`. The
    text between `[` and `]` is any expression, and the closing `]` is
    required. The formatter keeps the space before `[` exactly as written.
+   A parenthesized single expression can be indexed too: `(xs)[1]`,
+   `(1 make_list)[1]`, and `([4, 5, 6])[1]` index the value of the expression
+   in the parentheses, and the result continues like any other index with
+   `.field`, further indexes, a direct OSV verb, `|>`, and `??`:
+   `(xs)[1].name`, `(grid)[0][1]`, `(xs)[1] double`, `(m)["k"] ?? 0`. An
+   argument tuple is not a value, so `(a, b)[0]` is a syntax error at the `[`;
+   pipe the tuple to a verb and index the result. With a space, `(xs) [1]`
+   keeps its current reading: the value `(xs)` followed by the list literal
+   `[1]` as a verb.
 7. **Not an assignment target.** `xs[i] = value` is not part of the language;
    use `array_set`. Index assignment is future work.
 8. **Existing functions stay.** `list_get`, `array_get`, `smap_get`, and
    `imap_get` remain available and are not deprecated.
+9. **The get function is resolved among functions only.** `list_get` and
+   `array_get` are built-in functions; `smap_get` and `imap_get` are the
+   functions of that name in the scope of the module that contains the access,
+   whether imported or defined there. A local variable, parameter, lambda
+   parameter, or pattern binder with the same name does not hide the get
+   function and is never called in its place: with `val list_get = 5` in
+   scope, `xs[1]` still reads the list. The same name used as an ordinary
+   value or index expression, such as `xs[list_get]`, still refers to the
+   local.
 
 The compiler expands the syntax in the parser to a call of a reserved callee
 that no program can write, and the type checker and code generator replace the

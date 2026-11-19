@@ -3,13 +3,15 @@
 use crate::release_surface::ReleaseSurfaceError;
 use crate::type_checker::TypeError;
 
+use crate::parser::ParseFailure;
+
 pub type NomError<'a> = nom::Err<nom::error::Error<&'a str>>;
 
 pub fn format_lex_error(source: &str, error: NomError<'_>) -> String {
-    format_nom_error("Lexing", source, error)
+    format_nom_error("Lexing", source, error.map(ParseFailure::from))
 }
 
-pub fn format_parse_error(source: &str, error: NomError<'_>) -> String {
+pub fn format_parse_error(source: &str, error: nom::Err<ParseFailure<'_>>) -> String {
     format_nom_error("Parsing", source, error)
 }
 
@@ -576,24 +578,31 @@ fn is_identifier_continue(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '_'
 }
 
-fn format_nom_error(phase: &str, source: &str, error: NomError<'_>) -> String {
+fn format_nom_error(phase: &str, source: &str, error: nom::Err<ParseFailure<'_>>) -> String {
     match error {
         nom::Err::Error(error) | nom::Err::Failure(error) => {
-            if !error.input.is_empty() && !is_slice_from_source(source, error.input) {
-                let detail = error.input.trim();
-                if let Some(offset) = find_custom_parser_failure_offset(source, detail) {
-                    let (line, column) = line_column(source, offset);
-                    let mut message =
-                        format!("{phase} error at line {line}, column {column}: {detail}");
-                    if let Some((source_line, caret_column)) = source_line_at(source, offset) {
-                        message.push_str(&format!(
-                            "\n  {source_line}\n  {}^ parsing stopped here",
-                            " ".repeat(caret_column.saturating_sub(1))
-                        ));
-                    }
-                    return message;
+            if let Some(message) = error.message {
+                // A located failure carries the remaining source at the point
+                // the parser failed, so the position is read off it directly.
+                // An unlocated one has no position of its own, so the source is
+                // searched for it; with no match the message is shown unplaced.
+                let offset = if error.located {
+                    Some(source.len().saturating_sub(error.input.len()))
+                } else {
+                    find_custom_parser_failure_offset(source, message)
+                };
+                let Some(offset) = offset else {
+                    return format!("{phase} error: {message}");
+                };
+                let (line, column) = line_column(source, offset);
+                let mut text = format!("{phase} error at line {line}, column {column}: {message}");
+                if let Some((source_line, caret_column)) = source_line_at(source, offset) {
+                    text.push_str(&format!(
+                        "\n  {source_line}\n  {}^ parsing stopped here",
+                        " ".repeat(caret_column.saturating_sub(1))
+                    ));
                 }
-                return format!("{phase} error: {detail}");
+                return text;
             }
 
             let offset = source.len().saturating_sub(error.input.len());
@@ -619,36 +628,14 @@ fn format_nom_error(phase: &str, source: &str, error: NomError<'_>) -> String {
     }
 }
 
+/// Position of an unlocated custom parser failure, found by searching the
+/// source for the construct its message describes.
+///
+/// Only declaration-level errors are still raised without a position (see
+/// `user_syntax_failure_unlocated` in the parser). Every other custom error
+/// carries its own position and never reaches this function.
 fn find_custom_parser_failure_offset(source: &str, detail: &str) -> Option<usize> {
     let mask = code_byte_mask(source);
-    if detail.contains("stale syntax `let`") {
-        return find_word(source, &mask, "let", 0);
-    }
-    if detail.contains("stale syntax `if (...)`") {
-        let mut cursor = 0;
-        while let Some(pos) = find_word(source, &mask, "if", cursor) {
-            let next = skip_non_code_ws(source, &mask, pos + 2);
-            if source[next..].starts_with('(') {
-                return Some(pos);
-            }
-            cursor = pos + 2;
-        }
-        return None;
-    }
-    if detail.contains("stale syntax `val mut`") {
-        let mut cursor = 0;
-        while let Some(pos) = find_word(source, &mask, "val", cursor) {
-            let next = skip_non_code_ws(source, &mask, pos + 3);
-            if starts_with_word_at(source, &mask, next, "mut") {
-                return Some(pos);
-            }
-            cursor = pos + 3;
-        }
-        return None;
-    }
-    if detail.contains("stale syntax `Unit`") {
-        return find_word(source, &mask, "Unit", 0);
-    }
     if detail.contains("stale function declaration syntax") {
         let mut cursor = 0;
         while let Some(pos) = find_word(source, &mask, "fun", cursor) {
@@ -808,210 +795,7 @@ fn find_custom_parser_failure_offset(source: &str, detail: &str) -> Option<usize
         }
         return None;
     }
-    if detail
-        .contains("built-in constructors for Option or Result do not take source type arguments")
-    {
-        for prefix in ["Option::Some", "Option::None", "Result::Ok", "Result::Err"] {
-            let mut cursor = 0;
-            while let Some(pos) = find_code_substring(source, &mask, prefix, cursor) {
-                let after = pos + prefix.len();
-                let after_ok = source
-                    .get(after..)
-                    .and_then(|s| s.chars().next())
-                    .is_none_or(|ch| !is_identifier_continue(ch));
-                if after_ok {
-                    let next = skip_non_code_ws(source, &mask, after);
-                    if source[next..].starts_with('<') {
-                        return Some(pos);
-                    }
-                }
-                cursor = after;
-            }
-        }
-        return None;
-    }
-    if detail.contains("unqualified Option value construction") {
-        for word in ["Some", "None"] {
-            let mut cursor = 0;
-            while let Some(pos) = find_word(source, &mask, word, cursor) {
-                if prev_non_code_two_bytes(source, &mask, pos) != Some(*b"::")
-                    && !is_match_arm_pattern(source, &mask, pos + word.len())
-                {
-                    return Some(pos);
-                }
-                cursor = pos + word.len();
-            }
-        }
-        return None;
-    }
-    if detail.contains("traditional Result value construction") {
-        for word in ["Ok", "Err"] {
-            let mut cursor = 0;
-            while let Some(pos) = find_word(source, &mask, word, cursor) {
-                if prev_non_code_two_bytes(source, &mask, pos) != Some(*b"::") {
-                    let next = skip_non_code_ws(source, &mask, pos + word.len());
-                    if source[next..].starts_with('(')
-                        && !is_match_arm_pattern(source, &mask, pos + word.len())
-                    {
-                        return Some(pos);
-                    }
-                }
-                cursor = pos + word.len();
-            }
-        }
-        return None;
-    }
-    if detail.contains("traditional calls like") {
-        return find_traditional_call_offset(source, &mask);
-    }
-    if detail.contains("anonymous exact-once scopes") {
-        let mut i = 0;
-        while i < source.len() {
-            if mask[i] && source.as_bytes()[i] == b'{' {
-                let next = skip_non_code_ws(source, &mask, i + 1);
-                if source[next..].starts_with("||") {
-                    return Some(next);
-                }
-                if source[next..].starts_with('|') {
-                    let end = skip_balanced(source, &mask, next, '|', '|');
-                    if source[next..end].contains(',') {
-                        return Some(next);
-                    }
-                }
-            }
-            i += 1;
-        }
-        return None;
-    }
-    if detail.contains("directly follows a value starts an index") {
-        return find_broken_index_offset(source, &mask);
-    }
-    if detail.contains("`??` needs a fallback value on its right") {
-        // Point at the `??` that has nothing usable after it: end of input, a
-        // closing delimiter or separator, or a keyword that starts a
-        // declaration or clause.
-        const NOT_A_VALUE: [&str; 17] = [
-            "val", "fun", "record", "enum", "form", "context", "impl", "import", "export", "pub",
-            "mut", "then", "else", "match", "while", "with", "where",
-        ];
-        let bytes = source.as_bytes();
-        let mut first = None;
-        let mut i = 0;
-        while i + 1 < bytes.len() {
-            if mask[i] && mask[i + 1] && bytes[i] == b'?' && bytes[i + 1] == b'?' {
-                first.get_or_insert(i);
-                // String literals are masked as non-code, so skip only
-                // whitespace and comments: a string is a valid fallback value.
-                let mut next = i + 2;
-                while next < bytes.len() {
-                    if bytes[next].is_ascii_whitespace() {
-                        next += 1;
-                    } else if source[next..].starts_with("//") {
-                        next += source[next..].find('\n').unwrap_or(source.len() - next);
-                    } else if source[next..].starts_with("/*") {
-                        next += source[next + 2..]
-                            .find("*/")
-                            .map_or(source.len() - next, |p| p + 4);
-                    } else {
-                        break;
-                    }
-                }
-                let missing = next >= bytes.len()
-                    || matches!(bytes[next], b')' | b']' | b'}' | b';' | b',')
-                    || NOT_A_VALUE
-                        .iter()
-                        .any(|word| starts_with_word_at(source, &mask, next, word));
-                if missing {
-                    return Some(i);
-                }
-                i += 2;
-                continue;
-            }
-            i += 1;
-        }
-        return first;
-    }
-    if detail.contains("an argument tuple such as") {
-        let bytes = source.as_bytes();
-        let mut i = 0;
-        while i < source.len() {
-            if mask[i] && bytes[i] == b'(' {
-                let end = skip_balanced(source, &mask, i, '(', ')');
-                if has_top_level_comma(source, &mask, i + 1, end.saturating_sub(1)) {
-                    let pipe = skip_non_code_ws(source, &mask, end);
-                    if source[pipe..].starts_with("|>") {
-                        let scope = skip_non_code_ws(source, &mask, pipe + 2);
-                        if source[scope..].starts_with('{') {
-                            return Some(scope);
-                        }
-                    }
-                }
-            }
-            i += 1;
-        }
-        return None;
-    }
     None
-}
-
-/// Whether `source[start..end]` holds a comma outside any nested bracket.
-fn has_top_level_comma(source: &str, mask: &[bool], start: usize, end: usize) -> bool {
-    let mut depth = 0usize;
-    for (index, byte) in source.as_bytes()[start..end].iter().enumerate() {
-        if !mask[start + index] {
-            continue;
-        }
-        match byte {
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-            b',' if depth == 0 => return true,
-            _ => {}
-        }
-    }
-    false
-}
-
-fn find_traditional_call_offset(source: &str, mask: &[bool]) -> Option<usize> {
-    const NON_CALL_KEYWORDS: &[&str] = &[
-        "fun", "val", "mut", "record", "enum", "form", "takes", "impl", "context", "match", "then",
-        "else", "while", "if", "with", "within", "where", "import", "export", "pub", "as", "clone",
-        "freeze", "Ok", "Err", "Some", "None", "true", "false",
-    ];
-
-    let mut i = 0;
-    while i < source.len() {
-        if !mask[i] {
-            i += 1;
-            continue;
-        }
-        let ch = source[i..].chars().next()?;
-        if !(ch.is_ascii_alphabetic() || ch == '_') {
-            i += ch.len_utf8();
-            continue;
-        }
-        let Some(end) = scan_ident_end(source, mask, i) else {
-            i += ch.len_utf8();
-            continue;
-        };
-        let ident = &source[i..end];
-        if !NON_CALL_KEYWORDS.contains(&ident) {
-            let next = skip_non_code_ws(source, mask, end);
-            if source[next..].starts_with('(') && !is_match_arm_pattern(source, mask, end) {
-                return Some(i);
-            }
-        }
-        i = end;
-    }
-    None
-}
-
-fn is_match_arm_pattern(source: &str, mask: &[bool], after_ident: usize) -> bool {
-    let mut next = skip_non_code_ws(source, mask, after_ident);
-    if source[next..].starts_with('(') {
-        next = skip_balanced(source, mask, next, '(', ')');
-        next = skip_non_code_ws(source, mask, next);
-    }
-    source[next..].starts_with("=>")
 }
 
 fn find_inside_form_or_takes<F>(source: &str, mask: &[bool], keyword: &str, f: F) -> Option<usize>
@@ -1104,56 +888,6 @@ fn code_byte_mask(source: &str) -> Vec<bool> {
     mask
 }
 
-/// Locate the `[` of an index (a `[` directly after a value) that has no
-/// expression or no closing `]`.
-///
-/// Among the adjacent `[` in the source, the first one that is empty, never
-/// closed, or ends in an operator is the broken one. When every one looks
-/// complete, the first is reported.
-fn find_broken_index_offset(source: &str, mask: &[bool]) -> Option<usize> {
-    let bytes = source.as_bytes();
-    let mut first = None;
-    for i in 1..bytes.len() {
-        if !mask[i] || bytes[i] != b'[' {
-            continue;
-        }
-        let prev = bytes[i - 1];
-        let follows_value = prev.is_ascii_alphanumeric()
-            || matches!(prev, b'_' | b')' | b']' | b'}' | b'"' | b'\'');
-        if !follows_value {
-            continue;
-        }
-        first.get_or_insert(i);
-
-        let mut depth = 0usize;
-        let mut close = None;
-        for (offset, byte) in bytes[i..].iter().enumerate() {
-            if !mask[i + offset] {
-                continue;
-            }
-            match byte {
-                b'[' => depth += 1,
-                b']' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        close = Some(i + offset);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let Some(close) = close else {
-            return Some(i);
-        };
-        let content = source[i + 1..close].trim();
-        if content.is_empty() || content.ends_with(|ch: char| "+-*/%<>=!&|,.?:".contains(ch)) {
-            return Some(i);
-        }
-    }
-    first
-}
-
 fn skip_non_code_ws(source: &str, mask: &[bool], mut idx: usize) -> usize {
     let bytes = source.as_bytes();
     while idx < bytes.len() {
@@ -1234,18 +968,6 @@ fn find_word(source: &str, mask: &[bool], word: &str, from: usize) -> Option<usi
             return Some(pos);
         }
         search_from = pos + word.len();
-    }
-    None
-}
-
-fn find_code_substring(source: &str, mask: &[bool], needle: &str, from: usize) -> Option<usize> {
-    let mut search_from = from;
-    while let Some(rel) = source[search_from..].find(needle) {
-        let pos = search_from + rel;
-        if (pos..pos + needle.len()).all(|idx| mask[idx]) {
-            return Some(pos);
-        }
-        search_from = pos + needle.len();
     }
     None
 }
@@ -1668,5 +1390,64 @@ fun make_quote: () -> Quote = {
         let err = parse_program(source).expect_err("an index needs an expression");
         let message = format_parse_error(source, err);
         assert!(message.contains("at line 3, column 15"), "{message}");
+    }
+
+    /// Parse `source`, expect a syntax failure, and return the reported
+    /// `(line, column)` of the `parsing stopped here` position.
+    fn parse_failure_position(source: &str) -> (usize, usize, String) {
+        let err = parse_program(source).expect_err("source should not parse");
+        let message = format_parse_error(source, err);
+        let header = message
+            .split("at line ")
+            .nth(1)
+            .unwrap_or_else(|| panic!("diagnostic without a position: {message}"));
+        let mut parts = header.split(", column ");
+        let line = parts.next().unwrap().parse().unwrap();
+        let column = parts
+            .next()
+            .unwrap()
+            .split(':')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        (line, column, message)
+    }
+
+    #[test]
+    fn broken_index_is_located_after_a_valid_index_on_an_earlier_line() {
+        let cases = [
+            ("xs[0 1]", 15),
+            ("xs[1 + 2", 15),
+            ("xs[]", 15),
+            ("xs[a + ]", 15),
+        ];
+        for (broken, column) in cases {
+            let source = format!(
+                "export fun run: () -> Int32 = {{\n    mut val ys = [1, 2]\n    mut val xs = [3, 4]\n    val a = ys[0]\n    val b = {broken}\n    a\n}}\n"
+            );
+            let (line, got, message) = parse_failure_position(&source);
+            assert_eq!((line, got), (5, column), "{broken}: {message}");
+            assert!(
+                message.contains("starts an index and needs an expression"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_without_right_side_is_located_after_a_valid_fallback() {
+        let cases = ["|> abs", "=> 3", "+", "?? 3"];
+        for rhs in cases {
+            let source = format!(
+                "fun mk: (n: Int32) -> Option<Int32> = {{\n    (n > 0) then {{ n Option::Some }} else {{ Option::None }}\n}}\n\nexport fun run: () -> Int32 = {{\n    val a = (0 mk) ?? 5\n    val b = (0 mk) ?? {rhs}\n    a\n}}\n"
+            );
+            let (line, column, message) = parse_failure_position(&source);
+            assert_eq!((line, column), (7, 20), "{rhs}: {message}");
+            assert!(
+                message.contains("`??` needs a fallback value on its right"),
+                "{message}"
+            );
+        }
     }
 }

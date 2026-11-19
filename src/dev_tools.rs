@@ -116,7 +116,7 @@ impl DevTools {
         }
     }
 
-    fn report_parse_error(source: &str, error: nom::Err<nom::error::Error<&str>>) {
+    fn report_parse_error(source: &str, error: nom::Err<crate::parser::ParseFailure<'_>>) {
         eprintln!("{}", "Parse Error:".red().bold());
         eprintln!("  {} {}", "→".red(), format_parse_error(source, error));
     }

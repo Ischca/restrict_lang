@@ -10014,6 +10014,21 @@ impl TypeChecker {
             }
         }
 
+        // The get function is looked up among functions only. Locals,
+        // parameters, lambda parameters, and pattern binders that happen to
+        // share its name must neither hide it nor be called in its place, so
+        // the call does not go through the general callee resolution.
+        let func_info = self.functions.get(&getter).cloned().ok_or_else(|| {
+            TypeError::IndexGetterNotInScope {
+                container: format_typed_type(&container_ty),
+                getter: kind.getter().to_string(),
+            }
+        })?;
+        if self.provisional_function_returns.contains(&getter) {
+            return Err(TypeError::CannotInferType(format!(
+                "function '{getter}' is used before its return type has been inferred; add an explicit return annotation"
+            )));
+        }
         let getter_call = CallExpr {
             function: Box::new(Expr {
                 id: call.function.id,
@@ -10021,7 +10036,7 @@ impl TypeChecker {
             }),
             args: call.args.clone(),
         };
-        self.check_call_expr_with_expected(&getter_call, expected_return)
+        self.check_function_call_with_inference(&func_info, &getter_call, expected_return)
     }
 
     fn enum_variant_payload(&self, path: &VariantPath) -> Result<Option<TypedType>, TypeError> {

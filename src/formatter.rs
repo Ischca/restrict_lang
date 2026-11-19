@@ -902,4 +902,31 @@ a
         assert!(formatted.contains("val d = \"s\"[0]"), "{formatted}");
         assert_eq!(format_source(&formatted).unwrap(), formatted);
     }
+
+    #[test]
+    fn keeps_an_index_after_a_parenthesized_expression() {
+        let input = r#"fun demo:(xs:List<Int32>,m:StringMap<Int32>)->Int32={
+val a=(xs)[1]
+val b=(grid)[0][1]
+val c=(xs)[1].name
+val d=(xs)[1] |> double
+val e=(m)["k"] ?? 0
+val f=(1 mk)[1]
+a
+}
+"#;
+        let expected = r#"fun demo: (xs: List<Int32>, m: StringMap<Int32>) -> Int32 = {
+    val a = (xs)[1]
+    val b = (grid)[0][1]
+    val c = (xs)[1].name
+    val d = (xs)[1] |> double
+    val e = (m)["k"] ?? 0
+    val f = (1 mk)[1]
+    a
+}
+"#;
+        let formatted = format_source(input).unwrap();
+        assert_eq!(formatted, expected);
+        assert_eq!(format_source(&formatted).unwrap(), formatted);
+    }
 }

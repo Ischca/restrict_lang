@@ -4095,6 +4095,33 @@ fun main: () -> Int32 = {
     }
 
     #[test]
+    fn syntax_error_diagnostics_point_at_the_failing_token_not_an_earlier_valid_one() {
+        let uri = Url::parse("file:///tmp/diagnostic_position.rl").unwrap();
+
+        // The valid `ys[0]` on line 4 comes before the broken index on line 5.
+        let index = "export fun run: () -> Int32 = {\n    mut val ys = [1, 2]\n    mut val xs = [3, 4]\n    val a = ys[0]\n    val b = xs[0 1]\n    a\n}\n";
+        let diagnostics = collect_diagnostics_for_source(&uri, index);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].range.start.line, 4, "{:?}", diagnostics[0]);
+        assert_eq!(
+            diagnostics[0].range.start.character, 14,
+            "{:?}",
+            diagnostics[0]
+        );
+
+        // The valid `??` on line 6 comes before the broken one on line 7.
+        let fallback = "fun mk: (n: Int32) -> Option<Int32> = {\n    (n > 0) then { n Option::Some } else { Option::None }\n}\n\nexport fun run: () -> Int32 = {\n    val a = (0 mk) ?? 5\n    val b = (0 mk) ?? |> abs\n    a\n}\n";
+        let diagnostics = collect_diagnostics_for_source(&uri, fallback);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].range.start.line, 6, "{:?}", diagnostics[0]);
+        assert_eq!(
+            diagnostics[0].range.start.character, 19,
+            "{:?}",
+            diagnostics[0]
+        );
+    }
+
+    #[test]
     fn type_error_diagnostic_hides_projection_details() {
         let message = lsp_type_error_message(&TypeError::UnresolvedProjection(
             "?0 as Container.Mapped<String>".to_string(),

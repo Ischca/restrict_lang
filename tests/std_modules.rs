@@ -1052,3 +1052,58 @@ export fun main: () -> Int32 = {
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn index_access_on_maps_ignores_locals_named_like_the_get_functions_in_wasm() {
+    let result = run_main_i32(
+        r#"
+import std.map.*
+
+fun fake_smap: (m: StringMap<Int32>, key: String) -> Int32 = {
+    99
+}
+
+fun fake_imap: (m: IntMap<Int32>, key: Int32) -> Int32 = {
+    99
+}
+
+fun with_smap_param: (smap_get: (StringMap<Int32>, String) -> Int32, m: StringMap<Int32>) -> Int32 = {
+    m["k"] ?? 0
+}
+
+fun with_imap_param: (imap_get: (IntMap<Int32>, Int32) -> Int32, m: IntMap<Int32>) -> Int32 = {
+    m[3] ?? 0
+}
+
+fun with_smap_value: (smap_get: Int32, m: StringMap<Int32>) -> Int32 = {
+    (m["k"] ?? 0) + smap_get
+}
+
+export fun main: () -> Int32 = {
+    val m0: StringMap<Int32> = () smap_empty
+    val m1 = (m0, "k", 5) smap_put
+    val m2: StringMap<Int32> = () smap_empty
+    val m3 = (m2, "k", 6) smap_put
+    val m4: StringMap<Int32> = () smap_empty
+    val m5 = (m4, "k", 7) smap_put
+    val i0: IntMap<Int32> = () imap_empty
+    val i1 = (i0, 3, 11) imap_put
+    val i2: IntMap<Int32> = () imap_empty
+    val i3 = (i2, 3, 12) imap_put
+
+    val a = (fake_smap, m1) with_smap_param
+    val b = (fake_imap, i1) with_imap_param
+    val c = (100, m3) with_smap_value
+
+    val smap_get = 1000
+    val imap_get = 10000
+    mut val m6 = m5
+    mut val i4 = i3
+    val d = (m6["k"] ?? 0) + (i4[3] ?? 0)
+    a + b + c + d + (smap_get / 1000) + (imap_get / 10000)
+}
+"#,
+    );
+    // 5 + 11 + 106 + (7 + 12) + 1 + 1
+    assert_eq!(result, 143);
+}

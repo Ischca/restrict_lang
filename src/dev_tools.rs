@@ -1,6 +1,6 @@
 use crate::check_v001_release_surface;
 use crate::codegen::WasmCodeGen;
-use crate::diagnostics::format_parse_error;
+use crate::diagnostics::{format_parse_error, format_type_error_at};
 use crate::ir::builder::build_checked_ir;
 use crate::module::resolve_program_imports_for_file;
 use crate::parser::parse_program;
@@ -79,7 +79,7 @@ impl DevTools {
         // Type check and retain the exact facts used by production codegen.
         let mut type_checker = TypeChecker::new();
         if let Err(e) = type_checker.check_program(&ast) {
-            Self::report_type_error(&content, e);
+            Self::report_type_error(&content, e, type_checker.error_span());
             return;
         }
         if let Err(e) = check_v001_release_surface(&ast, &type_checker) {
@@ -121,9 +121,20 @@ impl DevTools {
         eprintln!("  {} {}", "→".red(), format_parse_error(source, error));
     }
 
-    fn report_type_error(_source: &str, error: crate::type_checker::TypeError) {
+    fn report_type_error(
+        source: &str,
+        error: crate::type_checker::TypeError,
+        span: Option<crate::ast::Span>,
+    ) {
         eprintln!("{}", "Type Error:".red().bold());
         eprintln!("  {} {}", "→".red(), error);
+        if span.is_some() {
+            // The located report repeats the message and adds the position.
+            let located = format_type_error_at(source, &error, span);
+            if let Some((_, location)) = located.split_once('\n') {
+                eprintln!("{location}");
+            }
+        }
     }
 
     /// Generate language server protocol responses

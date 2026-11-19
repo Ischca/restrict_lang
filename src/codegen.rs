@@ -16395,6 +16395,7 @@ impl WasmCodeGen {
             function: Box::new(Expr {
                 id: call.function.id,
                 kind: ExprKind::Ident(getter),
+                span: call.function.span,
             }),
             args: call.args.clone(),
         }))

@@ -594,21 +594,69 @@ impl NodeId {
 /// Node ids are identity metadata, not structure. `PartialEq` therefore
 /// compares only `kind`, so structural AST comparisons (e.g. parser
 /// tests) are independent of numbering state.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Expr {
     /// Stable node id (`NodeId::DUMMY` until numbering)
     pub id: NodeId,
     /// The expression variant
     pub kind: ExprKind,
+    /// Source range of the expression in the root source, when the parser
+    /// recorded one. Diagnostics only: it is neither compared nor printed.
+    pub span: Option<Span>,
+}
+
+impl std::fmt::Debug for Expr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Expr")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .finish()
+    }
+}
+
+/// Source range of an expression, stored as distances from the *end* of the
+/// source.
+///
+/// The parser only holds the unconsumed rest of its input, so it cannot know
+/// absolute offsets. It records how many bytes were left when the expression
+/// began (`start_rest`, after leading whitespace and comments) and when it
+/// ended (`end_rest`, right after its last token). A diagnostic that has the
+/// full source turns them into byte offsets with [`Span::offsets`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Span {
+    pub start_rest: usize,
+    pub end_rest: usize,
+}
+
+impl Span {
+    /// Byte offsets `(start, end)` of the range in `source`, or `None` when the
+    /// span does not fit the source (it belongs to a different source text).
+    pub fn offsets(&self, source: &str) -> Option<(usize, usize)> {
+        if self.start_rest > source.len() || self.end_rest > self.start_rest {
+            return None;
+        }
+        let start = source.len() - self.start_rest;
+        let end = source.len() - self.end_rest;
+        (source.is_char_boundary(start) && source.is_char_boundary(end)).then_some((start, end))
+    }
 }
 
 impl Expr {
-    /// Construct an unnumbered expression node.
+    /// Construct an unnumbered expression node without a source range.
     pub fn new(kind: ExprKind) -> Self {
         Expr {
             id: NodeId::DUMMY,
             kind,
+            span: None,
         }
+    }
+
+    /// Give this expression `span` unless it already has one.
+    pub fn with_span_if_missing(mut self, span: Span) -> Self {
+        if self.span.is_none() {
+            self.span = Some(span);
+        }
+        self
     }
 }
 
@@ -1281,6 +1329,15 @@ pub fn assign_node_ids(program: &mut Program) -> u32 {
 /// instantiation-specific facts do not describe the source nodes.
 pub fn strip_expr_ids(expr: &mut Expr) {
     visit_expr_subtree_mut(expr, false, &mut |expr, _| expr.id = NodeId::DUMMY);
+}
+
+/// Drop the source ranges of every expression in `decl`.
+///
+/// Ranges describe the source text the parser read. A declaration spliced in
+/// from another module belongs to a different text, so its ranges would point
+/// at unrelated places of the root source.
+pub fn strip_top_decl_spans(decl: &mut TopDecl) {
+    visit_top_decl_exprs_mut(decl, &mut |expr, _| expr.span = None);
 }
 
 /// Rewrite every bare qualified variant in value position into the

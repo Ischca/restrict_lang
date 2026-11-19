@@ -84,6 +84,55 @@ impl<'a> From<nom::error::Error<&'a str>> for ParseFailure<'a> {
 /// Type alias for parser results.
 type ParseResult<'a, T> = IResult<&'a str, T, ParseFailure<'a>>;
 
+/// The remaining source starting at the first token of `input`.
+fn token_start(input: &str) -> &str {
+    skip(input).map_or(input, |(rest, ())| rest)
+}
+
+/// The source range from the first token of `start` up to `end`, the
+/// remaining input right after the last token.
+fn span_between(start: &str, end: &str) -> Span {
+    Span {
+        start_rest: token_start(start).len(),
+        end_rest: end.len(),
+    }
+}
+
+/// Record the range `start..end` on `expr` unless the parser already recorded
+/// a narrower one (a parenthesized expression keeps the range of its content).
+fn spanned(expr: Expr, start: &str, end: &str) -> Expr {
+    expr.with_span_if_missing(span_between(start, end))
+}
+
+/// Record on `expr` a range that begins where `first` begins and ends at
+/// `end`. For expressions built around an already parsed leftmost operand.
+fn grown_from(expr: Expr, first: Option<Span>, end: &str) -> Expr {
+    match first {
+        Some(first_span) => expr.with_span_if_missing(Span {
+            start_rest: first_span.start_rest,
+            end_rest: end.len(),
+        }),
+        None => expr,
+    }
+}
+
+/// A range that begins at the first token of `start`, for [`grown_from`]. Use
+/// this instead of the leftmost operand's own range when that operand may be
+/// parenthesized, since a parenthesized expression keeps the range of its
+/// content and the enclosing expression must still begin at the `(`.
+fn begins_at(start: &str) -> Option<Span> {
+    Some(span_between(start, start))
+}
+
+/// Run an expression parser and record its source range on the result.
+fn with_source_span<'a>(
+    input: &'a str,
+    parser: fn(&'a str) -> ParseResult<'a, Expr>,
+) -> ParseResult<'a, Expr> {
+    let (rest, expr) = parser(input)?;
+    Ok((rest, spanned(expr, input, rest)))
+}
+
 fn lift_error(error: nom::Err<nom::error::Error<&str>>) -> nom::Err<ParseFailure<'_>> {
     error.map(ParseFailure::from)
 }
@@ -878,6 +927,10 @@ fn record_lit(input: &str) -> ParseResult<'_, RecordLit> {
 
 #[allow(dead_code)]
 fn unary_expr(input: &str) -> ParseResult<'_, Expr> {
+    with_source_span(input, unary_expr_unspanned)
+}
+
+fn unary_expr_unspanned(input: &str) -> ParseResult<'_, Expr> {
     alt((
         |input| {
             let (input, _) = expect_token(Token::Minus)(input)?;
@@ -906,6 +959,10 @@ fn unary_expr(input: &str) -> ParseResult<'_, Expr> {
 }
 
 fn atom_expr(input: &str) -> ParseResult<'_, Expr> {
+    with_source_span(input, atom_expr_unspanned)
+}
+
+fn atom_expr_unspanned(input: &str) -> ParseResult<'_, Expr> {
     alt((
         literal,
         unit_expr,
@@ -1052,6 +1109,11 @@ fn lambda_param(input: &str) -> ParseResult<'_, LambdaParam> {
 ///
 /// Both forms elaborate to an ordinary lambda whose body is an ordinary block.
 fn scoped_lambda_block(input: &str) -> ParseResult<'_, Expr> {
+    with_source_span(input, scoped_lambda_block_unspanned)
+}
+
+fn scoped_lambda_block_unspanned(input: &str) -> ParseResult<'_, Expr> {
+    let scope_start = input;
     let (input, _) = expect_token(Token::LBrace)(input)?;
 
     let (input, params, implicit_focus) =
@@ -1072,12 +1134,15 @@ fn scoped_lambda_block(input: &str) -> ParseResult<'_, Expr> {
             )
         };
 
-    let (input, body) = block_expr_body(input)?;
+    let (after_body, body) = block_expr_body(input)?;
+    let scope = span_between(scope_start, after_body);
+    let mut body = Expr::new(ExprKind::Block(body));
+    body.span = Some(scope);
     Ok((
-        input,
+        after_body,
         Expr::new(ExprKind::Lambda(LambdaExpr {
             params,
-            body: Box::new(Expr::new(ExprKind::Block(body))),
+            body: Box::new(body),
             implicit_focus,
         })),
     ))
@@ -1394,6 +1459,7 @@ fn match_arm(input: &str) -> ParseResult<'_, MatchArm> {
 }
 
 fn match_expr(input: &str) -> ParseResult<'_, Expr> {
+    let start = input;
     let (input, expr) = pipe_expr(input)?;
     let (input, arms) = opt(preceded(
         expect_token(Token::Match),
@@ -1405,35 +1471,39 @@ fn match_expr(input: &str) -> ParseResult<'_, Expr> {
     ))(input)?;
 
     match arms {
-        Some(arms) => Ok((
-            input,
-            Expr::new(ExprKind::Match(MatchExpr {
+        Some(arms) => {
+            let first = begins_at(start);
+            let matched = Expr::new(ExprKind::Match(MatchExpr {
                 expr: Box::new(expr),
                 arms,
                 origin: MatchOrigin::Source,
-            })),
-        )),
+            }));
+            Ok((input, grown_from(matched, first, input)))
+        }
         None => Ok((input, expr)),
     }
 }
 
 fn while_expr(input: &str) -> ParseResult<'_, Expr> {
+    let start = input;
     let (input, expr) = match_expr(input)?;
     let (input, body) = opt(preceded(expect_token(Token::While), block_expr))(input)?;
 
     match body {
-        Some(body) => Ok((
-            input,
-            Expr::new(ExprKind::While(WhileExpr {
+        Some(body) => {
+            let first = begins_at(start);
+            let looped = Expr::new(ExprKind::While(WhileExpr {
                 condition: Box::new(expr),
                 body,
-            })),
-        )),
+            }));
+            Ok((input, grown_from(looped, first, input)))
+        }
         None => Ok((input, expr)),
     }
 }
 
 fn then_expr(input: &str) -> ParseResult<'_, Expr> {
+    let start = input;
     let (input, first_cond) = while_expr(input)?;
     let (input, then_part) = opt(preceded(
         expect_token(Token::Then),
@@ -1455,15 +1525,14 @@ fn then_expr(input: &str) -> ParseResult<'_, Expr> {
                 .into_iter()
                 .map(|(_, cond, _, block)| (Box::new(cond), block))
                 .collect();
-            Ok((
-                input,
-                Expr::new(ExprKind::Then(ThenExpr {
-                    condition: Box::new(first_cond),
-                    then_block,
-                    else_ifs,
-                    else_block,
-                })),
-            ))
+            let first = begins_at(start);
+            let conditional = Expr::new(ExprKind::Then(ThenExpr {
+                condition: Box::new(first_cond),
+                then_block,
+                else_ifs,
+                else_block,
+            }));
+            Ok((input, grown_from(conditional, first, input)))
         }
         None => Ok((input, first_cond)),
     }
@@ -1537,6 +1606,7 @@ fn binary_expr(input: &str) -> ParseResult<'_, Expr> {
 }
 
 fn binary_expr_min_precedence(input: &str, min_precedence: u8) -> ParseResult<'_, Expr> {
+    let start = input;
     let (mut input, mut left) = call_expr(input)?;
 
     while let Ok((after_op, op)) = binary_op(input) {
@@ -1552,11 +1622,13 @@ fn binary_expr_min_precedence(input: &str, min_precedence: u8) -> ParseResult<'_
         }
 
         let (after_right, right) = binary_expr_min_precedence(after_op, precedence + 1)?;
-        left = Expr::new(ExprKind::Binary(BinaryExpr {
+        let first = begins_at(start);
+        let combined = Expr::new(ExprKind::Binary(BinaryExpr {
             left: Box::new(left),
             op,
             right: Box::new(right),
         }));
+        left = grown_from(combined, first, after_right);
         input = after_right;
     }
 
@@ -1564,11 +1636,13 @@ fn binary_expr_min_precedence(input: &str, min_precedence: u8) -> ParseResult<'_
 }
 
 fn pipe_expr(input: &str) -> ParseResult<'_, Expr> {
+    let start = input;
     let (mut input, mut expr) = binary_expr(input)?;
 
     loop {
         if let Ok((after_op, ())) = fallback_op(input) {
-            let (after_stage, stage) = fallback_stage(fallback_op_start(input), after_op, expr)?;
+            let (after_stage, stage) =
+                fallback_stage(start, fallback_op_start(input), after_op, expr)?;
             expr = stage;
             input = after_stage;
             continue;
@@ -1577,7 +1651,7 @@ fn pipe_expr(input: &str) -> ParseResult<'_, Expr> {
         let Ok((after_op, op)) = pipe_op(input) else {
             break;
         };
-        match pipe_stage(after_op, op, &expr) {
+        match pipe_stage(input, after_op, op, &expr) {
             Ok((after_stage, stage)) => {
                 expr = stage;
                 input = after_stage;
@@ -1612,14 +1686,23 @@ fn fallback_op_start(input: &str) -> &str {
 ///
 /// The fallback sits in the `None` arm, which cannot see the `Some` binder, so
 /// the binder name can never capture a name written in the fallback.
-fn fallback_stage<'a>(op: &'a str, input: &'a str, value: Expr) -> ParseResult<'a, Expr> {
+fn fallback_stage<'a>(
+    start: &'a str,
+    op: &'a str,
+    input: &'a str,
+    value: Expr,
+) -> ParseResult<'a, Expr> {
     let (input, fallback) = fallback_rhs(op, input)?;
-    Ok((input, fallback_match(value, fallback)))
+    Ok((input, fallback_match(value, fallback, start, input)))
 }
 
-fn fallback_match(value: Expr, fallback: Expr) -> Expr {
+/// The expansion covers the whole `value ?? fallback` syntax: it starts at
+/// `start`, the source where `value` begins, and ends at `end`, the source
+/// right after the fallback.
+fn fallback_match(value: Expr, fallback: Expr, start: &str, end: &str) -> Expr {
     let payload = FALLBACK_BINDER.to_string();
-    Expr::new(ExprKind::Match(MatchExpr {
+    let first = begins_at(start);
+    let expanded = Expr::new(ExprKind::Match(MatchExpr {
         expr: Box::new(value),
         arms: vec![
             MatchArm {
@@ -1638,7 +1721,8 @@ fn fallback_match(value: Expr, fallback: Expr) -> Expr {
             },
         ],
         origin: MatchOrigin::Fallback,
-    }))
+    }));
+    grown_from(expanded, first, end)
 }
 
 /// Binder of the `Some` arm of an expanded `??`.
@@ -1657,6 +1741,7 @@ const FALLBACK_BINDER: &str = "fallback$payload";
 /// `op` is the source from the `??` this right side belongs to; a missing right
 /// side is reported there.
 fn fallback_rhs<'a>(op: &'a str, input: &'a str) -> ParseResult<'a, Expr> {
+    let rhs_start = input;
     let (input, rhs) = match lex_token(input) {
         Ok((_, Token::Return)) => match return_expr(input) {
             Ok(parsed) => parsed,
@@ -1674,7 +1759,7 @@ fn fallback_rhs<'a>(op: &'a str, input: &'a str) -> ParseResult<'a, Expr> {
 
     if let Ok((after_op, ())) = fallback_op(input) {
         let (input, inner) = fallback_rhs(fallback_op_start(input), after_op)?;
-        return Ok((input, fallback_match(rhs, inner)));
+        return Ok((input, fallback_match(rhs, inner, rhs_start, input)));
     }
     Ok((input, rhs))
 }
@@ -1691,10 +1776,21 @@ fn fallback_rhs<'a>(op: &'a str, input: &'a str) -> ParseResult<'a, Expr> {
 /// ```
 ///
 /// The scoped forms elaborate to the same calls as their same-line spellings.
-fn pipe_stage<'a>(input: &'a str, op: PipeOp, object: &Expr) -> ParseResult<'a, Expr> {
+///
+/// A stage's expressions (the pipe, or the call a scoped stage elaborates to)
+/// cover the stage itself, from its `|>` to its end, not the piped object. In a
+/// multi-line pipeline the failing stage is then the line a diagnostic points
+/// at; the object keeps its own range. `op_start` is the source at the `|>`.
+fn pipe_stage<'a>(
+    op_start: &'a str,
+    input: &'a str,
+    op: PipeOp,
+    object: &Expr,
+) -> ParseResult<'a, Expr> {
+    let stage_first = Some(span_between(op_start, op_start));
     if matches!(op, PipeOp::Pipe) {
         if matches!(lex_token(input), Ok((_, Token::LBrace))) {
-            return anonymous_scope_application(input, object.clone());
+            return anonymous_scope_application(input, object.clone(), stage_first);
         }
 
         if let Ok((after_verb, verb)) = simple_expr(input) {
@@ -1704,10 +1800,14 @@ fn pipe_stage<'a>(input: &'a str, op: PipeOp, object: &Expr) -> ParseResult<'a, 
             {
                 return scoped_clause_suffixes(
                     after_verb,
-                    Expr::new(ExprKind::Call(CallExpr {
-                        function: Box::new(verb),
-                        args: vec![Box::new(object.clone())],
-                    })),
+                    grown_from(
+                        Expr::new(ExprKind::Call(CallExpr {
+                            function: Box::new(verb),
+                            args: vec![Box::new(object.clone())],
+                        })),
+                        stage_first,
+                        after_verb,
+                    ),
                 );
             }
         }
@@ -1736,21 +1836,26 @@ fn pipe_stage<'a>(input: &'a str, op: PipeOp, object: &Expr) -> ParseResult<'a, 
             return user_syntax_failure(target_start, TRADITIONAL_CALL_ERROR);
         }
     }
-    Ok((
-        input,
-        Expr::new(ExprKind::Pipe(PipeExpr {
-            expr: Box::new(object.clone()),
-            op,
-            target,
-        })),
-    ))
+    let piped = Expr::new(ExprKind::Pipe(PipeExpr {
+        expr: Box::new(object.clone()),
+        op,
+        target,
+    }));
+    Ok((input, grown_from(piped, stage_first, input)))
 }
 
 /// Apply an anonymous exact-once scope to `object`.
 ///
 /// `object { it * it }` and `object |> { it * it }` both elaborate to the
 /// immediate application of a unary lambda.
-fn anonymous_scope_application<'a>(input: &'a str, object: Expr) -> ParseResult<'a, Expr> {
+///
+/// `first` is the range whose start the application's own range takes: the
+/// object for `object { ... }`, the `|>` for a pipe stage.
+fn anonymous_scope_application<'a>(
+    input: &'a str,
+    object: Expr,
+    first: Option<Span>,
+) -> ParseResult<'a, Expr> {
     let scope_start = input;
     let (input, scope) = scoped_lambda_block(input)?;
     let ExprKind::Lambda(lambda) = &scope.kind else {
@@ -1759,13 +1864,11 @@ fn anonymous_scope_application<'a>(input: &'a str, object: Expr) -> ParseResult<
     if lambda.params.len() != 1 {
         return user_syntax_failure(scope_start, ANONYMOUS_SCOPE_ARITY_ERROR);
     }
-    Ok((
-        input,
-        Expr::new(ExprKind::Call(CallExpr {
-            function: Box::new(scope),
-            args: vec![Box::new(object)],
-        })),
-    ))
+    let applied = Expr::new(ExprKind::Call(CallExpr {
+        function: Box::new(scope),
+        args: vec![Box::new(object)],
+    }));
+    Ok((input, grown_from(applied, first, input)))
 }
 
 fn pipe_target(input: &str) -> ParseResult<'_, PipeTarget> {
@@ -1813,12 +1916,13 @@ fn scoped_clause_suffixes<'a>(mut input: &'a str, mut expr: Expr) -> ParseResult
         return Ok((input, expr));
     }
 
+    let first = expr.span;
     let (after_scope, scope) = scoped_lambda_block(input)?;
     let ExprKind::Call(mut call) = expr.kind else {
         unreachable!("scoped clause suffix requires a completed call")
     };
     call.args.push(Box::new(scope));
-    expr = Expr::new(ExprKind::Call(call));
+    expr = grown_from(Expr::new(ExprKind::Call(call)), first, after_scope);
     input = after_scope;
 
     while !has_newline_before_next_token(input) {
@@ -1833,10 +1937,15 @@ fn scoped_clause_suffixes<'a>(mut input: &'a str, mut expr: Expr) -> ParseResult
         }
 
         let (after_scope, scope) = scoped_lambda_block(after_target)?;
-        expr = Expr::new(ExprKind::Call(CallExpr {
-            function: Box::new(target),
-            args: vec![Box::new(expr), Box::new(scope)],
-        }));
+        let first = expr.span;
+        expr = grown_from(
+            Expr::new(ExprKind::Call(CallExpr {
+                function: Box::new(target),
+                args: vec![Box::new(expr), Box::new(scope)],
+            })),
+            first,
+            after_scope,
+        );
         input = after_scope;
     }
 
@@ -1847,6 +1956,7 @@ fn call_expr(input: &str) -> ParseResult<'_, Expr> {
     alt((
         // Multiple arguments with parentheses: (a,b,c) func - OSV syntax
         |input| {
+            let tuple_start = input;
             let (input, args) = delimited(
                 expect_token(Token::LParen),
                 separated_list0(expect_token(Token::Comma), expression),
@@ -1876,10 +1986,14 @@ fn call_expr(input: &str) -> ParseResult<'_, Expr> {
                     let (after_verb, func) = simple_expr(after_op)?;
                     return scoped_clause_suffixes(
                         after_verb,
-                        Expr::new(ExprKind::Call(CallExpr {
-                            function: Box::new(func),
-                            args: args.into_iter().map(Box::new).collect(),
-                        })),
+                        spanned(
+                            Expr::new(ExprKind::Call(CallExpr {
+                                function: Box::new(func),
+                                args: args.into_iter().map(Box::new).collect(),
+                            })),
+                            tuple_start,
+                            after_verb,
+                        ),
                     );
                 }
             }
@@ -1897,10 +2011,14 @@ fn call_expr(input: &str) -> ParseResult<'_, Expr> {
             let (input, func) = simple_expr(input)?;
             scoped_clause_suffixes(
                 input,
-                Expr::new(ExprKind::Call(CallExpr {
-                    function: Box::new(func),
-                    args: args.into_iter().map(Box::new).collect(),
-                })),
+                spanned(
+                    Expr::new(ExprKind::Call(CallExpr {
+                        function: Box::new(func),
+                        args: args.into_iter().map(Box::new).collect(),
+                    })),
+                    tuple_start,
+                    input,
+                ),
             )
         },
         // Single expression or OSV style
@@ -1946,7 +2064,7 @@ fn call_expr(input: &str) -> ParseResult<'_, Expr> {
                 }
                 let (after_expr, expr) = simple_expr(input)?;
                 if can_be_direct_osv_verb(&expr) {
-                    Ok((after_expr, expr))
+                    Ok((after_expr, (expr, after_expr)))
                 } else {
                     Err(nom::Err::Error(ParseFailure::new(input, ErrorKind::Tag)))
                 }
@@ -1956,11 +2074,15 @@ fn call_expr(input: &str) -> ParseResult<'_, Expr> {
                 Ok((input, first))
             } else {
                 // OSV: obj subj.verb => subj.verb(obj)
-                let result = rest.into_iter().fold(first, |arg, func| {
-                    Expr::new(ExprKind::Call(CallExpr {
-                        function: Box::new(func),
-                        args: vec![Box::new(arg)],
-                    }))
+                let result = rest.into_iter().fold(first, |arg, (func, after_func)| {
+                    grown_from(
+                        Expr::new(ExprKind::Call(CallExpr {
+                            function: Box::new(func),
+                            args: vec![Box::new(arg)],
+                        })),
+                        begins_at(start),
+                        after_func,
+                    )
                 });
                 scoped_clause_suffixes(input, result)
             }
@@ -1973,14 +2095,19 @@ pub fn simple_expr(input: &str) -> ParseResult<'_, Expr> {
 }
 
 fn cast_expr(input: &str) -> ParseResult<'_, Expr> {
+    let start = input;
     let (mut input, mut expr) = unary_expr(input)?;
 
     while let Ok((after_as, _)) = expect_token::<'_>(Token::As)(input) {
         let (after_type, target) = parse_type(after_as)?;
-        expr = Expr::new(ExprKind::Cast(CastExpr {
-            expr: Box::new(expr),
-            target,
-        }));
+        expr = grown_from(
+            Expr::new(ExprKind::Cast(CastExpr {
+                expr: Box::new(expr),
+                target,
+            })),
+            begins_at(start),
+            after_type,
+        );
         input = after_type;
     }
 
@@ -1988,6 +2115,7 @@ fn cast_expr(input: &str) -> ParseResult<'_, Expr> {
 }
 
 fn postfix_expr(input: &str) -> ParseResult<'_, Expr> {
+    let start = input;
     let (mut input, mut expr) = atom_expr(input)?;
 
     // Handle postfix operations
@@ -1996,7 +2124,8 @@ fn postfix_expr(input: &str) -> ParseResult<'_, Expr> {
         // `xs [0]` keeps its meaning of a value followed by a list literal.
         if input.starts_with('[') {
             let (after_index, index) = index_suffix(input)?;
-            expr = index_get_call(expr, index);
+            let first = begins_at(start);
+            expr = grown_from(index_get_call(expr, index), first, after_index);
             input = after_index;
             continue;
         }
@@ -2019,17 +2148,26 @@ fn postfix_expr(input: &str) -> ParseResult<'_, Expr> {
                         separated_list0(expect_token(Token::Comma), field_init)(new_input)?;
                     let (new_input, _) = expect_token(Token::RBrace)(new_input)?;
 
-                    let mut clone_expr = Expr::new(ExprKind::Clone(CloneExpr {
-                        base: Box::new(expr),
-                        updates: RecordLit {
-                            name: String::new(),
-                            fields,
-                        },
-                    }));
+                    let first = begins_at(start);
+                    let mut clone_expr = grown_from(
+                        Expr::new(ExprKind::Clone(CloneExpr {
+                            base: Box::new(expr),
+                            updates: RecordLit {
+                                name: String::new(),
+                                fields,
+                            },
+                        })),
+                        first,
+                        new_input,
+                    );
 
                     // Check if freeze follows the clone
                     if let Ok((freeze_input, _)) = expect_token::<'_>(Token::Freeze)(new_input) {
-                        clone_expr = Expr::new(ExprKind::Freeze(Box::new(clone_expr)));
+                        clone_expr = grown_from(
+                            Expr::new(ExprKind::Freeze(Box::new(clone_expr))),
+                            first,
+                            freeze_input,
+                        );
                         input = freeze_input;
                     } else {
                         input = new_input;
@@ -2039,12 +2177,22 @@ fn postfix_expr(input: &str) -> ParseResult<'_, Expr> {
                 } else {
                     // Regular field access
                     let (new_input, field) = ident(new_input)?;
-                    expr = Expr::new(ExprKind::FieldAccess(Box::new(expr), field));
+                    let first = begins_at(start);
+                    expr = grown_from(
+                        Expr::new(ExprKind::FieldAccess(Box::new(expr), field)),
+                        first,
+                        new_input,
+                    );
                     input = new_input;
                 }
             }
             Some(PostfixOp::Freeze) => {
-                expr = Expr::new(ExprKind::Freeze(Box::new(expr)));
+                let first = begins_at(start);
+                expr = grown_from(
+                    Expr::new(ExprKind::Freeze(Box::new(expr))),
+                    first,
+                    new_input,
+                );
                 input = new_input;
             }
             None => break,
@@ -2092,6 +2240,10 @@ enum PostfixOp {
 }
 
 fn return_expr(input: &str) -> ParseResult<'_, Expr> {
+    with_source_span(input, return_expr_unspanned)
+}
+
+fn return_expr_unspanned(input: &str) -> ParseResult<'_, Expr> {
     let (input, _) = expect_token(Token::Return)(input)?;
     if has_newline_before_next_token(input)
         || matches!(
@@ -2109,8 +2261,9 @@ fn expression(input: &str) -> ParseResult<'_, Expr> {
     if matches!(lex_token(input), Ok((_, Token::Return))) {
         return return_expr(input);
     }
+    let start = input;
     let (input, expr) = then_expr(input)?;
-    application_suffixes(input, expr)
+    application_suffixes(start, input, expr)
 }
 
 /// Continue applying a completed value expression.
@@ -2120,17 +2273,24 @@ fn expression(input: &str) -> ParseResult<'_, Expr> {
 /// expressions (`match`, `then`, and `while`) and for the result of a preceding
 /// anonymous scope. It keeps all four application spellings composable:
 /// direct OSV, pipe, named scoped verbs, and an anonymous exact-once scope.
-fn application_suffixes<'a>(mut input: &'a str, mut expr: Expr) -> ParseResult<'a, Expr> {
+///
+/// `start` is the source where the whole expression began.
+fn application_suffixes<'a>(
+    start: &'a str,
+    mut input: &'a str,
+    mut expr: Expr,
+) -> ParseResult<'a, Expr> {
     loop {
         if let Ok((after_op, ())) = fallback_op(input) {
-            let (after_stage, stage) = fallback_stage(fallback_op_start(input), after_op, expr)?;
+            let (after_stage, stage) =
+                fallback_stage(start, fallback_op_start(input), after_op, expr)?;
             expr = stage;
             input = after_stage;
             continue;
         }
 
         if let Ok((after_op, op)) = pipe_op(input) {
-            let (after_stage, stage) = pipe_stage(after_op, op, &expr)?;
+            let (after_stage, stage) = pipe_stage(input, after_op, op, &expr)?;
             expr = stage;
             input = after_stage;
             continue;
@@ -2141,7 +2301,8 @@ fn application_suffixes<'a>(mut input: &'a str, mut expr: Expr) -> ParseResult<'
         }
 
         if matches!(lex_token(input), Ok((_, Token::LBrace))) {
-            let (after_scope, applied) = anonymous_scope_application(input, expr)?;
+            let first = begins_at(start);
+            let (after_scope, applied) = anonymous_scope_application(input, expr, first)?;
             expr = applied;
             input = after_scope;
             continue;
@@ -2154,10 +2315,15 @@ fn application_suffixes<'a>(mut input: &'a str, mut expr: Expr) -> ParseResult<'
             break;
         }
 
-        let call = Expr::new(ExprKind::Call(CallExpr {
-            function: Box::new(target),
-            args: vec![Box::new(expr)],
-        }));
+        let first = begins_at(start);
+        let call = grown_from(
+            Expr::new(ExprKind::Call(CallExpr {
+                function: Box::new(target),
+                args: vec![Box::new(expr)],
+            })),
+            first,
+            after_target,
+        );
         let (after_suffixes, completed) = scoped_clause_suffixes(after_target, call)?;
         expr = completed;
         input = after_suffixes;

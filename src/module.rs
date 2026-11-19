@@ -472,6 +472,10 @@ impl ModuleResolver {
                     }
                 }
 
+                // Source ranges belong to the module's own text, not to the
+                // root source that diagnostics are printed against.
+                let mut decl = decl;
+                crate::ast::strip_top_decl_spans(&mut decl);
                 declarations.push(decl);
             }
         }

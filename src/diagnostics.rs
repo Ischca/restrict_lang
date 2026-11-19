@@ -1,5 +1,6 @@
 //! User-facing diagnostic formatting helpers.
 
+use crate::ast::Span;
 use crate::release_surface::ReleaseSurfaceError;
 use crate::type_checker::TypeError;
 
@@ -41,6 +42,91 @@ pub fn format_unparsed_input(source: &str, remaining: &str) -> String {
         ));
     }
     message
+}
+
+/// Format a type error at the source range of the expression that failed.
+///
+/// `span` is what [`crate::TypeChecker::error_span`] reports after a failed
+/// `check_program`. The range is the checker's own record of where the error
+/// arose, so it is used instead of searching the source for a name from the
+/// error text. Without a range (or one that does not fit `source`) this is
+/// [`format_type_error`].
+pub fn format_type_error_at(source: &str, error: &TypeError, span: Option<Span>) -> String {
+    let Some((start, end)) = span.and_then(|span| span.offsets(source)) else {
+        return format_type_error(source, error);
+    };
+    let mut message = format!("Type error: {error}");
+    match error {
+        TypeError::AffineViolation(name) => {
+            let mask = code_byte_mask(source);
+            // The failing expression is the second use, or contains it.
+            let second_offset =
+                find_word_in_range(source, &mask, name, start, end).unwrap_or(start);
+            let (line2, col2) = line_column(source, second_offset);
+            message.push_str(&format!("\n  at line {line2}, column {col2} (second use)"));
+            if let Some((source_line, caret_column)) = source_line_at(source, second_offset) {
+                message.push_str(&format!(
+                    "\n  {source_line}\n  {}^ used again here",
+                    " ".repeat(caret_column.saturating_sub(1))
+                ));
+            }
+            if let Some(first_offset) = locate_first_affine_use(source, &mask, name, second_offset)
+            {
+                let (line1, col1) = line_column(source, first_offset);
+                message.push_str(&format!("\n  first used at line {line1}, column {col1}"));
+                if let Some((source_line, caret_column)) = source_line_at(source, first_offset) {
+                    message.push_str(&format!(
+                        "\n  {source_line}\n  {}^ first consumed here",
+                        " ".repeat(caret_column.saturating_sub(1))
+                    ));
+                }
+            }
+        }
+        _ => append_location_snippet(&mut message, source, start, type_error_label(error)),
+    }
+    message
+}
+
+/// Caret label for an error reported at an expression range.
+fn type_error_label(error: &TypeError) -> &'static str {
+    match error {
+        TypeError::NonCallableVerb { .. } => "non-callable OSV verb",
+        TypeError::UndefinedVariable(_) => "undefined variable",
+        TypeError::UndefinedFunction(_) => "undefined function",
+        TypeError::UndefinedRecord(_) => "unknown record type",
+        TypeError::UnknownField { .. } => "unknown field",
+        TypeError::ImmutableReassignment(_) => "cannot reassign immutable binding",
+        TypeError::UnknownType(_) => "unknown type",
+        TypeError::UndefinedMethod { .. } => "undefined method",
+        TypeError::TypeMismatch { .. } => "type mismatch in this expression",
+        _ => "error in this expression",
+    }
+}
+
+/// The first use of `name` before `second_offset` inside the function that
+/// contains `second_offset`.
+fn locate_first_affine_use(
+    source: &str,
+    mask: &[bool],
+    name: &str,
+    second_offset: usize,
+) -> Option<usize> {
+    let scopes = collect_function_bodies(source, mask);
+    let (fn_start, body_start, body_end) = scopes
+        .iter()
+        .find(|(_, body_start, body_end)| (*body_start..*body_end).contains(&second_offset))?;
+    let declared_in_params =
+        find_word_in_range(source, mask, name, *fn_start, *body_start).is_some();
+    collect_var_uses_in_range(
+        source,
+        mask,
+        name,
+        *body_start,
+        *body_end,
+        declared_in_params,
+    )
+    .into_iter()
+    .find(|offset| *offset < second_offset)
 }
 
 pub fn format_type_error(source: &str, error: &TypeError) -> String {

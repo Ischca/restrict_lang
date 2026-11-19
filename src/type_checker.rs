@@ -1074,6 +1074,12 @@ pub struct TypeChecker {
     methods: HashMap<String, HashMap<String, FunctionDef>>,
     // Functions whose signatures were registered with a provisional return type.
     provisional_function_returns: HashSet<String>,
+    // Source range of the innermost expression whose check just failed, while
+    // that failure is still travelling up to the caller of `check_program`.
+    // It is cleared whenever another expression starts or succeeds, so a
+    // failure that a caller swallowed and recovered from (a probe, a retry)
+    // can never be attached to a later, unrelated error.
+    error_span: Option<Span>,
     // Methods whose signatures were registered with a provisional return type.
     provisional_method_returns: HashSet<(String, String)>,
     // Prototype metadata: record_name -> (hash, parent_hash, sealed)
@@ -1151,6 +1157,7 @@ impl TypeChecker {
             checked_expr_types: HashMap::new(),
             methods: HashMap::new(),
             provisional_function_returns: HashSet::new(),
+            error_span: None,
             provisional_method_returns: HashSet::new(),
             prototypes: HashMap::new(),
             _contexts: Vec::new(),
@@ -2808,6 +2815,8 @@ impl TypeChecker {
     where
         F: FnOnce(&mut Self) -> Result<T, TypeError>,
     {
+        // A branch starts a fresh check: an earlier failure was handled.
+        self.error_span = None;
         self.var_env = base_env.to_vec();
         let result = check(self);
         let branch_env = self.var_env.clone();
@@ -5195,7 +5204,45 @@ impl TypeChecker {
         Ok(())
     }
 
+    /// Source range of the expression whose check produced the error that the
+    /// last `check_program` returned, when the parser recorded one. `None`
+    /// for errors outside any expression (declarations, signatures) and for
+    /// expressions without a range (code spliced in from another module).
+    pub fn error_span(&self) -> Option<Span> {
+        self.error_span
+    }
+
+    /// Attribute a failure that arises after `expr` itself checked fine (a
+    /// mismatch between its type and what the context required) to `expr`.
+    fn blame<T>(&mut self, expr: &Expr, result: Result<T, TypeError>) -> Result<T, TypeError> {
+        if result.is_err() && self.error_span.is_none() {
+            self.error_span = expr.span;
+        }
+        result
+    }
+
+    /// Attribute a failure about the value of `block` (its type does not fit
+    /// the context) to the expression that produces that value.
+    fn blame_block_result<T>(
+        &mut self,
+        block: &BlockExpr,
+        result: Result<T, TypeError>,
+    ) -> Result<T, TypeError> {
+        let tail = block
+            .expr
+            .as_deref()
+            .or_else(|| match block.statements.last() {
+                Some(Stmt::Expr(expr)) => Some(expr.as_ref()),
+                _ => None,
+            });
+        match tail {
+            Some(tail) => self.blame(tail, result),
+            None => result,
+        }
+    }
+
     pub fn check_program(&mut self, program: &Program) -> Result<(), TypeError> {
+        self.error_span = None;
         // A bare `Enum::Variant` in value position is `() Enum::Variant`. The
         // rewrite keeps node ids, so facts recorded here stay valid for the
         // program the caller passed in.
@@ -6735,14 +6782,16 @@ impl TypeChecker {
 
         if let Some(expected_return_type) = &expected_return_type {
             if !self.type_matches_expected(expected_return_type, &body_return_type) {
-                return Err(typed_type_mismatch(expected_return_type, &body_return_type));
+                let mismatch = Err(typed_type_mismatch(expected_return_type, &body_return_type));
+                return self.blame_block_result(&func.body, mismatch);
             }
         } else if let Some(tracked) = tracked_return_after
             .as_ref()
             .filter(|ty| !Self::contains_inference_internal_type(ty))
         {
             if !self.type_matches_expected(tracked, &body_return_type) {
-                return Err(typed_type_mismatch(tracked, &body_return_type));
+                let mismatch = Err(typed_type_mismatch(tracked, &body_return_type));
+                return self.blame_block_result(&func.body, mismatch);
             }
         }
 
@@ -6795,6 +6844,17 @@ impl TypeChecker {
     }
 
     fn check_bind_decl_with_expected(
+        &mut self,
+        bind: &BindDecl,
+        contextual_expected_ty: Option<&TypedType>,
+    ) -> Result<(), TypeError> {
+        // Failures after the value itself checked (annotation mismatch, pattern
+        // errors) belong to the initializer.
+        let result = self.check_bind_decl_with_expected_unlocated(bind, contextual_expected_ty);
+        self.blame(&bind.value, result)
+    }
+
+    fn check_bind_decl_with_expected_unlocated(
         &mut self,
         bind: &BindDecl,
         contextual_expected_ty: Option<&TypedType>,
@@ -7861,13 +7921,15 @@ impl TypeChecker {
             || Self::contains_inference_internal_type(&value_ty)
         {
             let mut substitution = ConstraintSubstitution::new();
-            unify_constraint(&target_ty, &value_ty, &mut substitution)?;
+            let unified = unify_constraint(&target_ty, &value_ty, &mut substitution);
+            self.blame(&assign.value, unified)?;
             let resolved = substitution.apply(&target_ty)?;
             self.apply_substitution_to_var_env(&substitution)?;
             resolved
         } else {
             if !self.type_matches_expected(&target_ty, &value_ty) {
-                return Err(typed_type_mismatch(&target_ty, &value_ty));
+                let mismatch = Err(typed_type_mismatch(&target_ty, &value_ty));
+                return self.blame(&assign.value, mismatch);
             }
             target_ty
         };
@@ -8152,6 +8214,8 @@ impl TypeChecker {
         expr: &Expr,
         expected: Option<&TypedType>,
     ) -> Result<TypedType, TypeError> {
+        // Starting a new expression means any earlier failure was handled.
+        self.error_span = None;
         let result = (|| -> Result<TypedType, TypeError> {
             match &expr.kind {
                 ExprKind::IntLit(value) => self.check_int_lit(*value, expected),
@@ -8265,8 +8329,19 @@ impl TypeChecker {
             }
         })();
 
-        if let Ok(ty) = &result {
-            self.record_checked_expr_type(expr, ty);
+        match &result {
+            Ok(ty) => {
+                self.record_checked_expr_type(expr, ty);
+                // A failure inside this expression that did not make it fail
+                // was swallowed.
+                self.error_span = None;
+            }
+            Err(_) => {
+                // The innermost failing expression recorded its range first.
+                if self.error_span.is_none() {
+                    self.error_span = expr.span;
+                }
+            }
         }
 
         result
@@ -9071,7 +9146,8 @@ impl TypeChecker {
         for (arg, expected_ty) in args.iter().zip(param_types.iter()) {
             let actual_ty = self.check_expr_with_expected(arg, Some(expected_ty))?;
             if !self.type_matches_expected(expected_ty, &actual_ty) {
-                return Err(typed_type_mismatch(expected_ty, &actual_ty));
+                let mismatch = Err(typed_type_mismatch(expected_ty, &actual_ty));
+                return self.blame(arg, mismatch);
             }
             checked_arg_types.push(actual_ty);
         }
@@ -9099,14 +9175,15 @@ impl TypeChecker {
 
             let param_type = substitution.apply(&param_types[i])?;
             let actual_ty = self.check_expr_with_expected(arg, Some(&param_type))?;
-            self.solve_apply_argument_constraint(
+            let solved = self.solve_apply_argument_constraint(
                 constraints,
                 substitution,
                 param_type,
                 actual_ty.clone(),
                 func_name,
                 i,
-            )?;
+            );
+            self.blame(arg, solved)?;
             checked_arg_types[i] = Some(actual_ty);
         }
 
@@ -9764,10 +9841,11 @@ impl TypeChecker {
                 match self.lookup_var(name) {
                     Ok(var_ty) => {
                         if !matches!(var_ty, TypedType::Function { .. }) {
-                            return Err(TypeError::NonCallableVerb {
+                            let not_callable = Err(TypeError::NonCallableVerb {
                                 name: name.clone(),
                                 found: format_typed_type(&var_ty),
                             });
+                            return self.blame(&call.function, not_callable);
                         }
                         return self.check_function_value_call_with_expected(
                             Some(name),
@@ -9916,7 +9994,8 @@ impl TypeChecker {
                         return Err(lowercase_option_constructor_error(name));
                     }
 
-                    Err(TypeError::UndefinedFunction(name.clone()))
+                    let undefined = Err(TypeError::UndefinedFunction(name.clone()));
+                    self.blame(&call.function, undefined)
                 }
             }
             ExprKind::FieldAccess(obj_expr, method_name) => {
@@ -10004,9 +10083,10 @@ impl TypeChecker {
         }
 
         let Some(kind) = Self::index_container_of(&container_ty) else {
-            return Err(TypeError::IndexUnsupportedType {
+            let unsupported = Err(TypeError::IndexUnsupportedType {
                 found: format_typed_type(&container_ty),
             });
+            return self.blame(container, unsupported);
         };
         // Module resolution records which map get functions a module has in
         // scope; the root program uses the plain names.
@@ -10026,11 +10106,12 @@ impl TypeChecker {
             if !Self::contains_inference_internal_type(&index_ty)
                 && !self.type_matches_expected(&expected_index, &index_ty)
             {
-                return Err(TypeError::IndexTypeMismatch {
+                let mismatch = Err(TypeError::IndexTypeMismatch {
                     container: format_typed_type(&container_ty),
                     expected: format_typed_type(&expected_index),
                     found: format_typed_type(&index_ty),
                 });
+                return self.blame(index, mismatch);
             }
         }
 
@@ -10053,6 +10134,7 @@ impl TypeChecker {
             function: Box::new(Expr {
                 id: call.function.id,
                 kind: ExprKind::Ident(getter),
+                span: call.function.span,
             }),
             args: call.args.clone(),
         };
@@ -12112,10 +12194,11 @@ impl TypeChecker {
             match &scrutinee_type {
                 TypedType::Option(payload) => Some((**payload).clone()),
                 other => {
-                    return Err(TypeError::FallbackLeftNotOption {
+                    let not_option = Err(TypeError::FallbackLeftNotOption {
                         found: format_typed_type(other),
                         is_result: matches!(other, TypedType::Result(_, _)),
-                    })
+                    });
+                    return self.blame(&match_expr.expr, not_option);
                 }
             }
         } else {
@@ -12206,10 +12289,11 @@ impl TypeChecker {
                             if let Some(err) = result_conflict_error() {
                                 return Err(err);
                             }
-                            return Err(TypeError::FallbackTypeMismatch {
+                            let mismatch = Err(TypeError::FallbackTypeMismatch {
                                 payload: format_typed_type(payload),
                                 found: format_typed_type(&alone_type),
                             });
+                            return self.blame_block_result(&arm.body, mismatch);
                         }
                         Err(_) => return Err(TypeError::TypeMismatch { expected, found }),
                     }
@@ -12245,7 +12329,7 @@ impl TypeChecker {
             .arms
             .iter()
             .all(|arm| Self::block_diverges(&arm.body));
-        let (mut result_type, branch_substitution) = Self::resolve_branch_result_type(
+        let resolved = Self::resolve_branch_result_type(
             branch_expected.expect("branch result expected type is always initialized"),
             &branch_types,
             finalize_result && !(expected.is_none() && all_arms_diverge),
@@ -12258,7 +12342,15 @@ impl TypeChecker {
                 })
             }
             _ => err,
-        })?;
+        });
+        // A fallback of the wrong type is reported at the fallback itself.
+        let resolved = match (resolved, match_expr.arms.get(1)) {
+            (Err(err @ TypeError::FallbackTypeMismatch { .. }), Some(fallback_arm)) => {
+                self.blame_block_result(&fallback_arm.body, Err(err))
+            }
+            (resolved, _) => resolved,
+        };
+        let (mut result_type, branch_substitution) = resolved?;
         if expected.is_none()
             && all_arms_diverge
             && Self::contains_inference_internal_type(&result_type)

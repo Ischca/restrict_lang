@@ -1,6 +1,6 @@
 use crate::ast::{Literal, Pattern};
 use crate::diagnostics::{
-    format_lex_error, format_parse_error, format_release_surface_error, format_type_error,
+    format_lex_error, format_parse_error, format_release_surface_error, format_type_error_at,
     format_unparsed_input,
 };
 use crate::formatter::format_source;
@@ -75,9 +75,40 @@ fn diagnostic_for_message(source: &str, message: String) -> Diagnostic {
     Diagnostic::new_simple(diagnostic_range_for_message(source, &message), message)
 }
 
+#[cfg(test)]
 fn diagnostic_for_type_error(source: &str, error: &TypeError) -> Diagnostic {
-    let message = sanitize_lsp_diagnostic_text(&format_type_error(source, error));
-    diagnostic_for_message(source, message)
+    diagnostic_for_type_error_at(source, error, None)
+}
+
+/// A type error diagnostic. With the source range of the failing expression
+/// the diagnostic covers exactly that range; without one the position is
+/// guessed from the message.
+fn diagnostic_for_type_error_at(
+    source: &str,
+    error: &TypeError,
+    span: Option<crate::ast::Span>,
+) -> Diagnostic {
+    let message = sanitize_lsp_diagnostic_text(&format_type_error_at(source, error, span));
+    match span.and_then(|span| span.offsets(source)) {
+        Some((start, end)) => Diagnostic::new_simple(
+            Range::new(
+                position_at_byte_offset(source, start),
+                position_at_byte_offset(source, end),
+            ),
+            message,
+        ),
+        None => diagnostic_for_message(source, message),
+    }
+}
+
+/// The LSP position (zero-based line, UTF-16 column) of a byte offset.
+fn position_at_byte_offset(source: &str, offset: usize) -> Position {
+    let offset = offset.min(source.len());
+    let before = &source[..offset];
+    let line = before.matches('\n').count() as u32;
+    let line_start = before.rfind('\n').map_or(0, |index| index + 1);
+    let character = source[line_start..offset].encode_utf16().count() as u32;
+    Position::new(line, character)
 }
 
 fn diagnostic_range_for_message(source: &str, message: &str) -> Range {
@@ -298,7 +329,11 @@ fn collect_diagnostics_for_source(uri: &Url, text: &str) -> Vec<Diagnostic> {
     // Type checking
     let mut type_checker = TypeChecker::new();
     if let Err(e) = type_checker.check_program(&ast) {
-        diagnostics.push(diagnostic_for_type_error(text, &e));
+        diagnostics.push(diagnostic_for_type_error_at(
+            text,
+            &e,
+            type_checker.error_span(),
+        ));
         return diagnostics;
     }
 
@@ -4122,6 +4157,46 @@ fun main: () -> Int32 = {
     }
 
     #[test]
+    fn type_error_diagnostics_cover_the_failing_expression() {
+        let uri = Url::parse("file:///tmp/type_error_range.rl").unwrap();
+
+        // Two functions with the same shape of mistake: the range must be the
+        // expression in the second one, and cover exactly that expression.
+        let source = "fun first: () -> Int32 = {\n    val x: Int32 = 1\n    x\n}\n\nfun second: () -> Int32 = {\n    val x: Int32 = \"a\"\n    x\n}\n";
+        let diagnostics = collect_diagnostics_for_source(&uri, source);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(
+            diagnostics[0].range,
+            Range::new(Position::new(6, 19), Position::new(6, 22)),
+            "{:?}",
+            diagnostics[0]
+        );
+        assert!(
+            diagnostics[0].message.contains("at line 7, column 20"),
+            "{}",
+            diagnostics[0].message
+        );
+
+        // A binary expression spanning several characters, after a wide
+        // character so the columns are UTF-16 units, not bytes.
+        let source =
+            "fun f: (n: Int32) -> Int32 = {\n    val label = \"\u{3042}\"\n    n + \"s\"\n}\n";
+        let diagnostics = collect_diagnostics_for_source(&uri, source);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(
+            diagnostics[0].range,
+            Range::new(Position::new(2, 4), Position::new(2, 11)),
+            "{:?}",
+            diagnostics[0]
+        );
+
+        // Errors outside any expression keep the earlier name-based position.
+        let source = "fun f: () -> Nope = {\n    1\n}\n";
+        let diagnostics = collect_diagnostics_for_source(&uri, source);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    }
+
+    #[test]
     fn type_error_diagnostic_hides_projection_details() {
         let message = lsp_type_error_message(&TypeError::UnresolvedProjection(
             "?0 as Container.Mapped<String>".to_string(),
@@ -5311,7 +5386,7 @@ impl LanguageServer for RestrictLanguageServer {
                                         if let Err(e) = type_checker.check_program(&ast) {
                                             return Ok(Some(serde_json::json!({
                                                 "success": false,
-                                                "message": sanitize_lsp_diagnostic_text(&format_type_error(&text, &e))
+                                                "message": sanitize_lsp_diagnostic_text(&format_type_error_at(&text, &e, type_checker.error_span()))
                                             })));
                                         }
                                         if let Err(e) =

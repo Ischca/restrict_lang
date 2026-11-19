@@ -2,7 +2,7 @@ use restrict_lang::ast::{
     BlockExpr, Expr, ExprKind, FunDecl, Pattern, PipeTarget, Program, Stmt, TopDecl,
 };
 use restrict_lang::diagnostics::{
-    format_lex_error, format_parse_error, format_release_surface_error, format_type_error,
+    format_lex_error, format_parse_error, format_release_surface_error, format_type_error_at,
     format_unparsed_input,
 };
 use restrict_lang::formatter::format_source;
@@ -339,7 +339,10 @@ async fn main() {
             }
         }
         Err(e) => {
-            eprintln!("{}", format_type_error(&source, &e));
+            eprintln!(
+                "{}",
+                format_type_error_at(&source, &e, type_checker.error_span())
+            );
             std::process::exit(1);
         }
     }

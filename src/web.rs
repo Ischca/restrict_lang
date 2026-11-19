@@ -1,4 +1,4 @@
-use crate::diagnostics::{format_lex_error, format_parse_error};
+use crate::diagnostics::{format_lex_error, format_parse_error, format_type_error_at};
 use crate::ir::builder::build_checked_ir;
 use crate::module::resolve_program_imports_with_module_source_map;
 use crate::{check_v001_release_surface, lex, parse_program, TypeChecker, WasmCodeGen};
@@ -152,7 +152,10 @@ fn compile_internal(
         return CompilationResult {
             success: false,
             output: None,
-            error: Some(format!("Type error: {}", e)),
+            error: Some(match type_checker.error_span() {
+                Some(span) => format_type_error_at(source, &e, Some(span)),
+                None => format!("Type error: {}", e),
+            }),
             tokens: Some(tokens_debug),
             ast: Some(ast_debug),
         };

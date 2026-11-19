@@ -21,8 +21,8 @@ export fun score_release_window: (risk: Int32) -> Int32 = {
         val ReleaseWindow { checkpoints, fallback, ..._ } = plan
         mut val working = checkpoints
         (working, 1, risk + 7) array_set
-        val middle = (working, 1) array_get
-        val reviewer = (fallback, 1) array_get
+        val middle = working[1]
+        val reviewer = fallback[1]
 
         reviewer match {
             Some(value) => { middle + value }

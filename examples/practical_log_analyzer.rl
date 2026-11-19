@@ -126,7 +126,7 @@ fun parse_log_line: (line: String) -> Result<LogEntry, String> = {
 fun bump_service_count: (counts: StringMap<Int32>, service: String) -> StringMap<Int32> = {
     mut val map_ref = counts
     mut val svc = service
-    val prev = (map_ref, svc) smap_get option_unwrap_or_else { || 0 }
+    val prev = map_ref[svc] option_unwrap_or_else { || 0 }
     (map_ref, svc, prev + 1) smap_put
 }
 
@@ -141,7 +141,7 @@ fun analyze_batch: (raw_log: String, max_lines: Int32) -> Int32 = {
         (idx >= max_lines) then {
             break
         }
-        mut val line = (lines, idx) list_get
+        mut val line = lines[idx]
         idx = idx + 1
         ((line |> string_trim) |> string_is_empty) then {
             continue
@@ -171,9 +171,7 @@ fun analyze_batch: (raw_log: String, max_lines: Int32) -> Int32 = {
     |> { (it, 0) |> fold { |acc, x| acc + x } }
     val has_slow = (entries, | e | e.latency_ms >= 150) list_any
     val slow_bonus = has_slow then { 100 } else { 0 }
-    val auth_hits = (counts, "auth")
-    |> smap_get
-    ?? 0
+    val auth_hits = counts["auth"] ?? 0
     val service_kinds = counts |> smap_len
 
     entry_count * 1000 + service_kinds * 100 + auth_hits * 10 + range_bonus + slow_bonus

@@ -2,7 +2,7 @@ fun latest_checkpoint_id: () -> Int64 = {
     mut val checkpoint_ids = []
     checkpoint_ids = (checkpoint_ids, 10000000000) list_append
     checkpoint_ids = (checkpoint_ids, 20000000000) list_append
-    (checkpoint_ids, 1) list_get
+    checkpoint_ids[1]
 }
 
 fun selected_ratio: () -> Float64 = {

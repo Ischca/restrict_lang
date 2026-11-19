@@ -16,7 +16,7 @@ pub fun list_any: <T>(items: List<T>, pred: T -> Boolean) -> Boolean = {
     mut val i = 0
     mut val found = false
     (i < len) && (found |> not) while {
-        val item = (xs, i) list_get
+        val item = xs[i]
         (item |> check) then {
             found = true
         } else {
@@ -33,7 +33,7 @@ pub fun list_all: <T>(items: List<T>, pred: T -> Boolean) -> Boolean = {
     mut val i = 0
     mut val ok = true
     (i < len) && ok while {
-        val item = (xs, i) list_get
+        val item = xs[i]
         (item |> check) then {
             i = i + 1
         } else {
@@ -50,14 +50,14 @@ pub fun list_find: <T>(items: List<T>, pred: T -> Boolean) -> Option<T> = {
     mut val i = 0
     mut val found_idx = -1
     (i < len) && (found_idx < 0) while {
-        (((xs, i) list_get) |> check) then {
+        (xs[i] |> check) then {
             found_idx = i
         } else {
             i = i + 1
         }
     }
     found_idx >= 0 then {
-        ((xs, found_idx) list_get) Option::Some
+        xs[found_idx] Option::Some
     } else {
         () Option::None
     }
@@ -74,10 +74,10 @@ pub fun list_take: <T>(items: List<T>, count: Int32) -> List<T> = {
     limit <= 0 then {
         []
     } else {
-        mut val acc = [(xs, 0) list_get]
+        mut val acc = [xs[0]]
         mut val i = 1
         i < limit while {
-            acc = (acc, (xs, i) list_get) list_append
+            acc = (acc, xs[i]) list_append
             i = i + 1
         }
         acc
@@ -95,10 +95,10 @@ pub fun list_drop: <T>(items: List<T>, count: Int32) -> List<T> = {
     start >= len then {
         []
     } else {
-        mut val acc = [(xs, start) list_get]
+        mut val acc = [xs[start]]
         mut val i = start + 1
         i < len while {
-            acc = (acc, (xs, i) list_get) list_append
+            acc = (acc, xs[i]) list_append
             i = i + 1
         }
         acc
@@ -140,7 +140,7 @@ pub fun list_enumerate_from: (items: List<Int32>, start: Int32) -> List<IndexedI
     i < len while {
         val entry = IndexedInt {
             index: start + i,
-            value: (xs, i) list_get
+            value: xs[i]
         }
         acc = (acc, entry) list_append
         i = i + 1
@@ -156,11 +156,11 @@ pub fun list_zip_with: <A, B, C>(left: List<A>, right: List<B>, combine: (A, B) 
     limit <= 0 then {
         []
     } else {
-        mut val acc = [((xs, 0) list_get, (ys, 0) list_get) f]
+        mut val acc = [(xs[0], ys[0]) f]
         mut val i = 1
         i < limit while {
-            val a = (xs, i) list_get
-            val b = (ys, i) list_get
+            val a = xs[i]
+            val b = ys[i]
             acc = (acc, (a, b) f) list_append
             i = i + 1
         }

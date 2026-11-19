@@ -51,7 +51,7 @@ fun calibration_offset: (needs_adjustment: Boolean) -> Option<Float64> = {
 fun main: () -> Float64 = {
     mut val samples: List<Float64> = [73.8, 73.5, 72.9]
     val sample_count = samples |> list_length
-    val first_sample = (samples, 0) list_get
+    val first_sample = samples[0]
 
     val reading = SensorReading {
         measured: first_sample,

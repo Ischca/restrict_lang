@@ -45,7 +45,7 @@ pub fun smap_contains: <V>(m: StringMap<V>, key: String) -> Boolean = {
             mut val i = 0
             mut val found = false
             (i < len) && (found |> not) while {
-                (((ks, i) list_get) == target) then {
+                (ks[i] == target) then {
                     found = true
                 } else {
                     i = i + 1
@@ -66,14 +66,14 @@ pub fun smap_get: <V>(m: StringMap<V>, key: String) -> Option<V> = {
             mut val i = 0
             mut val found_idx = -1
             (i < len) && (found_idx < 0) while {
-                (((ks, i) list_get) == target) then {
+                (ks[i] == target) then {
                     found_idx = i
                 } else {
                     i = i + 1
                 }
             }
             found_idx >= 0 then {
-                ((vs, found_idx) list_get) Option::Some
+                vs[found_idx] Option::Some
             } else {
                 () Option::None
             }
@@ -91,7 +91,7 @@ pub fun smap_put: <V>(m: StringMap<V>, key: String, value: V) -> StringMap<V> = 
             mut val i = 0
             mut val found_idx = -1
             (i < len) && (found_idx < 0) while {
-                (((ks, i) list_get) == target) then {
+                (ks[i] == target) then {
                     found_idx = i
                 } else {
                     i = i + 1
@@ -107,21 +107,21 @@ pub fun smap_put: <V>(m: StringMap<V>, key: String, value: V) -> StringMap<V> = 
                     mut val new_vs = [value]
                     mut val j = 1
                     j < len while {
-                        new_vs = (new_vs, (vs, j) list_get) list_append
+                        new_vs = (new_vs, vs[j]) list_append
                         j = j + 1
                     }
                     StringMap { keys: ks, values: new_vs }
                 } else {
-                    mut val new_vs = [(vs, 0) list_get]
+                    mut val new_vs = [vs[0]]
                     mut val j = 1
                     j < found_idx while {
-                        new_vs = (new_vs, (vs, j) list_get) list_append
+                        new_vs = (new_vs, vs[j]) list_append
                         j = j + 1
                     }
                     new_vs = (new_vs, value) list_append
                     mut val k = found_idx + 1
                     k < len while {
-                        new_vs = (new_vs, (vs, k) list_get) list_append
+                        new_vs = (new_vs, vs[k]) list_append
                         k = k + 1
                     }
                     StringMap { keys: ks, values: new_vs }
@@ -141,7 +141,7 @@ pub fun smap_remove: <V>(m: StringMap<V>, key: String) -> StringMap<V> = {
             mut val i = 0
             mut val found_idx = -1
             (i < len) && (found_idx < 0) while {
-                (((ks, i) list_get) == target) then {
+                (ks[i] == target) then {
                     found_idx = i
                 } else {
                     i = i + 1
@@ -154,13 +154,13 @@ pub fun smap_remove: <V>(m: StringMap<V>, key: String) -> StringMap<V> = {
                     StringMap { keys: [], values: [] }
                 } else {
                     val first_i = found_idx == 0 then { 1 } else { 0 }
-                    mut val new_ks = [(ks, first_i) list_get]
-                    mut val new_vs = [(vs, first_i) list_get]
+                    mut val new_ks = [ks[first_i]]
+                    mut val new_vs = [vs[first_i]]
                     mut val j = first_i + 1
                     j < len while {
                         j != found_idx then {
-                            new_ks = (new_ks, (ks, j) list_get) list_append
-                            new_vs = (new_vs, (vs, j) list_get) list_append
+                            new_ks = (new_ks, ks[j]) list_append
+                            new_vs = (new_vs, vs[j]) list_append
                         }
                         j = j + 1
                     }
@@ -201,7 +201,7 @@ pub fun imap_contains: <V>(m: IntMap<V>, key: Int32) -> Boolean = {
             mut val i = 0
             mut val found = false
             (i < len) && (found |> not) while {
-                (((ks, i) list_get) == key) then {
+                (ks[i] == key) then {
                     found = true
                 } else {
                     i = i + 1
@@ -221,14 +221,14 @@ pub fun imap_get: <V>(m: IntMap<V>, key: Int32) -> Option<V> = {
             mut val i = 0
             mut val found_idx = -1
             (i < len) && (found_idx < 0) while {
-                (((ks, i) list_get) == key) then {
+                (ks[i] == key) then {
                     found_idx = i
                 } else {
                     i = i + 1
                 }
             }
             found_idx >= 0 then {
-                ((vs, found_idx) list_get) Option::Some
+                vs[found_idx] Option::Some
             } else {
                 () Option::None
             }
@@ -245,7 +245,7 @@ pub fun imap_put: <V>(m: IntMap<V>, key: Int32, value: V) -> IntMap<V> = {
             mut val i = 0
             mut val found_idx = -1
             (i < len) && (found_idx < 0) while {
-                (((ks, i) list_get) == key) then {
+                (ks[i] == key) then {
                     found_idx = i
                 } else {
                     i = i + 1
@@ -261,21 +261,21 @@ pub fun imap_put: <V>(m: IntMap<V>, key: Int32, value: V) -> IntMap<V> = {
                     mut val new_vs = [value]
                     mut val j = 1
                     j < len while {
-                        new_vs = (new_vs, (vs, j) list_get) list_append
+                        new_vs = (new_vs, vs[j]) list_append
                         j = j + 1
                     }
                     IntMap { keys: ks, values: new_vs }
                 } else {
-                    mut val new_vs = [(vs, 0) list_get]
+                    mut val new_vs = [vs[0]]
                     mut val j = 1
                     j < found_idx while {
-                        new_vs = (new_vs, (vs, j) list_get) list_append
+                        new_vs = (new_vs, vs[j]) list_append
                         j = j + 1
                     }
                     new_vs = (new_vs, value) list_append
                     mut val k = found_idx + 1
                     k < len while {
-                        new_vs = (new_vs, (vs, k) list_get) list_append
+                        new_vs = (new_vs, vs[k]) list_append
                         k = k + 1
                     }
                     IntMap { keys: ks, values: new_vs }
@@ -294,7 +294,7 @@ pub fun imap_remove: <V>(m: IntMap<V>, key: Int32) -> IntMap<V> = {
             mut val i = 0
             mut val found_idx = -1
             (i < len) && (found_idx < 0) while {
-                (((ks, i) list_get) == key) then {
+                (ks[i] == key) then {
                     found_idx = i
                 } else {
                     i = i + 1
@@ -307,13 +307,13 @@ pub fun imap_remove: <V>(m: IntMap<V>, key: Int32) -> IntMap<V> = {
                     IntMap { keys: [], values: [] }
                 } else {
                     val first_i = found_idx == 0 then { 1 } else { 0 }
-                    mut val new_ks = [(ks, first_i) list_get]
-                    mut val new_vs = [(vs, first_i) list_get]
+                    mut val new_ks = [ks[first_i]]
+                    mut val new_vs = [vs[first_i]]
                     mut val j = first_i + 1
                     j < len while {
                         j != found_idx then {
-                            new_ks = (new_ks, (ks, j) list_get) list_append
-                            new_vs = (new_vs, (vs, j) list_get) list_append
+                            new_ks = (new_ks, ks[j]) list_append
+                            new_vs = (new_vs, vs[j]) list_append
                         }
                         j = j + 1
                     }

@@ -17494,10 +17494,7 @@ impl WasmCodeGen {
             ExprKind::Unary(unary) => self.infer_unary_expr_type(unary),
             ExprKind::Cast(cast) => self.convert_type(&cast.target),
             ExprKind::Then(then) => self.infer_then_result_type(then),
-            ExprKind::Match(match_expr) => match match_expr.arms.first() {
-                Some(arm) => self.infer_block_result_type(&arm.body),
-                None => Ok(WasmType::I32),
-            },
+            ExprKind::Match(match_expr) => self.infer_match_result_type(match_expr),
             ExprKind::Block(block) => self.infer_block_result_type(block),
             ExprKind::With(with) => {
                 if let Some(source_ty) = self.infer_expr_source_type(expr) {
@@ -22132,6 +22129,15 @@ impl WasmCodeGen {
     }
 
     fn infer_match_result_type(&self, match_expr: &MatchExpr) -> Result<WasmType, CodeGenError> {
+        // Arm bodies can use the names their pattern binds (`Some(v) => { v }`).
+        // Those names are not in scope while only inferring, so the Wasm-level
+        // inference below would not know their type. The source-level inference
+        // adds the pattern bindings arm by arm, so it decides first.
+        if let Some(source_ty) =
+            self.infer_match_source_type_with_bindings(match_expr, &HashMap::new())
+        {
+            return self.convert_type(&source_ty);
+        }
         if let Some(arm) = match_expr
             .arms
             .iter()

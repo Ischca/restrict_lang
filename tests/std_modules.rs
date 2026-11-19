@@ -758,6 +758,22 @@ export fun main: () -> Int32 = {
 }
 
 #[test]
+fn map_index_float_coalesce_in_comparison_executes_in_wasm() {
+    let result = run_main_i32(
+        r#"
+import std.map.*
+
+export fun main: () -> Int32 = {
+    val m0: StringMap<Float64> = () smap_empty
+    val m1 = (m0, "a", 1.5) smap_put
+    ((m1["a"] ?? 0.0) > 1.0) then { 1 } else { 0 }
+}
+"#,
+    );
+    assert_eq!(result, 1);
+}
+
+#[test]
 fn std_map_module_executes_in_wasm() {
     let result = run_main_i32(
         r#"

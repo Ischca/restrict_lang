@@ -797,6 +797,29 @@ parsed+offset+first
     }
 
     #[test]
+    fn keeps_bare_and_unit_payload_free_variants_idempotently() {
+        let input = r#"fun pick:(found:Boolean)->Option<Int32> ={
+val level=Level::Info
+val unit_level=()Level::Info
+val none: Option<Int32> = Option::None
+val unit_none: Option<Int32> = ()Option::None
+found then{3 Option::Some}else{Option::None}
+}
+"#;
+        let expected = r#"fun pick: (found: Boolean) -> Option<Int32> = {
+    val level = Level::Info
+    val unit_level = () Level::Info
+    val none: Option<Int32> = Option::None
+    val unit_none: Option<Int32> = () Option::None
+    found then { 3 Option::Some } else { Option::None }
+}
+"#;
+        let formatted = format_source(input).unwrap();
+        assert_eq!(formatted, expected);
+        assert_eq!(format_source(&formatted).unwrap(), formatted);
+    }
+
+    #[test]
     fn formats_semicolon_free_code_and_next_line_unary_minus_idempotently() {
         let input = r#"fun demo:(a:Int32)->Int32={
 val x=1

@@ -6,7 +6,11 @@ pub fn build_checked_ir(
     program: &Program,
     checker: &TypeChecker,
 ) -> Result<CheckedProgramIr, IrBuildError> {
-    CheckedIrBuilder::new(checker).build(program)
+    // The IR is built from the lowered form (a bare `Enum::Variant` is
+    // `() Enum::Variant`), but it records the program as written so codegen can
+    // check it against the source it was handed.
+    let lowered = lower_bare_variants(program);
+    CheckedIrBuilder::new(checker).build(program, &lowered)
 }
 
 struct CheckedIrBuilder<'a> {
@@ -36,13 +40,17 @@ impl<'a> CheckedIrBuilder<'a> {
         }
     }
 
-    fn build(mut self, program: &Program) -> Result<CheckedProgramIr, IrBuildError> {
-        for decl in &program.declarations {
+    fn build(
+        mut self,
+        program: &Program,
+        lowered: &Program,
+    ) -> Result<CheckedProgramIr, IrBuildError> {
+        for decl in &lowered.declarations {
             self.register_source_function_name(decl);
         }
 
         let mut functions = Vec::new();
-        for decl in &program.declarations {
+        for decl in &lowered.declarations {
             self.collect_function_ir_from_decl(decl, &mut functions, false)?;
         }
 

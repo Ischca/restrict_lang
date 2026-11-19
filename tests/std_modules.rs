@@ -489,6 +489,80 @@ export fun main: () -> Int32 = {
 }
 
 #[test]
+fn bare_payload_free_variants_of_an_imported_enum_match_the_unit_form() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "restrict_bare_variants_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    fs::create_dir_all(&temp_dir).expect("temp dir should be created");
+    fs::write(
+        temp_dir.join("levels.rl"),
+        r#"
+export enum Level {
+    Info,
+    Warn(Int32),
+    Error
+}
+
+export fun level_rank: (level: Level) -> Int32 = {
+    level match {
+        Level::Info => { 1 }
+        Level::Warn(n) => { 10 + n }
+        Level::Error => { 100 }
+    }
+}
+
+export fun default_level: () -> Level = {
+    Level::Error
+}
+"#,
+    )
+    .expect("levels module should be written");
+
+    let template = r#"
+import levels.{Level, level_rank, default_level}
+
+export fun main: () -> Int32 = {
+    val level = LEVEL_INFO
+    val from_default = () default_level
+    val piped = LEVEL_INFO |> level_rank
+    val levels = [LEVEL_INFO, Level::Error]
+    val none: Option<Int32> = OPT_NONE
+    val none_score = none match {
+        Some(inner) => { inner }
+        None => { 1000 }
+    }
+    (level level_rank) + (from_default level_rank) + piped + ((levels, 1) list_get level_rank) + none_score
+}
+"#;
+    let mut results = Vec::new();
+    for (info, none) in [
+        ("Level::Info", "Option::None"),
+        ("() Level::Info", "() Option::None"),
+    ] {
+        let source = template
+            .replace("LEVEL_INFO", info)
+            .replace("OPT_NONE", none);
+        let wasm =
+            compile_with_std_to_wasm_profile(&source, Some(&temp_dir), WasmTargetProfile::WasiP1)
+                .unwrap_or_else(|err| panic!("compilation failed: {err}\n\nsource:\n{source}"));
+        let (mut store, instance) = instantiate_wasm(&wasm);
+        let main_fn = instance
+            .get_typed_func::<(), i32>(&store, "main")
+            .expect("main should export");
+        results.push(main_fn.call(&mut store, ()).expect("main should run"));
+    }
+    // 1 + 100 + 1 + 100 + 1000
+    assert_eq!(results, vec![1202, 1202]);
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
 fn std_module_diagnostics_reject_overrides_unknowns_and_planned_profiles() {
     let mut resolver = ModuleResolver::new();
     let temp_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("std");

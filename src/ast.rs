@@ -1205,7 +1205,7 @@ pub struct TemporalConstraint {
 pub fn assign_node_ids(program: &mut Program) -> u32 {
     let mut next = 0u32;
     for decl in &mut program.declarations {
-        visit_top_decl_exprs_mut(decl, &mut |expr| {
+        visit_top_decl_exprs_mut(decl, &mut |expr, _| {
             assert!(
                 next < u32::MAX,
                 "node id space exhausted while numbering program"
@@ -1224,13 +1224,45 @@ pub fn assign_node_ids(program: &mut Program) -> u32 {
 /// are re-checked per use site under use-site expected types, and those
 /// instantiation-specific facts do not describe the source nodes.
 pub fn strip_expr_ids(expr: &mut Expr) {
-    visit_expr_subtree_mut(expr, &mut |expr| expr.id = NodeId::DUMMY);
+    visit_expr_subtree_mut(expr, false, &mut |expr, _| expr.id = NodeId::DUMMY);
 }
 
-fn visit_top_decl_exprs_mut(decl: &mut TopDecl, f: &mut impl FnMut(&mut Expr)) {
+/// Rewrite every bare qualified variant in value position into the
+/// payload-free constructor call `() Enum::Variant`.
+///
+/// `Level::Info` means the same value as `() Level::Info`, so the compiler
+/// stages after parsing handle one shape only. The parser cannot tell a
+/// payload-free variant from one with a payload because it does not see enum
+/// declarations; the type checker rejects a payload variant written this way
+/// (the call has no payload). Callee positions (the function of a call and the
+/// target of a pipe) are left alone: there the variant is the constructor being
+/// applied.
+///
+/// The rewritten call keeps the id of the bare expression, so facts recorded
+/// for that node stay valid. The synthesized callee has no id.
+pub fn lower_bare_variants(program: &Program) -> Program {
+    let mut lowered = program.clone();
+    for decl in &mut lowered.declarations {
+        visit_top_decl_exprs_mut(decl, &mut |expr, is_callee| {
+            if is_callee {
+                return;
+            }
+            if let ExprKind::VariantRef(path) = &expr.kind {
+                let callee = Expr::new(ExprKind::VariantRef(path.clone()));
+                expr.kind = ExprKind::Call(CallExpr {
+                    function: Box::new(callee),
+                    args: Vec::new(),
+                });
+            }
+        });
+    }
+    lowered
+}
+
+fn visit_top_decl_exprs_mut(decl: &mut TopDecl, f: &mut impl FnMut(&mut Expr, bool)) {
     match decl {
         TopDecl::Function(func) => visit_block_exprs_mut(&mut func.body, f),
-        TopDecl::Binding(binding) => visit_expr_subtree_mut(&mut binding.value, f),
+        TopDecl::Binding(binding) => visit_expr_subtree_mut(&mut binding.value, false, f),
         TopDecl::Impl(impl_block) => {
             for func in &mut impl_block.functions {
                 visit_block_exprs_mut(&mut func.body, f);
@@ -1246,42 +1278,45 @@ fn visit_top_decl_exprs_mut(decl: &mut TopDecl, f: &mut impl FnMut(&mut Expr)) {
     }
 }
 
-fn visit_block_exprs_mut(block: &mut BlockExpr, f: &mut impl FnMut(&mut Expr)) {
+fn visit_block_exprs_mut(block: &mut BlockExpr, f: &mut impl FnMut(&mut Expr, bool)) {
     for stmt in &mut block.statements {
         match stmt {
-            Stmt::Binding(binding) => visit_expr_subtree_mut(&mut binding.value, f),
-            Stmt::Assignment(assign) => visit_expr_subtree_mut(&mut assign.value, f),
-            Stmt::Expr(expr) => visit_expr_subtree_mut(expr, f),
+            Stmt::Binding(binding) => visit_expr_subtree_mut(&mut binding.value, false, f),
+            Stmt::Assignment(assign) => visit_expr_subtree_mut(&mut assign.value, false, f),
+            Stmt::Expr(expr) => visit_expr_subtree_mut(expr, false, f),
         }
     }
     if let Some(expr) = &mut block.expr {
-        visit_expr_subtree_mut(expr, f);
+        visit_expr_subtree_mut(expr, false, f);
     }
 }
 
-fn visit_field_init_exprs_mut(fields: &mut [FieldInit], f: &mut impl FnMut(&mut Expr)) {
+fn visit_field_init_exprs_mut(fields: &mut [FieldInit], f: &mut impl FnMut(&mut Expr, bool)) {
     for field in fields {
         match field {
-            FieldInit::Field { value, .. } => visit_expr_subtree_mut(value, f),
-            FieldInit::Spread(expr) => visit_expr_subtree_mut(expr, f),
+            FieldInit::Field { value, .. } => visit_expr_subtree_mut(value, false, f),
+            FieldInit::Spread(expr) => visit_expr_subtree_mut(expr, false, f),
         }
     }
 }
 
-fn visit_expr_subtree_mut(expr: &mut Expr, f: &mut impl FnMut(&mut Expr)) {
-    f(expr);
+/// Pre-order mutable walk. The callback also receives whether the node is a
+/// callee position (the function of a call, or the target of a pipe), where a
+/// qualified variant is a constructor being applied and not a value.
+fn visit_expr_subtree_mut(expr: &mut Expr, is_callee: bool, f: &mut impl FnMut(&mut Expr, bool)) {
+    f(expr, is_callee);
     match &mut expr.kind {
         ExprKind::RecordLit(record) => visit_field_init_exprs_mut(&mut record.fields, f),
         ExprKind::Clone(clone) => {
-            visit_expr_subtree_mut(&mut clone.base, f);
+            visit_expr_subtree_mut(&mut clone.base, false, f);
             visit_field_init_exprs_mut(&mut clone.updates.fields, f);
         }
         ExprKind::PrototypeClone(clone) => visit_field_init_exprs_mut(&mut clone.updates.fields, f),
         ExprKind::Then(then) => {
-            visit_expr_subtree_mut(&mut then.condition, f);
+            visit_expr_subtree_mut(&mut then.condition, false, f);
             visit_block_exprs_mut(&mut then.then_block, f);
             for (condition, block) in &mut then.else_ifs {
-                visit_expr_subtree_mut(condition, f);
+                visit_expr_subtree_mut(condition, false, f);
                 visit_block_exprs_mut(block, f);
             }
             if let Some(block) = &mut then.else_block {
@@ -1289,31 +1324,31 @@ fn visit_expr_subtree_mut(expr: &mut Expr, f: &mut impl FnMut(&mut Expr)) {
             }
         }
         ExprKind::While(while_expr) => {
-            visit_expr_subtree_mut(&mut while_expr.condition, f);
+            visit_expr_subtree_mut(&mut while_expr.condition, false, f);
             visit_block_exprs_mut(&mut while_expr.body, f);
         }
         ExprKind::Match(match_expr) => {
-            visit_expr_subtree_mut(&mut match_expr.expr, f);
+            visit_expr_subtree_mut(&mut match_expr.expr, false, f);
             for arm in &mut match_expr.arms {
                 visit_block_exprs_mut(&mut arm.body, f);
             }
         }
         ExprKind::Call(call) => {
-            visit_expr_subtree_mut(&mut call.function, f);
+            visit_expr_subtree_mut(&mut call.function, true, f);
             for arg in &mut call.args {
-                visit_expr_subtree_mut(arg, f);
+                visit_expr_subtree_mut(arg, false, f);
             }
         }
         ExprKind::Binary(binary) => {
-            visit_expr_subtree_mut(&mut binary.left, f);
-            visit_expr_subtree_mut(&mut binary.right, f);
+            visit_expr_subtree_mut(&mut binary.left, false, f);
+            visit_expr_subtree_mut(&mut binary.right, false, f);
         }
-        ExprKind::Unary(unary) => visit_expr_subtree_mut(&mut unary.expr, f),
-        ExprKind::Cast(cast) => visit_expr_subtree_mut(&mut cast.expr, f),
+        ExprKind::Unary(unary) => visit_expr_subtree_mut(&mut unary.expr, false, f),
+        ExprKind::Cast(cast) => visit_expr_subtree_mut(&mut cast.expr, false, f),
         ExprKind::Pipe(pipe) => {
-            visit_expr_subtree_mut(&mut pipe.expr, f);
+            visit_expr_subtree_mut(&mut pipe.expr, false, f);
             if let PipeTarget::Expr(target) = &mut pipe.target {
-                visit_expr_subtree_mut(target, f);
+                visit_expr_subtree_mut(target, true, f);
             }
         }
         ExprKind::With(with) => {
@@ -1322,21 +1357,21 @@ fn visit_expr_subtree_mut(expr: &mut Expr, f: &mut impl FnMut(&mut Expr)) {
         }
         ExprKind::WithLifetime(with) => visit_block_exprs_mut(&mut with.body, f),
         ExprKind::Block(block) => visit_block_exprs_mut(block, f),
-        ExprKind::FieldAccess(inner, _) => visit_expr_subtree_mut(inner, f),
+        ExprKind::FieldAccess(inner, _) => visit_expr_subtree_mut(inner, false, f),
         ExprKind::ListLit(items) | ExprKind::ArrayLit(items) => {
             for item in items {
-                visit_expr_subtree_mut(item, f);
+                visit_expr_subtree_mut(item, false, f);
             }
         }
         ExprKind::RangeLit(range) => {
-            visit_expr_subtree_mut(&mut range.start, f);
-            visit_expr_subtree_mut(&mut range.end, f);
+            visit_expr_subtree_mut(&mut range.start, false, f);
+            visit_expr_subtree_mut(&mut range.end, false, f);
         }
         ExprKind::Freeze(inner) | ExprKind::Await(inner) | ExprKind::Spawn(inner) => {
-            visit_expr_subtree_mut(inner, f)
+            visit_expr_subtree_mut(inner, false, f)
         }
-        ExprKind::Return(Some(inner)) => visit_expr_subtree_mut(inner, f),
-        ExprKind::Lambda(lambda) => visit_expr_subtree_mut(&mut lambda.body, f),
+        ExprKind::Return(Some(inner)) => visit_expr_subtree_mut(inner, false, f),
+        ExprKind::Lambda(lambda) => visit_expr_subtree_mut(&mut lambda.body, false, f),
         ExprKind::IntLit(_)
         | ExprKind::FloatLit(_)
         | ExprKind::StringLit(_)

@@ -2,7 +2,7 @@
 
 **Status**: Accepted direction
 **Decision date**: 2026-11-18
-**Scope**: Official identifier naming conventions (`UpperCamelCase` / `snake_case`), line-bounded direct OSV / semicolon-free statement boundaries, pipe stages for scopes and argument tuples (Decision 3, 2026-11-19), the `Option` fallback operator `??` (Decision 4, 2026-11-19), and index access `container[index]` (Decision 5, 2026-11-19)
+**Scope**: Official identifier naming conventions (`UpperCamelCase` / `snake_case`), line-bounded direct OSV / semicolon-free statement boundaries, pipe stages for scopes and argument tuples (Decision 3, 2026-11-19), the `Option` fallback operator `??` (Decision 4, 2026-11-19), index access `container[index]` (Decision 5, 2026-11-19), and bare payload-free variants (Decision 6, 2026-11-19)
 
 This document records the language-architecture rationale behind Restrict's
 identifier naming conventions and line-bounded statement boundaries.
@@ -481,3 +481,70 @@ reads grow in the wrong direction (the container is in the middle).
   reserved callee never appears in a diagnostic.
 - The formatter keeps the presence or absence of the space before `[`, because
   that space decides the meaning.
+
+---
+
+## Decision 6: Bare Payload-Free Variants
+
+**Decision date**: 2026-11-19
+
+### Problem Statement
+
+A variant with no payload had to be written with a unit object in front of it,
+even where the value is all the line says:
+
+```restrict
+val level = () LogLevel::Info
+(level == () LogLevel::Error) then { 1 } else { 0 }
+val port = (found) then { 80 Option::Some } else { () Option::None }
+```
+
+The `()` carries nothing. It exists only because the constructor is a call
+target, and a variant without a payload has no object to put before it.
+
+### Considered Alternatives
+
+- **Option A (Chosen): a payload-free variant is a value, written bare**
+  - `Level::Info` is `() Level::Info`, and `Option::None` is
+    `() Option::None`. The spelling with `()` stays valid, so existing code is
+    unchanged.
+  - A variant with a payload (`Level::Warn`, `Option::Some`, `Result::Ok`,
+    `Result::Err`) is still only a call or pipe target. Written bare, it is an
+    error that says a payload is needed and shows `value Level::Warn`.
+  - A payload given to a payload-free variant (`x Level::Info`) is still an
+    error.
+- **Option B (Rejected): keep `()` as the only spelling**
+  - Rejected because the noise sits on the most common variants (`None`, and
+    every unit case of an enum).
+- **Out of scope: make every constructor a first-class value**
+  - Not part of this decision. Section 5.10 keeps constructors as call and pipe
+    targets, which is what lets a bare payload-free variant be read as a value
+    without a second meaning.
+- **Proposed in the same set and not adopted: omit the braces of a `match` arm
+  whose body is one expression**
+  - `Some(n) => n + 1` was proposed alongside this change as another brevity
+    measure. It is not adopted: every arm body stays a braced block, so an arm
+    boundary is always marked by a symbol.
+
+### Normative Rules
+
+1. A payload-free variant of a user enum, and `Option::None`, may be written
+   without `()` wherever a value is expected. It is the same value as the form
+   with `()`.
+2. The form with `()` stays valid.
+3. A variant with a payload may be written only as the direct target of a call
+   or pipe (`value Level::Warn`, `value |> Level::Warn`). Written bare it is an
+   error. Constructors are not first-class values.
+4. A bare `Option::None` gets its type the way `() Option::None` does: an
+   expected `Option<T>` is required.
+5. A payload given to a payload-free variant is an error, as before.
+
+### Design Consequences
+
+- The parser still reads `Level::Info` as a variant reference. It cannot see
+  enum declarations, so the type checker and code generator treat a variant
+  reference in value position as the constructor call with no payload, and the
+  checker reports a variant that has a payload.
+- Because constructors are not values, a bare variant never collides with
+  another meaning of the same text.
+- The formatter keeps both spellings as written.

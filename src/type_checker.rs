@@ -685,10 +685,20 @@ fn expected_type_mismatch(expected: impl Into<String>, found: &TypedType) -> Typ
     }
 }
 
+/// A variant with a payload was written without one (bare `Level::Warn` or
+/// `() Level::Warn`). Constructors are not first-class values, so the payload
+/// has to come first.
+fn payload_variant_needs_value_error(variant: &str, payload: &str) -> TypeError {
+    TypeError::UnsupportedFeature(format!(
+        "enum variant '{variant}' carries a payload ({payload}) and cannot be written without one; \
+         expected `value {variant}` or `value |> {variant}`, found no payload"
+    ))
+}
+
 fn lowercase_option_constructor_error(name: &str) -> TypeError {
     let replacement = match name {
         "some" => "qualified OSV `value Option::Some`",
-        "none" => "qualified OSV `() Option::None` with an expected `Option<T>` type",
+        "none" => "qualified `Option::None` with an expected `Option<T>` type",
         _ => "qualified `Option::Some` or `Option::None` OSV syntax",
     };
 
@@ -5169,6 +5179,11 @@ impl TypeChecker {
     }
 
     pub fn check_program(&mut self, program: &Program) -> Result<(), TypeError> {
+        // A bare `Enum::Variant` in value position is `() Enum::Variant`. The
+        // rewrite keeps node ids, so facts recorded here stay valid for the
+        // program the caller passed in.
+        let lowered = lower_bare_variants(program);
+        let program = &lowered;
         self.checked_expr_types.clear();
         self.form_bound_validation_ready = false;
         self.reject_unresolved_imports(&program.imports)?;
@@ -10049,6 +10064,15 @@ impl TypeChecker {
             }
         }
 
+        if args.is_empty() {
+            if let Some(payload_ty) = payload.as_ref() {
+                return Err(payload_variant_needs_value_error(
+                    &format!("{}::{}", path.enum_name, path.variant_name),
+                    &format_typed_type(payload_ty),
+                ));
+            }
+        }
+
         let expected_arity = usize::from(payload.is_some());
         if args.len() != expected_arity {
             return Err(TypeError::ArityMismatch {
@@ -10077,6 +10101,14 @@ impl TypeChecker {
             BuiltinVariant::OptionNone => 0,
             BuiltinVariant::OptionSome | BuiltinVariant::ResultOk | BuiltinVariant::ResultErr => 1,
         };
+        if args.is_empty() && expected_arity == 1 {
+            let (name, payload) = match variant {
+                BuiltinVariant::OptionSome => ("Option::Some", "the wrapped value"),
+                BuiltinVariant::ResultOk => ("Result::Ok", "the success value"),
+                _ => ("Result::Err", "the error value"),
+            };
+            return Err(payload_variant_needs_value_error(name, payload));
+        }
         if args.len() != expected_arity {
             return Err(TypeError::ArityMismatch {
                 expected: expected_arity,

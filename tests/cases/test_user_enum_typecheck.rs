@@ -152,12 +152,12 @@ fun bad: () -> ParseError = { () ParseError::Message }
 "#,
     )
     .expect_err("unary constructor should require one payload");
-    assert_eq!(
-        missing_payload,
-        TypeError::ArityMismatch {
-            expected: 1,
-            found: 0,
-        }
+    assert!(
+        matches!(&missing_payload, TypeError::UnsupportedFeature(message)
+            if message.contains("ParseError::Message")
+                && message.contains("carries a payload")
+                && message.contains("value ParseError::Message")),
+        "unexpected error: {missing_payload:?}"
     );
 
     let extra_payload = check_source(
@@ -186,17 +186,32 @@ fun bad: () -> ParseError = { 1 |> ParseError::Message }
 }
 
 #[test]
-fn enum_variant_reference_is_not_a_first_class_value() {
-    let error = check_source(
+fn bare_payload_free_variant_is_a_value() {
+    check_source(
         r#"
 enum ParseError { Empty }
-fun bad: () -> ParseError = { ParseError::Empty }
+fun ok: () -> ParseError = { ParseError::Empty }
 "#,
     )
-    .expect_err("a constructor path outside direct OSV call position should be rejected");
+    .expect("a payload-free variant is a value without `()`");
+}
+
+#[test]
+fn bare_payload_variant_is_not_a_first_class_value() {
+    let error = check_source(
+        r#"
+enum ParseError { Message(String) }
+fun bad: () -> ParseError = { ParseError::Message }
+"#,
+    )
+    .expect_err("a payload constructor outside direct OSV call position should be rejected");
 
     assert!(
-        matches!(error, TypeError::UnsupportedFeature(message) if message.contains("must be called directly with OSV syntax"))
+        matches!(&error, TypeError::UnsupportedFeature(message)
+            if message.contains("carries a payload")
+                && message.contains("value ParseError::Message")
+                && message.contains("value |> ParseError::Message")),
+        "unexpected error: {error:?}"
     );
 }
 

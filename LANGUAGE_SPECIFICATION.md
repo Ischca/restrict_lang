@@ -827,18 +827,35 @@ Rules:
 
 ### 5.10 User-Defined Enum Construction
 
-Enum constructors are qualified direct OSV call targets:
+A payload-free variant is a value. It is written bare, in any position that
+takes a value:
 
 ```rust
-() ParseError::Empty
+val level = ParseError::Empty
+val errors = [ParseError::Empty, ParseError::Empty]
+ParseError::Empty |> describe
+(ParseError::Empty, 3) |> describe
+(level == ParseError::Empty) then { 1 } else { 0 }
+Entry { error: ParseError::Empty, code: 1 }
+```
+
+`ParseError::Empty` and `() ParseError::Empty` are the same value. The form
+with `()` stays valid.
+
+A variant with a payload is a qualified direct OSV call target. It takes
+exactly one value of its declared payload type:
+
+```rust
 "invalid input" |> ParseError::Message
 ("invalid input") ParseError::Message
 ```
 
-The payload-free constructor takes unit. A payload constructor takes exactly
-one value of its declared payload type. A qualified constructor is not a
-first-class value in this slice and must appear as the direct target of a call
-or pipe. Traditional call order remains invalid:
+A qualified constructor is not a first-class value (it cannot be stored or
+passed as a function), so a variant with a payload must appear as the direct
+target of a call or pipe. Written without its payload (`ParseError::Message`
+alone) it is an error that names the payload and shows `value ParseError::Message`.
+Giving a payload to a payload-free variant (`3 |> ParseError::Empty`) is an
+error too. Traditional call order remains invalid:
 
 ```rust
 ParseError::Message("invalid input") // ERROR: traditional call syntax
@@ -853,11 +870,17 @@ need parentheses:
 ```rust
 42 Option::Some
 42 |> Option::Some
-() Option::None
+Option::None
 42 Result::Ok
 error Result::Err
 error |> Result::Err
 ```
+
+`Option::None` is the one payload-free built-in variant. It is written bare,
+and `() Option::None` is the same value. Its type comes from the expected
+`Option<T>` exactly as for the `()` form; with no expected type it is an error.
+`Option::Some`, `Result::Ok`, and `Result::Err` carry a payload and cannot be
+written bare.
 
 The built-in namespaces are required in value expressions. The older
 unqualified or traditional forms `Some(42)`, `None`, `Ok(42)`, and
@@ -1779,7 +1802,7 @@ An anonymous scope also receives the complete expression to its left, so
 - `Range<Int32>` - Range type from `[start..end]` with `Int32` endpoints (`map`, `filter`, `fold`, `range_start`, `range_end`, `range_to_list`)
 
 ### 14.2 Error Handling
-- `Option<T>` - May contain `value Option::Some` or `() Option::None`. Use
+- `Option<T>` - May contain `value Option::Some` or `Option::None`. Use
   `option ?? fallback` to take the payload or a default (Section 5.12)
 - `Result<T, E>` - Success via `value Result::Ok` or error via `error Result::Err`
 
@@ -2127,7 +2150,7 @@ Err("missing")
 // NEW (qualified OSV; pipe and direct forms are both valid)
 42 Option::Some
 42 |> Option::Some
-() Option::None
+Option::None
 42 Result::Ok
 "missing" Result::Err
 ```

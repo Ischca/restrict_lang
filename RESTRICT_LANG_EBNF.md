@@ -181,6 +181,12 @@ primary_expr        = literal
                     | scope_expr ;
 
 variant_ref         = identifier namespace_op identifier ;
+                      (* in value position a payload-free variant is a value:
+                         `Level::Info` is `() Level::Info`. The parser cannot
+                         tell payload-free variants from the others, so the
+                         type checker rejects a variant with a payload written
+                         bare. As the target of a call or pipe it is the
+                         constructor being applied. *)
 
 (* Literals *)
 literal             = int_literal | float_literal | string_literal
@@ -393,6 +399,7 @@ reserved for future extensions.
 - Pipe stages: `|>` is the multi-line spelling of every application form — `value |> verb`, `(a, b) |> verb`, `value |> verb { ... }`, and `value |> { ... }` elaborate to the same calls as their same-line spellings
 - Fallback stage: `value ?? fallback` is a pipe-level stage for `Option<T>` values; the parser expands it to `value match { Some(v) => { v } None => { fallback } }`, so the fallback is evaluated only for `None` and the result has type `T`
 - Index access: `container[index]` is a postfix suffix at the level of `.field`, recognized only when the `[` directly follows the value with no space; the parser expands it to a call of a reserved callee that the type checker and code generator resolve to `list_get`, `array_get`, `smap_get`, or `imap_get` by the container type, so consumption and out-of-bounds behavior are those of the function call
+- Bare variants: `Level::Info` and `Option::None` in value position are the payload-free constructor calls `() Level::Info` and `() Option::None`; both spellings are valid. A variant with a payload (`Option::Some`, `Result::Ok`, `Result::Err`, or a user variant with a payload) is still only a call or pipe target
 - Postfix chain: `x.field.clone await` applies left-to-right
 - Pure expressions: `x + y` (or `x + y;` when discarding the value or placing multiple statements on one line) is allowed only if type checker confirms no side effects
 - Naming conventions: `UpperCamelCase` for nominal types, forms, contexts, and variant constructors; `snake_case` for functions, methods, variables, fields, modules, and lifetimes (see `docs/NAMING_AND_SYNTAX_DECISIONS.md`)

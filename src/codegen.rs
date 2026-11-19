@@ -632,6 +632,11 @@ impl WasmCodeGen {
         program: &Program,
         checked_functions: Option<&HashMap<String, &CheckedFunctionIr>>,
     ) -> Result<String, CodeGenError> {
+        // A bare `Enum::Variant` in value position is `() Enum::Variant`;
+        // lower it once so every later stage sees the constructor call. The
+        // checked handoff has already compared the program as written.
+        let lowered = lower_bare_variants(program);
+        let program = &lowered;
         Self::validate_explicit_host_abi_profile(
             program,
             checked_functions,

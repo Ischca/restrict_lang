@@ -45,10 +45,11 @@ use std::str::FromStr;
 use thiserror::Error;
 
 /// Names of the unmangled WebAssembly functions that the runtime emits (built-in
-/// functions, internal helpers and WASI imports). A user function with one of
-/// these names would produce a duplicate `$name` identifier, so the type
-/// checker rejects it. `tests/builtin_name_collision.rs` keeps this list in
-/// sync with the emitted WAT.
+/// functions, internal helpers and WASI imports). A program function with one
+/// of these names shadows the runtime function and is emitted as
+/// `$__restrict_user@name`, so the runtime keeps `$name` (see
+/// `plan_builtin_shadow_renames`). `tests/builtin_name_collision.rs` keeps this
+/// list in sync with the emitted WAT.
 pub const RESERVED_WAT_FUNCTION_NAMES: &[&str] = &[
     "abs",
     "abs_f",
@@ -318,6 +319,15 @@ pub struct WasmCodeGen {
     specialized_functions: HashSet<String>,
     /// Functions declared through `export fun`.
     exported_functions: HashSet<String>,
+    /// Every top-level function the program defines (exported or not). A
+    /// definition named like a builtin shadows that builtin.
+    user_function_names: HashSet<String>,
+    /// Program functions that shadow an unmangled runtime function, by source
+    /// name, with the WebAssembly name the function is emitted under.
+    shadow_wat_names: HashMap<String, String>,
+    /// The reverse of `shadow_wat_names`: the source name that host-visible
+    /// names (exports) keep.
+    shadow_source_names: HashMap<String, String>,
     /// Checked host ABI summaries for source-level functions.
     function_host_abis: HashMap<String, CheckedHostFunctionAbi>,
     /// Internal function identifiers reserved for generated host adapters.
@@ -521,6 +531,9 @@ impl WasmCodeGen {
             function_decls: HashMap::new(),
             specialized_functions: HashSet::new(),
             exported_functions: HashSet::new(),
+            user_function_names: HashSet::new(),
+            shadow_wat_names: HashMap::new(),
+            shadow_source_names: HashMap::new(),
             function_host_abis: HashMap::new(),
             generated_host_adapter_functions: HashSet::new(),
             generated_host_adapter_globals: HashSet::new(),
@@ -740,11 +753,51 @@ impl WasmCodeGen {
         program: &Program,
         checked_functions: Option<&HashMap<String, &CheckedFunctionIr>>,
     ) -> Result<String, CodeGenError> {
+        // A program function named like an unmangled runtime function shadows
+        // it. Give such a function its own WebAssembly name before anything
+        // else looks at names, so the runtime keeps the plain name.
+        let shadow_renamed;
+        let renamed_checked_functions;
+        let (program, checked_functions) = match self.plan_builtin_shadow_renames(program)? {
+            Some(rename_map) => {
+                shadow_renamed = crate::module::rename_program_names(program, &rename_map)
+                    .map_err(|error| {
+                        CodeGenError::UnsupportedFeature(format!(
+                            "cannot rename functions that shadow runtime builtins: {error}"
+                        ))
+                    })?;
+                renamed_checked_functions = checked_functions.map(|functions| {
+                    functions
+                        .iter()
+                        .map(|(name, checked)| {
+                            (
+                                rename_map
+                                    .get(name)
+                                    .cloned()
+                                    .unwrap_or_else(|| name.clone()),
+                                *checked,
+                            )
+                        })
+                        .collect::<HashMap<_, _>>()
+                });
+                (&shadow_renamed, renamed_checked_functions.as_ref())
+            }
+            None => (program, checked_functions),
+        };
+
         // A bare `Enum::Variant` in value position is `() Enum::Variant`;
         // lower it once so every later stage sees the constructor call. The
         // checked handoff has already compared the program as written.
         let lowered = lower_bare_variants(program);
         let program = &lowered;
+        self.user_function_names = program
+            .declarations
+            .iter()
+            .filter_map(|decl| match Self::decl_codegen_item(decl) {
+                TopDecl::Function(func) => Some(func.name.clone()),
+                _ => None,
+            })
+            .collect();
         Self::validate_explicit_host_abi_profile(
             program,
             checked_functions,
@@ -1036,6 +1089,77 @@ impl WasmCodeGen {
         }
 
         Ok(self.output.clone())
+    }
+
+    /// WebAssembly name of a program function that shadows the unmangled
+    /// runtime function `name`. It cannot clash with a runtime name, a source
+    /// name (`@` cannot be written), or a mangled method name.
+    fn user_wat_function_name(name: &str) -> String {
+        format!("__restrict_user@{name}")
+    }
+
+    /// The renames that give shadowing program functions their own WebAssembly
+    /// names, or `None` when no program function shadows a runtime function.
+    ///
+    /// The map renames each such function and every reference to it, and
+    /// turns the builtin references that module resolution made for other
+    /// modules back into the plain runtime names.
+    fn plan_builtin_shadow_renames(
+        &mut self,
+        program: &Program,
+    ) -> Result<Option<HashMap<String, String>>, CodeGenError> {
+        self.shadow_wat_names.clear();
+        self.shadow_source_names.clear();
+        let shadowing = program
+            .declarations
+            .iter()
+            .filter_map(|decl| match Self::decl_codegen_item(decl) {
+                TopDecl::Function(func) => Some(func.name.as_str()),
+                _ => None,
+            })
+            .filter(|name| RESERVED_WAT_FUNCTION_NAMES.contains(name))
+            .collect::<Vec<_>>();
+        if shadowing.is_empty() {
+            return Ok(None);
+        }
+
+        // Component exports and the wrappers that adapt them are selected by
+        // source name; a shadowing function would need its own name mapping
+        // there.
+        if let Some(selected) = &self.component_internal_exports {
+            if let Some(name) = shadowing.iter().find(|name| {
+                selected.contains(**name)
+                    || self.component_private_internal_exports.contains(**name)
+            }) {
+                return Err(CodeGenError::UnsupportedFeature(format!(
+                    "exported function '{name}' shadows a built-in runtime function, which is not supported for Component output yet; rename the function"
+                )));
+            }
+        }
+
+        let mut rename_map = HashMap::new();
+        for name in RESERVED_WAT_FUNCTION_NAMES {
+            rename_map.insert(
+                crate::ast::builtin_reference_name(name),
+                (*name).to_string(),
+            );
+        }
+        for name in shadowing {
+            let wat_name = Self::user_wat_function_name(name);
+            rename_map.insert(name.to_string(), wat_name.clone());
+            self.shadow_source_names
+                .insert(wat_name.clone(), name.to_string());
+            self.shadow_wat_names.insert(name.to_string(), wat_name);
+        }
+        Ok(Some(rename_map))
+    }
+
+    /// The name a function has in the source, which is the name a host sees.
+    fn source_function_name<'a>(&'a self, wat_name: &'a str) -> &'a str {
+        self.shadow_source_names
+            .get(wat_name)
+            .map(String::as_str)
+            .unwrap_or(wat_name)
     }
 
     fn place_arena_region_after_static_data(&mut self) -> Result<(), CodeGenError> {
@@ -11658,9 +11782,11 @@ impl WasmCodeGen {
         container_name: &str,
         args: &[Box<Expr>],
     ) -> Option<Type> {
-        match function_name {
-            "map" | "filter" if args.len() >= 2 => self.callable_param_source_type(&args[1], 0),
-            "fold" if container_name == "List" && args.len() >= 3 => {
+        match self.builtin_call_target(function_name) {
+            Some("map" | "filter") if args.len() >= 2 => {
+                self.callable_param_source_type(&args[1], 0)
+            }
+            Some("fold") if container_name == "List" && args.len() >= 3 => {
                 self.callable_param_source_type(&args[2], 1)
             }
             _ => None,
@@ -14676,11 +14802,11 @@ impl WasmCodeGen {
 
         if let ExprKind::Ident(func_name) = &call.function.kind {
             if let Some(target_name) = self.lookup_generic_function_alias(func_name) {
-                match target_name.as_str() {
-                    "map" => return self.generate_map_call(call),
-                    "filter" => return self.generate_filter_call(call),
-                    "fold" => return self.generate_fold_call(call),
-                    "identity" => {
+                match self.builtin_call_target(&target_name) {
+                    Some("map") => return self.generate_map_call(call),
+                    Some("filter") => return self.generate_filter_call(call),
+                    Some("fold") => return self.generate_fold_call(call),
+                    Some("identity") => {
                         if call.args.len() != 1 {
                             return Err(CodeGenError::UnsupportedFeature(
                                 "identity expects exactly one argument".to_string(),
@@ -14723,10 +14849,10 @@ impl WasmCodeGen {
         }
 
         if let ExprKind::Ident(func_name) = &call.function.kind {
-            match func_name.as_str() {
-                "map" => return self.generate_map_call(call),
-                "filter" => return self.generate_filter_call(call),
-                "fold" => return self.generate_fold_call(call),
+            match self.builtin_call_target(func_name) {
+                Some("map") => return self.generate_map_call(call),
+                Some("filter") => return self.generate_filter_call(call),
+                Some("fold") => return self.generate_fold_call(call),
                 _ => {}
             }
         }
@@ -14794,7 +14920,7 @@ impl WasmCodeGen {
 
         // Handle function call
         if let ExprKind::Ident(func_name) = &call.function.kind {
-            if func_name == "identity" {
+            if self.builtin_call_target(func_name) == Some("identity") {
                 if call.args.len() != 1 {
                     return Err(CodeGenError::UnsupportedFeature(
                         "identity expects exactly one argument".to_string(),
@@ -15200,10 +15326,10 @@ impl WasmCodeGen {
 
             if let ExprKind::Ident(func_name) = &call.function.kind {
                 if let Some(target_name) = self.lookup_generic_function_alias(func_name) {
-                    match target_name.as_str() {
-                        "map" => return self.generate_map_call(call),
-                        "filter" => return self.generate_filter_call(call),
-                        "fold" => return self.generate_fold_call(call),
+                    match self.builtin_call_target(&target_name) {
+                        Some("map") => return self.generate_map_call(call),
+                        Some("filter") => return self.generate_filter_call(call),
+                        Some("fold") => return self.generate_fold_call(call),
                         _ => {}
                     }
                 }
@@ -15247,7 +15373,7 @@ impl WasmCodeGen {
                     return self.generate_display_intrinsic(func_name, &call.args[0], false);
                 }
 
-                if func_name == "identity" {
+                if self.builtin_call_target(func_name) == Some("identity") {
                     if call.args.len() != 1 {
                         return Err(CodeGenError::UnsupportedFeature(
                             "identity expects exactly one argument".to_string(),
@@ -15270,9 +15396,13 @@ impl WasmCodeGen {
             }
 
             let identity_name = match &pipe.target {
-                PipeTarget::Ident(name) if name == "identity" => Some(name),
+                PipeTarget::Ident(name) if self.builtin_call_target(name) == Some("identity") => {
+                    Some(name)
+                }
                 PipeTarget::Expr(target) => match &target.kind {
-                    ExprKind::Ident(name) if name == "identity" => Some(name),
+                    ExprKind::Ident(name) if self.builtin_call_target(name) == Some("identity") => {
+                        Some(name)
+                    }
                     _ => None,
                 },
                 _ => None,
@@ -15290,8 +15420,10 @@ impl WasmCodeGen {
 
         if let ExprKind::Call(call) = &expr.kind {
             if let ExprKind::Ident(func_name) = &call.function.kind {
-                if !matches!(func_name.as_str(), "map" | "filter" | "fold")
-                    && self.functions.contains_key(func_name)
+                if !matches!(
+                    self.builtin_call_target(func_name),
+                    Some("map" | "filter" | "fold")
+                ) && self.functions.contains_key(func_name)
                 {
                     let target_name = self.resolve_named_function_call_target_with_expected(
                         func_name,
@@ -15397,8 +15529,10 @@ impl WasmCodeGen {
             if !matches!(
                 &call.function.kind,
                 ExprKind::Ident(func_name)
-                    if matches!(func_name.as_str(), "map" | "filter" | "fold")
-                        || self.functions.contains_key(func_name)
+                    if matches!(
+                        self.builtin_call_target(func_name),
+                        Some("map" | "filter" | "fold")
+                    ) || self.functions.contains_key(func_name)
             ) {
                 if let Ok(arg_source_tys) = call
                     .args
@@ -16256,6 +16390,7 @@ impl WasmCodeGen {
                     kind.getter()
                 ))
             })?;
+        let getter = self.resolve_index_getter_name(getter);
         Ok(Some(CallExpr {
             function: Box::new(Expr {
                 id: call.function.id,
@@ -16263,6 +16398,25 @@ impl WasmCodeGen {
             }),
             args: call.args.clone(),
         }))
+    }
+
+    /// The name the call of an index get function is emitted under.
+    ///
+    /// An index access spells no function, so the program-wide renames of
+    /// shadowing functions (see `plan_builtin_shadow_renames`) did not reach
+    /// it. A plain getter name means the program's own function when it
+    /// defines one; a builtin reference means the runtime function.
+    fn resolve_index_getter_name(&self, getter: String) -> String {
+        if let Some(builtin) = crate::ast::builtin_reference_target(&getter) {
+            if RESERVED_WAT_FUNCTION_NAMES.contains(&builtin) {
+                return builtin.to_string();
+            }
+            return getter;
+        }
+        self.shadow_wat_names
+            .get(&getter)
+            .cloned()
+            .unwrap_or(getter)
     }
 
     fn indexed_collection_element_source_type(
@@ -16351,7 +16505,9 @@ impl WasmCodeGen {
     ) -> Result<LambdaAbiContext, CodeGenError> {
         if let ExprKind::Ident(name) = &callable.kind {
             if let Some(function_name) = self.lookup_generic_function_alias(name) {
-                if function_name == "identity" && arg_source_tys.len() == 1 {
+                if self.builtin_call_target(&function_name) == Some("identity")
+                    && arg_source_tys.len() == 1
+                {
                     return self.source_function_abi(arg_source_tys, &arg_source_tys[0]);
                 }
                 return self.named_function_abi_for_arg_sources_with_expected(
@@ -16388,7 +16544,7 @@ impl WasmCodeGen {
                 )));
             }
 
-            if name == "identity" && arg_source_tys.len() == 1 {
+            if self.builtin_call_target(name) == Some("identity") && arg_source_tys.len() == 1 {
                 return self.source_function_abi(arg_source_tys, &arg_source_tys[0]);
             }
 
@@ -16451,7 +16607,7 @@ impl WasmCodeGen {
     ) -> Result<(), CodeGenError> {
         if let ExprKind::Ident(name) = &callable.kind {
             if let Some(function_name) = self.lookup_generic_function_alias(name) {
-                if function_name == "identity" {
+                if self.builtin_call_target(&function_name) == Some("identity") {
                     return self.generate_identity_function_reference_with_abi(abi);
                 }
                 return self.generate_named_function_reference_with_abi(&function_name, abi);
@@ -16477,7 +16633,8 @@ impl WasmCodeGen {
             }
         }
 
-        if matches!(&callable.kind, ExprKind::Ident(name) if name == "identity") {
+        if matches!(&callable.kind, ExprKind::Ident(name) if self.builtin_call_target(name) == Some("identity"))
+        {
             return self.generate_identity_function_reference_with_abi(abi);
         }
 
@@ -16745,7 +16902,7 @@ impl WasmCodeGen {
     ) -> Result<(), CodeGenError> {
         if let ExprKind::Ident(name) = &lambda_expr.kind {
             if let Some(function_name) = self.lookup_generic_function_alias(name) {
-                if function_name == "identity" {
+                if self.builtin_call_target(&function_name) == Some("identity") {
                     let abi = LambdaAbiContext {
                         params,
                         result,
@@ -16789,7 +16946,8 @@ impl WasmCodeGen {
             }
         }
 
-        if matches!(&lambda_expr.kind, ExprKind::Ident(name) if name == "identity") {
+        if matches!(&lambda_expr.kind, ExprKind::Ident(name) if self.builtin_call_target(name) == Some("identity"))
+        {
             let abi = LambdaAbiContext {
                 params,
                 result,
@@ -17599,7 +17757,7 @@ impl WasmCodeGen {
                     || self.function_source_sigs.contains_key(name)
                     || self.lookup_generic_function_alias(name).is_some()
                     || self.lookup_deferred_lambda_alias(name).is_some()
-                    || matches!(name.as_str(), "identity" | "map" | "filter" | "fold")
+                    || self.builtin_call_target(name).is_some()
                 {
                     // A function used as a value is a table index. The
                     // generic prelude functions are not in `functions`.
@@ -18082,11 +18240,11 @@ impl WasmCodeGen {
             );
         }
 
-        match name {
-            "map" if args.len() == 2 => {
+        match self.builtin_call_target(name) {
+            Some("map") if args.len() == 2 => {
                 return self.infer_mapped_container_source_type(args[0], args[1], bindings)
             }
-            "filter" if args.len() == 2 => {
+            Some("filter") if args.len() == 2 => {
                 let container_ty = self.infer_arg_source_type_with_bindings(args[0], bindings)?;
                 return match container_ty {
                     Type::Generic(name, params) if name == "Range" => {
@@ -18095,7 +18253,7 @@ impl WasmCodeGen {
                     other => Some(other),
                 };
             }
-            "fold" if args.len() == 3 => {
+            Some("fold") if args.len() == 3 => {
                 return self.infer_arg_source_type_with_bindings(args[1], bindings)
             }
             _ => {}
@@ -18156,10 +18314,6 @@ impl WasmCodeGen {
         Self::substitute_source_type_params(result, &sig.type_params, &substitution)
     }
 
-    fn is_iteration_function_name(name: &str) -> bool {
-        matches!(name, "map" | "filter" | "fold")
-    }
-
     fn can_infer_named_function_call_source_type(&self, name: &str, bound_in_expr: bool) -> bool {
         if bound_in_expr || self.lookup_active_local_source_type(name).is_some() {
             return false;
@@ -18172,8 +18326,10 @@ impl WasmCodeGen {
             return false;
         }
 
-        Self::is_iteration_function_name(name)
-            || self.lookup_generic_function_alias(name).is_some()
+        matches!(
+            self.builtin_call_target(name),
+            Some("map" | "filter" | "fold")
+        ) || self.lookup_generic_function_alias(name).is_some()
             || self.function_source_sigs.contains_key(name)
     }
 
@@ -19571,6 +19727,30 @@ impl WasmCodeGen {
         }
     }
 
+    /// The builtin that a call to `name` resolves to, or `None` when `name`
+    /// is not a builtin call target.
+    ///
+    /// Every code generation site that treats `identity`, `map`, `filter` or
+    /// `fold` as a builtin asks this one function. A top-level function that
+    /// the program defines under one of these names shadows the builtin, so
+    /// the name is then an ordinary user function. A reference that module
+    /// resolution spelled with the builtin marker always names the builtin,
+    /// because code of another module was written against it.
+    fn builtin_call_target(&self, name: &str) -> Option<&'static str> {
+        const BUILTIN_CALL_TARGETS: [&str; 4] = crate::ast::SHADOWABLE_BUILTIN_FUNCTIONS;
+        if let Some(builtin) = crate::ast::builtin_reference_target(name) {
+            return BUILTIN_CALL_TARGETS
+                .into_iter()
+                .find(|candidate| *candidate == builtin);
+        }
+        if self.user_function_names.contains(name) {
+            return None;
+        }
+        BUILTIN_CALL_TARGETS
+            .into_iter()
+            .find(|candidate| *candidate == name)
+    }
+
     fn lookup_generic_function_alias(&self, name: &str) -> Option<String> {
         for idx in (0..self.generic_function_aliases.len()).rev() {
             if let Some(function_name) = self.generic_function_aliases[idx].get(name) {
@@ -19856,7 +20036,7 @@ impl WasmCodeGen {
             return Some(function_name);
         }
 
-        if matches!(name.as_str(), "identity" | "map" | "filter" | "fold") {
+        if self.builtin_call_target(name).is_some() {
             return Some(name.clone());
         }
 
@@ -21592,7 +21772,7 @@ impl WasmCodeGen {
                             .get(&target_name)
                             .and_then(|sig| sig.params.first())
                             .cloned()
-                    } else if name == "identity" {
+                    } else if self.builtin_call_target(name) == Some("identity") {
                         None
                     } else if self.functions.contains_key(name) {
                         self.resolve_named_function_call_target(
@@ -21756,7 +21936,7 @@ impl WasmCodeGen {
                 }
 
                 // Check if this is a function or a binding
-                if name == "identity" {
+                if self.builtin_call_target(name) == Some("identity") {
                     // identity is a no-op in the value pipeline.
                     self.generate_expr(&pipe.expr)?;
                 } else if matches!(name.as_str(), "display" | "print" | "println")
@@ -21870,7 +22050,7 @@ impl WasmCodeGen {
                         }
 
                         // Single argument function call
-                        if func_name == "identity" {
+                        if self.builtin_call_target(func_name) == Some("identity") {
                             // identity is a no-op in the value pipeline.
                             self.generate_expr(&pipe.expr)?;
                         } else if matches!(func_name.as_str(), "display" | "print" | "println")
@@ -24128,7 +24308,8 @@ impl WasmCodeGen {
                             )?;
                             self.output.push_str(&format!(
                                 "  (export \"{}\" (func ${}))\n",
-                                func.name, wrapper
+                                self.source_function_name(&func.name),
+                                wrapper
                             ));
                         } else {
                             Self::ensure_scalar_host_export_function(
@@ -24137,7 +24318,8 @@ impl WasmCodeGen {
                             )?;
                             self.output.push_str(&format!(
                                 "  (export \"{}\" (func ${}))\n",
-                                func.name, func.name
+                                self.source_function_name(&func.name),
+                                func.name
                             ));
                         }
                     }
@@ -24431,6 +24613,47 @@ pub fun unselected: (value: Int32) -> Int32 = { value }
         wasmparser::Validator::new()
             .validate_all(&wasm)
             .expect("Component implementation Core Wasm should validate");
+    }
+
+    #[test]
+    fn component_internal_mode_rejects_a_selected_function_that_shadows_a_runtime_name() {
+        let (program, checked) = checked_program(
+            r#"
+pub fun max: (a: Int32, b: Int32) -> Int32 = { a * 10 + b }
+"#,
+        );
+        let error = WasmCodeGen::new()
+            .with_target_profile(WasmTargetProfile::WasmCore)
+            .with_component_internal_exports(["max"])
+            .generate_checked(&program, &checked)
+            .expect_err("a selected shadowing function has no source-name mapping yet");
+        assert!(
+            error
+                .to_string()
+                .contains("shadows a built-in runtime function"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn component_internal_mode_accepts_an_unselected_function_that_shadows_a_runtime_name() {
+        let (program, checked) = checked_program(
+            r#"
+fun max: (a: Int32, b: Int32) -> Int32 = { a * 10 + b }
+pub fun uses_max: (a: Int32) -> Int32 = { (a, 1) max }
+"#,
+        );
+        let wat = WasmCodeGen::new()
+            .with_target_profile(WasmTargetProfile::WasmCore)
+            .with_component_internal_exports(["uses_max"])
+            .generate_checked(&program, &checked)
+            .expect("a private shadowing function is renamed like any other");
+        assert!(wat.contains("(func $__restrict_user@max"));
+        assert!(wat.contains("(export \"uses_max\" (func $uses_max))"));
+        let wasm = wat::parse_str(&wat).expect("WAT should assemble");
+        wasmparser::Validator::new()
+            .validate_all(&wasm)
+            .expect("Core Wasm should validate");
     }
 
     #[test]

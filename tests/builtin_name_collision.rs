@@ -1,8 +1,10 @@
-use std::collections::HashMap;
+//! A program function that shadows a runtime function is emitted under its own
+//! WebAssembly name (`tests/builtin_shadowing.rs` covers the shadowing itself).
+//! These tests keep the list of runtime names complete and check that methods,
+//! whose emitted names are mangled, never clash with the runtime.
 
 use restrict_lang::codegen::RESERVED_WAT_FUNCTION_NAMES;
 use restrict_lang::ir::builder::build_checked_ir;
-use restrict_lang::module::resolve_program_imports_with_module_source_map;
 use restrict_lang::{
     check_v001_release_surface, parse_program, Program, TypeChecker, WasmCodeGen, WasmTargetProfile,
 };
@@ -16,10 +18,6 @@ fn parse_complete(source: &str) -> Program {
         "unparsed trailing input: {remaining:?}"
     );
     program
-}
-
-fn check(program: &Program) -> Result<(), String> {
-    checked(program).map(|_| ())
 }
 
 fn checked(program: &Program) -> Result<TypeChecker, String> {
@@ -76,88 +74,6 @@ fn run_main(source: &str) -> i32 {
         .expect("main export")
         .call(&mut store, ())
         .expect("execute main")
-}
-
-fn assert_rejected_as_builtin(source: &str, name: &str) {
-    let program = parse_complete(source);
-    let err = check(&program).expect_err("a built-in name must be rejected by the type checker");
-    assert!(
-        err.contains(&format!("function name '{name}'")) && err.contains("built-in"),
-        "unexpected error: {err}"
-    );
-}
-
-#[test]
-fn top_level_function_named_like_builtin_is_rejected() {
-    assert_rejected_as_builtin(
-        r#"
-fun list_get: (xs: List<Int32>, i: Int32) -> Int32 = {
-    i
-}
-
-export fun main: () -> Int32 = {
-    ([1, 2], 0) list_get
-}
-"#,
-        "list_get",
-    );
-}
-
-#[test]
-fn exported_function_named_like_builtin_is_rejected() {
-    assert_rejected_as_builtin(
-        r#"
-export fun string_length: (s: String) -> Int32 = {
-    0
-}
-
-export fun main: () -> Int32 = {
-    1
-}
-"#,
-        "string_length",
-    );
-}
-
-#[test]
-fn function_named_like_internal_runtime_helper_is_rejected() {
-    assert_rejected_as_builtin(
-        r#"
-fun allocate: (n: Int32) -> Int32 = {
-    n
-}
-
-export fun main: () -> Int32 = {
-    1
-}
-"#,
-        "allocate",
-    );
-}
-
-#[test]
-fn imported_function_named_like_builtin_is_rejected() {
-    let mut sources = HashMap::new();
-    sources.insert(
-        "helper".to_string(),
-        "pub fun list_get: (xs: List<Int32>, i: Int32) -> Int32 = { i }".to_string(),
-    );
-    let root = parse_complete(
-        r#"
-import helper.{list_get}
-
-export fun main: () -> Int32 = {
-    ([1, 2], 1) list_get
-}
-"#,
-    );
-    let resolved = resolve_program_imports_with_module_source_map(root, sources)
-        .expect("module should resolve");
-    let err = check(&resolved).expect_err("imported built-in name must be rejected");
-    assert!(
-        err.contains("function name 'list_get'") && err.contains("built-in"),
-        "unexpected error: {err}"
-    );
 }
 
 #[test]

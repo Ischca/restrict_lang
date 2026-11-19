@@ -431,6 +431,30 @@ impl ModuleResolver {
             }
         }
 
+        // A function the root program defines or imports under the name of a
+        // builtin takes the builtin's place in the flattened program.
+        let mut shadowed_builtins = HashSet::new();
+        for decl in &program.declarations {
+            if let TopDecl::Function(function) = unwrap_export(decl) {
+                if is_builtin_function_name(&function.name) {
+                    shadowed_builtins.insert(function.name.clone());
+                }
+            }
+        }
+        for (module_path, name) in root_aliases.keys() {
+            if !is_builtin_function_name(name) {
+                continue;
+            }
+            let is_function = self
+                .modules
+                .get(module_path)
+                .and_then(|module| module.exports.get(name))
+                .is_some_and(|decl| matches!(unwrap_export(decl), TopDecl::Function(_)));
+            if is_function {
+                shadowed_builtins.insert(name.clone());
+            }
+        }
+
         // The root-visible alias plan is complete before traversing any
         // dependency. Every reference to one source declaration therefore
         // receives the same name, regardless of split or transitive imports.
@@ -439,6 +463,7 @@ impl ModuleResolver {
             for decl in self.get_import_closure_decls(
                 &import.module_path,
                 &root_aliases,
+                &shadowed_builtins,
                 &mut emitted_modules,
             )? {
                 if let Some(key) = get_top_decl_emit_key(&decl)? {
@@ -677,6 +702,7 @@ impl ModuleResolver {
         &self,
         module_path: &[String],
         root_aliases: &HashMap<ModuleSymbol, String>,
+        shadowed_builtins: &HashSet<String>,
         emitted_modules: &mut HashSet<Vec<String>>,
     ) -> Result<Vec<TopDecl>> {
         let mut visiting = Vec::new();
@@ -684,6 +710,7 @@ impl ModuleResolver {
         self.get_import_closure_decls_with_aliases(
             module_path,
             root_aliases,
+            shadowed_builtins,
             &mut visiting,
             emitted_modules,
         )
@@ -693,6 +720,7 @@ impl ModuleResolver {
         &self,
         module_path: &[String],
         root_aliases: &HashMap<ModuleSymbol, String>,
+        shadowed_builtins: &HashSet<String>,
         visiting: &mut Vec<Vec<String>>,
         emitted_modules: &mut HashSet<Vec<String>>,
     ) -> Result<Vec<TopDecl>> {
@@ -735,6 +763,7 @@ impl ModuleResolver {
             declarations.extend(self.get_import_closure_decls_with_aliases(
                 &import.module_path,
                 root_aliases,
+                shadowed_builtins,
                 visiting,
                 emitted_modules,
             )?);
@@ -754,6 +783,15 @@ impl ModuleResolver {
         for name in module.exports.keys() {
             let alias = module_symbol_alias(root_aliases, module_path, name);
             insert_rename(&mut rename_map, name.clone(), alias, module_path)?;
+        }
+
+        // The root program defines a function that shadows a builtin. This
+        // module neither defines nor imports a function of that name, so its
+        // references were written against the builtin and must keep it.
+        for name in shadowed_builtins {
+            rename_map
+                .entry(name.clone())
+                .or_insert_with(|| crate::ast::builtin_reference_name(name));
         }
 
         for decl in &module.program.declarations {
@@ -1278,10 +1316,18 @@ fn rename_expr(
         // An index access names no function, so record which `smap_get` and
         // `imap_get` this module's renaming gives to it. The same text may
         // resolve differently in each module (or not at all).
+        ExprKind::Ident(name)
+            if crate::ast::is_index_callee(&name)
+                && rename_map.contains_key(KEEP_INDEX_CALLEES) =>
+        {
+            Expr::new(ExprKind::Ident(name))
+        }
         ExprKind::Ident(name) if crate::ast::is_index_callee(&name) => Expr::new(ExprKind::Ident(
             crate::ast::index_callee_with_map_getters(&crate::ast::IndexMapGetters {
                 smap_get: rename_map.get("smap_get").cloned(),
                 imap_get: rename_map.get("imap_get").cloned(),
+                list_get: rename_map.get("list_get").cloned(),
+                array_get: rename_map.get("array_get").cloned(),
             }),
         )),
         ExprKind::Ident(name) => Expr::new(ExprKind::Ident(rename_name(name, rename_map))),
@@ -1742,6 +1788,48 @@ fn collect_pattern_bindings(pattern: &Pattern, bindings: &mut HashSet<String>) {
             }
         }
         Pattern::Wildcard | Pattern::Literal(_) | Pattern::None | Pattern::EmptyList => {}
+    }
+}
+
+/// Whether a top-level function called `name` shadows a builtin.
+fn is_builtin_function_name(name: &str) -> bool {
+    crate::ast::SHADOWABLE_BUILTIN_FUNCTIONS.contains(&name)
+        || crate::codegen::RESERVED_WAT_FUNCTION_NAMES.contains(&name)
+}
+
+/// Key that is not a name. A rename map that holds it leaves index callees as
+/// they are, instead of recording the get functions of the module being
+/// renamed (see [`rename_program_names`]).
+const KEEP_INDEX_CALLEES: &str = "\0keep-index-callees";
+
+/// Rename top-level functions and every reference to them across a program
+/// that has already been through module resolution.
+///
+/// Local bindings that share a name with a renamed function keep their name.
+/// Expression ids keep the numbering the type checker saw: the program's
+/// structure is unchanged, so numbering it again gives every node the id it
+/// had. Index callees are left as written, because each already records the
+/// get functions of the module it came from.
+pub(crate) fn rename_program_names(
+    program: &Program,
+    rename_map: &HashMap<String, String>,
+) -> Result<Program> {
+    let mut rename_map = rename_map.clone();
+    rename_map.insert(KEEP_INDEX_CALLEES.to_string(), String::new());
+    let mut renamed = program.clone();
+    renamed.declarations = program
+        .declarations
+        .iter()
+        .map(|decl| rename_top_decl(decl.clone(), &rename_map))
+        .collect::<Result<Vec<_>>>()?;
+    crate::ast::assign_node_ids(&mut renamed);
+    Ok(renamed)
+}
+
+fn unwrap_export(decl: &TopDecl) -> &TopDecl {
+    match decl {
+        TopDecl::Export(export_decl) => unwrap_export(&export_decl.item),
+        other => other,
     }
 }
 

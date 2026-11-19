@@ -1113,15 +1113,6 @@ impl TypeChecker {
         matches!(name, "display" | "print" | "println")
     }
 
-    fn reject_reserved_wat_function_name(name: &str) -> Result<(), TypeError> {
-        if crate::codegen::RESERVED_WAT_FUNCTION_NAMES.contains(&name) {
-            return Err(TypeError::UnsupportedFeature(format!(
-                "function name '{name}' is already used by a built-in runtime function and would produce a duplicate WebAssembly function; expected a name that is not built in, found '{name}'. Rename the function, for example 'my_{name}'"
-            )));
-        }
-        Ok(())
-    }
-
     fn validate_unique_parameter_names(owner: &str, params: &[Param]) -> Result<(), TypeError> {
         let mut names = HashSet::new();
         for param in params {
@@ -1177,6 +1168,7 @@ impl TypeChecker {
         checker.register_builtins();
         checker.register_builtin_traits();
         checker.register_async_runtime_builtins();
+        checker.register_builtin_references();
 
         checker
     }
@@ -2746,6 +2738,22 @@ impl TypeChecker {
                 temporal_constraints: vec![],
             },
         );
+    }
+
+    /// A top-level function replaces the builtin of the same name in
+    /// `functions`. Keep every builtin that a program function can shadow
+    /// reachable under its builtin reference, for the module code that was
+    /// written against the builtin (see [`crate::ast::builtin_reference_name`]).
+    fn register_builtin_references(&mut self) {
+        let shadowable = crate::ast::SHADOWABLE_BUILTIN_FUNCTIONS
+            .into_iter()
+            .chain(crate::codegen::RESERVED_WAT_FUNCTION_NAMES.iter().copied());
+        for name in shadowable {
+            if let Some(definition) = self.functions.get(name).cloned() {
+                self.functions
+                    .insert(crate::ast::builtin_reference_name(name), definition);
+            }
+        }
     }
 
     fn push_scope(&mut self) {
@@ -6509,7 +6517,6 @@ impl TypeChecker {
                 func.name
             )));
         }
-        Self::reject_reserved_wat_function_name(&func.name)?;
         self.validate_declared_form_bounds(&func.type_params)?;
         // Push type parameter scope for generics
         self.push_type_param_scope(&func.type_params);
@@ -9155,7 +9162,10 @@ impl TypeChecker {
         arg_index: usize,
         checked_arg_types: &[Option<TypedType>],
     ) -> bool {
-        match (func_name, arg_index) {
+        match (
+            crate::ast::builtin_reference_target(func_name).unwrap_or(func_name),
+            arg_index,
+        ) {
             ("map" | "filter", 1) => {
                 matches!(
                     checked_arg_types.first().and_then(Option::as_ref),
@@ -9831,7 +9841,7 @@ impl TypeChecker {
                             "Internal error: spawn/await should be handled earlier".to_string(),
                         ));
                     }
-                    if name == "filter"
+                    if crate::ast::builtin_reference_target(name).unwrap_or(name) == "filter"
                         && call.args.len() == 2
                         && matches!(
                             self.infer_method_receiver_type_non_consuming(&call.args[0]),
@@ -9859,7 +9869,7 @@ impl TypeChecker {
                             expected_return,
                         );
                     }
-                    if name == "fold"
+                    if crate::ast::builtin_reference_target(name).unwrap_or(name) == "fold"
                         && call.args.len() == 3
                         && matches!(
                             self.infer_method_receiver_type_non_consuming(&call.args[0]),

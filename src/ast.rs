@@ -389,21 +389,59 @@ pub struct BindDecl {
 /// node as an ordinary call.
 pub const INDEX_GET_CALLEE: &str = "index$get";
 
+/// Prefix of a name that refers to a compiler-registered builtin even though
+/// the program defines a top-level function with the same name.
+///
+/// A top-level function shadows the builtin of the same name, so after module
+/// resolution flattens every module into one program, plain `fold` names the
+/// program's own function. Code of another module that was written against
+/// the builtin must still reach the builtin; module resolution rewrites those
+/// references to `builtin$fold`. `$` is not an identifier character, so no
+/// source program can write such a name.
+const BUILTIN_REFERENCE_PREFIX: &str = "builtin$";
+
+/// Builtins that a top-level function of the same name shadows all the way
+/// through code generation.
+pub const SHADOWABLE_BUILTIN_FUNCTIONS: [&str; 4] = ["identity", "map", "filter", "fold"];
+
+/// The reference that always names the builtin `name`, even when the program
+/// defines a function called `name`.
+pub fn builtin_reference_name(name: &str) -> String {
+    format!("{BUILTIN_REFERENCE_PREFIX}{name}")
+}
+
+/// The builtin that `name` refers to, when `name` was made by
+/// [`builtin_reference_name`].
+pub fn builtin_reference_target(name: &str) -> Option<&str> {
+    name.strip_prefix(BUILTIN_REFERENCE_PREFIX)
+}
+
 /// Marker that follows [`INDEX_GET_CALLEE`] for the `StringMap` get function.
 const INDEX_SMAP_MARKER: &str = "$smap=";
 /// Marker that follows [`INDEX_GET_CALLEE`] for the `IntMap` get function.
 const INDEX_IMAP_MARKER: &str = "$imap=";
+/// Marker that follows [`INDEX_GET_CALLEE`] for the `List` get function.
+const INDEX_LIST_MARKER: &str = "$list=";
+/// Marker that follows [`INDEX_GET_CALLEE`] for the `Array` get function.
+const INDEX_ARRAY_MARKER: &str = "$array=";
 
-/// Get functions of the maps, as they are named where an index access sits.
+/// Get functions, as they are named where an index access sits.
 ///
 /// Module resolution renames imported declarations. An index access spells no
 /// function, so the module renamer records here which functions `smap_get` and
 /// `imap_get` denote in the module that contains the access; `None` means the
 /// module has no such function in scope.
+///
+/// `list_get` and `array_get` are builtins. They are recorded only when the
+/// module's reference to them is not the plain name, which happens when the
+/// program defines a function of the same name (see
+/// [`builtin_reference_name`]); `None` means the plain name.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct IndexMapGetters {
     pub smap_get: Option<String>,
     pub imap_get: Option<String>,
+    pub list_get: Option<String>,
+    pub array_get: Option<String>,
 }
 
 /// Whether `name` is the reserved callee of an index access, with or without
@@ -418,9 +456,11 @@ pub fn is_index_callee(name: &str) -> bool {
 /// The reserved callee that records the map get functions of a module.
 pub fn index_callee_with_map_getters(getters: &IndexMapGetters) -> String {
     format!(
-        "{INDEX_GET_CALLEE}{INDEX_SMAP_MARKER}{}{INDEX_IMAP_MARKER}{}",
+        "{INDEX_GET_CALLEE}{INDEX_SMAP_MARKER}{}{INDEX_IMAP_MARKER}{}{INDEX_LIST_MARKER}{}{INDEX_ARRAY_MARKER}{}",
         getters.smap_get.as_deref().unwrap_or(""),
-        getters.imap_get.as_deref().unwrap_or("")
+        getters.imap_get.as_deref().unwrap_or(""),
+        getters.list_get.as_deref().unwrap_or(""),
+        getters.array_get.as_deref().unwrap_or("")
     )
 }
 
@@ -431,11 +471,15 @@ pub fn index_callee_map_getters(name: &str) -> Option<IndexMapGetters> {
     let rest = name
         .strip_prefix(INDEX_GET_CALLEE)?
         .strip_prefix(INDEX_SMAP_MARKER)?;
-    let (smap, imap) = rest.split_once(INDEX_IMAP_MARKER)?;
+    let (smap, rest) = rest.split_once(INDEX_IMAP_MARKER)?;
+    let (imap, rest) = rest.split_once(INDEX_LIST_MARKER)?;
+    let (list, array) = rest.split_once(INDEX_ARRAY_MARKER)?;
     let non_empty = |text: &str| (!text.is_empty()).then(|| text.to_string());
     Some(IndexMapGetters {
         smap_get: non_empty(smap),
         imap_get: non_empty(imap),
+        list_get: non_empty(list),
+        array_get: non_empty(array),
     })
 }
 
@@ -490,6 +534,18 @@ impl IndexContainer {
         match (self, getters) {
             (Self::StringMap, Some(getters)) => getters.smap_get.clone(),
             (Self::IntMap, Some(getters)) => getters.imap_get.clone(),
+            (Self::List, Some(getters)) => Some(
+                getters
+                    .list_get
+                    .clone()
+                    .unwrap_or_else(|| self.getter().to_string()),
+            ),
+            (Self::Array, Some(getters)) => Some(
+                getters
+                    .array_get
+                    .clone()
+                    .unwrap_or_else(|| self.getter().to_string()),
+            ),
             _ => Some(self.getter().to_string()),
         }
     }
@@ -1625,6 +1681,8 @@ fun main: () -> Int32 = {
         let getters = IndexMapGetters {
             smap_get: Some("__rl$mod_3_std_3_map_8_smap_get".to_string()),
             imap_get: None,
+            list_get: Some(builtin_reference_name("list_get")),
+            array_get: None,
         };
         let callee = index_callee_with_map_getters(&getters);
         assert!(is_index_callee(&callee));
@@ -1641,8 +1699,23 @@ fun main: () -> Int32 = {
         );
         assert_eq!(
             IndexContainer::List.getter_in_scope(Some(&getters)),
+            Some("builtin$list_get".to_string())
+        );
+        assert_eq!(
+            IndexContainer::Array.getter_in_scope(Some(&getters)),
+            Some("array_get".to_string())
+        );
+        assert_eq!(
+            IndexContainer::List.getter_in_scope(None),
             Some("list_get".to_string())
         );
+    }
+
+    #[test]
+    fn builtin_references_round_trip() {
+        let reference = builtin_reference_name("fold");
+        assert_eq!(builtin_reference_target(&reference), Some("fold"));
+        assert_eq!(builtin_reference_target("fold"), None);
     }
 
     #[test]

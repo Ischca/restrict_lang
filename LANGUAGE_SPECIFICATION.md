@@ -1910,6 +1910,41 @@ message to stderr (`fd=2`) before trapping, and `cli_args`, `env_get`,
 `stdin_read_all`, and `exit` emit their `wasi_snapshot_preview1` imports on
 demand only when called (and are rejected under `wasm-core`).
 
+**Shadowing.** A top-level function defined by the program shadows the builtin
+of the same name. Every call of that name resolves to the program's
+definition, whatever the call form: `(a, b) f`, `a f`, `a |> f`, a scoped verb
+clause `xs f { ... }`, a function passed as a value, and the `container[index]`
+sugar, which is a call of `list_get` or `array_get` (Section 5.13). The
+definition need not have the builtin's arity or types, and it may be generic.
+A function imported into the program shadows in the same way.
+
+```rust
+fun max: (a: Int32, b: Int32) -> Int32 = {
+    a * 10 + b
+}
+
+fun main: () -> Int32 = {
+    (1, 2) max    // 12: the program's `max`, not the builtin
+}
+```
+
+Shadowing is limited to the program's own scope. Code of an imported module
+that calls a builtin keeps calling the builtin, even when the importing program
+defines a function of that name: `import std.list.{list_sum}` still folds with
+the builtin `fold` after the program defines its own `fold`. A local binding,
+a parameter, or a method of the same name hides nothing and is hidden by
+nothing; only the top-level function namespace is involved.
+
+A shadowing function that is exported (`export fun max`) keeps its source name
+as the host-visible export name. Names that the runtime uses internally
+(`allocate`, `arena_*`, the `wasi_snapshot_preview1` import names such as
+`fd_write`, and similar helpers) can be shadowed too. The following cannot:
+
+- `display`, `print`, and `println`, which are compiler intrinsics for the
+  `Display` form and are rejected as top-level function names;
+- under Component output, an exported function whose name is a
+  runtime function name, which is rejected with a request to rename it.
+
 ### 14.4 Bundled Standard Library Modules (`std.*`)
 Programs may import bundled pure-Restrict modules via `import std.<module>.*`,
 `import std.<module>.{...}`, or `import std.<module>`:

@@ -22,6 +22,8 @@ mod test_list_patterns_working;
 mod test_local_expected_type_propagation;
 #[path = "cases/test_match.rs"]
 mod test_match;
+#[path = "cases/test_match_binder_shadowing.rs"]
+mod test_match_binder_shadowing;
 #[path = "cases/test_minimal_block_expr.rs"]
 mod test_minimal_block_expr;
 #[path = "cases/test_minimal_record_in_block.rs"]

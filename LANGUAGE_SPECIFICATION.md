@@ -1016,6 +1016,23 @@ Point { x, y, ..._ } => { (x, y) calculate_distance }
 - Use `..._` to ignore remaining fields
 - Rest binding maintains the original record type but only with remaining fields
 
+### 6.7 Binding Scope
+
+A name bound by a pattern is visible only inside the arm of its `match`, and it
+hides any outer binding or parameter with the same name there. When the arm
+ends, the outer binding is visible again with its original value and type.
+Each arm, and each `match`, binds its own names, so the same name may bind
+values of different types in different arms or different matches.
+
+```rust
+val side = 5
+val area = shape match {
+    Shape::Box(side) => { side }   // `side` is the payload here
+    Shape::Dot => { 0 }
+}
+side + area                         // `side` is 5 again
+```
+
 ## 7. Statements
 
 ### 7.1 Variable Declarations

@@ -17989,6 +17989,7 @@ impl WasmCodeGen {
 
         for arm in &match_expr.arms {
             let mut arm_bindings = bindings.clone();
+            Self::shadow_pattern_source_bindings(&arm.pattern, &mut arm_bindings);
             self.extend_pattern_source_bindings(
                 &arm.pattern,
                 scrutinee_ty.as_ref(),
@@ -18447,6 +18448,7 @@ impl WasmCodeGen {
 
         for arm in &match_expr.arms {
             let mut arm_bindings = bindings.clone();
+            Self::shadow_pattern_source_bindings(&arm.pattern, &mut arm_bindings);
             self.extend_pattern_source_bindings(
                 &arm.pattern,
                 scrutinee_ty.as_ref(),
@@ -18458,6 +18460,17 @@ impl WasmCodeGen {
         }
 
         result
+    }
+
+    /// Pattern bindings hide same-named outer bindings inside their arm. Drop
+    /// the outer types first so a binding whose type cannot be inferred is
+    /// reported as unknown rather than silently typed as the outer variable.
+    fn shadow_pattern_source_bindings(pattern: &Pattern, bindings: &mut HashMap<String, Type>) {
+        let mut names = HashSet::new();
+        Self::collect_pattern_binding_names(pattern, &mut names);
+        for name in names {
+            bindings.remove(&name);
+        }
     }
 
     fn extend_pattern_source_bindings(
@@ -20835,36 +20848,6 @@ impl WasmCodeGen {
         )
     }
 
-    fn match_pattern_binding_conflicts(
-        &self,
-        match_expr: &MatchExpr,
-        scrutinee_source_ty: Option<&Type>,
-        scrutinee_wasm_ty: WasmType,
-    ) -> Result<HashSet<String>, CodeGenError> {
-        let mut seen = HashMap::new();
-        let mut conflicts = HashSet::new();
-
-        for arm in &match_expr.arms {
-            let mut bindings = Vec::new();
-            self.collect_pattern_binding_types(
-                &arm.pattern,
-                scrutinee_source_ty,
-                scrutinee_wasm_ty,
-                &mut bindings,
-            )?;
-
-            for (name, ty, _) in bindings {
-                if let Some(existing_ty) = seen.insert(name.clone(), ty) {
-                    if existing_ty != ty {
-                        conflicts.insert(name);
-                    }
-                }
-            }
-        }
-
-        Ok(conflicts)
-    }
-
     fn collect_pattern_binding_types(
         &self,
         pattern: &Pattern,
@@ -21030,11 +21013,6 @@ impl WasmCodeGen {
                     self.infer_expr_type(&match_expr.expr)?
                 };
                 locals.push((format!("__match_scrutinee_{}", match_id), scrutinee_wasm_ty));
-                let conflicting_pattern_bindings = self.match_pattern_binding_conflicts(
-                    match_expr,
-                    scrutinee_source_ty.as_ref(),
-                    scrutinee_wasm_ty,
-                )?;
                 // Collect locals from match arms
                 for (arm_index, arm) in match_expr.arms.iter().enumerate() {
                     self.push_scope();
@@ -21057,19 +21035,14 @@ impl WasmCodeGen {
                     )?;
 
                     for (binding_index, (name, ty)) in pattern_locals.iter().enumerate() {
-                        if conflicting_pattern_bindings.contains(name) {
-                            let local_name = Self::match_pattern_local_name(
-                                match_id,
-                                arm_index,
-                                binding_index,
-                                name,
-                            );
-                            self.set_local_alias(name, local_name.clone());
-                            locals.push((local_name, *ty));
-                        } else {
-                            self.set_local_alias(name, name.clone());
-                            locals.push((name.clone(), *ty));
-                        }
+                        let local_name = Self::match_pattern_local_name(
+                            match_id,
+                            arm_index,
+                            binding_index,
+                            name,
+                        );
+                        self.set_local_alias(name, local_name.clone());
+                        locals.push((local_name, *ty));
                         self.activate_local_binding(name);
                     }
 
@@ -21846,12 +21819,6 @@ impl WasmCodeGen {
             self.infer_expr_type(&match_expr.expr)?
         };
         let match_local = format!("__match_scrutinee_{}", match_id);
-        let conflicting_pattern_bindings = self.match_pattern_binding_conflicts(
-            match_expr,
-            scrutinee_source_ty.as_ref(),
-            scrutinee_wasm_ty,
-        )?;
-
         // First evaluate the expression being matched
         self.generate_expr(&match_expr.expr)?;
         self.output
@@ -21905,15 +21872,8 @@ impl WasmCodeGen {
                             name
                         ))
                     })?;
-                let local_name = if conflicting_pattern_bindings.contains(&name) {
-                    let local_name =
-                        Self::match_pattern_local_name(match_id, i, binding_index, &name);
-                    self.set_local_alias(&name, local_name.clone());
-                    local_name
-                } else {
-                    self.set_local_alias(&name, name.clone());
-                    name.clone()
-                };
+                let local_name = Self::match_pattern_local_name(match_id, i, binding_index, &name);
+                self.set_local_alias(&name, local_name.clone());
                 self.output.push_str(&load_code);
                 self.output
                     .push_str(&format!("        local.set ${}\n", local_name));

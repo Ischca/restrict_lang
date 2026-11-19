@@ -65,17 +65,18 @@ fun main: () -> Int32 = {
 }
 ```
 
-Heap-backed values created in that explicit arena cannot escape the arena body.
-Return a scalar summary such as an `Int32`, `Boolean`, `Char`, `Float64`,
-`Int64`, or `()` when the result must leave the block.
+In the post-v0.1.0 development implementation, `Arena` follows the same
+lifetime rules as ordinary blocks. Temporary data is reclaimed on exit;
+returned heap-backed data is preserved in the enclosing execution:
 
 ```restrict
-fun invalid: () -> List<Int32> = {
-    with Arena { } {
-        [1, 2, 3]
-    }
+fun make_values: () -> List<Int32> = {
+    with Arena { [1, 2, 3] }
 }
 ```
+
+See [Scope Lifetimes and Affine Use](ownership.md). Published v0.1.0 still
+rejects heap results from explicit arenas.
 
 ## Current Scope
 

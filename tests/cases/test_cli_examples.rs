@@ -1418,7 +1418,7 @@ fn cli_compiles_dogfood_type_inference_to_semantic_wat() {
         "dogfood main should keep its source-level result ABI so Restrict wrappers can call it:\n{wat}"
     );
     assert!(
-        wat.contains("call $summarize_review\n  )"),
+        wat.contains("call $summarize_review\n") && wat.contains("call $__restrict_scope$finish"),
         "dogfood main should return the summarized score through its source-level ABI:\n{wat}"
     );
     assert!(

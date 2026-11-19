@@ -1,137 +1,83 @@
-# Ownership and Arenas
+# Scope Lifetimes and Affine Use
 
-Restrict v0.0.1 uses two simple ownership rules:
+Every execution of a function, block, or callable body is a lifetime unit.
+This is the development implementation following v0.1.0; installing v0.1.0
+alone does not provide these new guarantees.
 
-- heap-backed values live in the current arena
-- affine values move when used, while primitive values copy
+## Temporary Data and Returned Data
 
-This is the current v0.0.1 model. Temporal Affine Types are experimental and
-outside the default gate.
-
-## Current Arena
-
-Heap-backed values are allocated in the current arena. That includes `String`,
-`List<T>`, `Array<T, N>`, records, and other non-scalar values as they apply to
-the current implementation.
-
-The host entry point, normally `main`, gets a default arena automatically:
+Temporary allocations end with the execution that created them. A returned
+value survives in the enclosing execution, including its nested strings,
+records, lists, arrays, variants, and closure captures. Data passed in from an
+outer execution retains its existing storage lifetime.
 
 ```restrict
-fun main: () -> List<Int32> = {
-    val numbers = [1, 2, 3, 4, 5];
-    numbers
+fun make_message: () -> String = {
+    val temporary = [1, 2, 3];
+    temporary |> list_count;
+    "scope" + " result"
+}
+
+fun main: () -> Boolean = {
+    val message = () make_message;
+    message == "scope result"
 }
 ```
 
-Helper functions do not create their own default arena. They inherit the
-current arena from their caller unless they enter an explicit arena.
-
-## Explicit Arena
-
-Use `with Arena { } { ... }` when temporary heap-backed values should be freed
-at the end of a block. The first block is the context binding block. `Arena`
-does not need fields, so the binding block is empty.
+The temporary list ends with `make_message`; the returned text remains valid
+in `main`. Ordinary blocks and `with Arena` use the same rule:
 
 ```restrict
-fun main: () -> Int32 = {
-    val count = with Arena { } {
-        val numbers = [1, 2, 3, 4, 5];
-        numbers |> list_count
-    };
-    count
+fun make_values: () -> List<Int32> = {
+    with Arena { [1, 2, 3] }
 }
 ```
 
-The list is created inside the explicit arena. The `Int32` count is a scalar,
-so it can leave the arena block safely.
+No explicit arena or lifetime annotation is needed for ordinary values. The
+compiler shares physical storage between scopes and reclaims temporary data
+at exit. A fixed arena is not reserved for every pair of braces.
 
-## Escape Rules
+## Invocation, Definition, and Repetition
 
-Scalars can escape an explicit arena:
+Defining a lambda stores its captures; it does not execute its body. Each call
+has its own lifetime, including recursive calls and repeated `map` callbacks.
+A returned closure preserves its captured data until the enclosing execution
+ends. Scope chaining passes a valid result to the next scope.
 
-```restrict
-fun main: () -> Int32 = {
-    val result = with Arena { } {
-        42
-    }
-    result
-}
-```
+Each `while` iteration and `fold` reduction reclaims obsolete replacement
+state. Assigning a new heap value to an enclosing `mut val` preserves the new
+value; repeated replacements do not retain every previous allocation.
+The same preservation applies to a new heap-backed element stored in an outer
+array, including arrays reached through enclosing records.
+A growing live value still uses growing storage and can exhaust the arena.
 
-The scalar escape set is `Int32`, `Int64`, `Float64`, `Boolean`, `Char`, and
-`()`.
+## Affine Use Is A Separate Rule
 
-Heap-backed values cannot be returned from an explicit arena:
+Affine checking controls how often a binding may be used. It does not determine
+which executing scope retains storage. Primitive Copy bindings can be read
+again; ordinary immutable affine bindings can be referenced at most once.
+Mutable bindings keep their existing reassignment rules.
 
-```restrict
-fun invalid_list: () -> List<Int32> = {
-    with Arena { } {
-        [1, 2, 3]
-    }
-}
+This change does not introduce Rust ownership, borrowing rules, or user-written
+lifetime annotations. Component Model `own` and `borrow` remain host ABI
+contracts, with their existing synchronous resource cleanup rules.
 
-fun invalid_text: () -> String = {
-    with Arena { } {
-        "arena text"
-    }
-}
-```
+## Runtime Limits
 
-Records are non-scalar for the explicit arena escape check:
+The current backend compacts reachable new data at scope exit using bounded,
+reusable scratch storage. It conservatively keeps active enclosing bindings
+until their containing scope ends; it does not promise reclamation after the
+last expression that uses a binding. Internal addresses may change and must
+not be retained by hosts. Use the explicit Component ABI for composite values.
 
-```restrict
-record Report {
-    id: Int32,
-    title: String
-}
+An uncaught Wasm trap skips normal epilogues. Inspect diagnostics and discard
+the instance. `Result::Err` is an ordinary value and receives normal cleanup.
+`return`, `break`, `continue`, and `?? return`/`?? break`/`?? continue` reclaim
+the scope they leave before they branch: `return` keeps only its value, and
+`continue` and `break` keep only what outlives the loop. Postfix `?`, async
+suspension, and cancellation are future features.
 
-fun invalid_report: () -> Report = {
-    with Arena { } {
-        Report { id: 7, title: "daily" }
-    }
-}
-```
-
-Move heap-backed data out before entering the arena, or return a scalar summary
-from the arena block.
-
-## Affine Movement
-
-Heap-backed values are affine. Passing one to a function moves it:
-
-```restrict
-fun count_items: (items: List<Int32>) -> Int32 = {
-    items |> list_count
-}
-
-fun main: () -> Int32 = {
-    val items = [1, 2, 3];
-    items |> count_items
-}
-```
-
-After `items |> count_items`, the `items` binding has been consumed.
-
-Primitive values copy, so repeated reads are allowed:
-
-```restrict
-fun main: () -> Int32 = {
-    val score = 40;
-    score >= 40 then {
-        score + score
-    } else {
-        0
-    }
-}
-```
-
-Use `mut val` when a local slot must be reassigned:
-
-```restrict
-fun main: () -> Int32 = {
-    mut val total = 0;
-    total = total + 1;
-    total = total + 2
-    total
-}
-```
+Experimental TAT constraints remain separate. Ordinary values in a temporal
+block use the same lifetime rule, but the old experimental File/Database/
+Transaction cleanup stubs fail closed: they are not validated host resource
+destruction. Synchronous B1 resources continue through their Component adapters.

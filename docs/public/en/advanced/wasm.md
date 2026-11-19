@@ -232,10 +232,20 @@ a reference and optional external comparison, not a repository gate.
 
 ## Memory Model
 
-Restrict uses arena-oriented lowering for heap-backed values. The generated
-start wrapper initializes the default arena before calling `main` and resets it
-after the call. That gives examples a deterministic lifetime for program-local
-allocations without a WebAssembly GC dependency.
+The post-v0.1.0 development backend treats every executing function, block,
+and callable body as a lifetime unit. Cursor checkpoints bound temporary
+allocations; type-directed scope-exit compaction preserves returned data and
+updates to enclosing mutable bindings. While and fold reclaim obsolete
+replacement state across repetitions. Physical arena storage is shared between
+scopes. Three reusable arena-sized regions hold compaction data and forwarding
+entries; they are reserved once per module, not once per scope.
+
+The host entry initializes invocation storage and resets it on normal exit.
+Internal calls, recursion, and synchronous re-entry inherit the active arena
+and use frame-local checkpoints. Component adapters retain their existing
+Canonical ABI copying and resource-storage contracts. See
+[Scope Lifetimes and Affine Use](../guide/ownership.md) for the guarantees and
+limits; the published v0.1.0 binary predates this change.
 
 Arena exhaustion remains a deliberate, non-recoverable Wasm trap. Before the
 trap, the module records a machine-readable cause in these compiler-owned
@@ -252,12 +262,14 @@ not treat them as a source-level `Result` or resume the trapped call.
 
 For benchmark diagnostics, `--instrument-memory` emits a separate instrumented
 module with `__restrict_arena_peak_bytes`, `__restrict_arena_live_bytes`,
-`__restrict_arena_allocation_count`, `__restrict_arena_reset_count`, and the
+`__restrict_arena_allocation_count`, `__restrict_arena_reset_count`,
+`__restrict_scope_exit_count`, and the
 `__restrict_memory_metrics_reset` function. Peak and live counts exclude the
 arena header. The option adds bookkeeping, so performance measurements should
 time the ordinary `--release` artifact and use the instrumented artifact only
-for memory observations. These counters currently cover the B0 single-entry
-arena path, not aggregate nested-arena usage.
+for memory observations. Scope exits and physical arena resets have separate counters. Live and peak
+counts cover the active invocation arena, excluding reusable scratch storage
+and aggregate Component resource/boundary storage.
 
 Treat the memory layout as compiler-owned implementation detail. Core hosts
 must not reach into record, string, list, `Option`, or `Result`

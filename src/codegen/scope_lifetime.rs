@@ -1,0 +1,593 @@
+//! Type-directed scope suffix compaction. No source/host calls occur during exit.
+use super::*;
+
+#[derive(Clone)]
+pub(super) struct ScopeCheckpoint {
+    /// `None` for a scope whose code provably allocates nothing: it needs no
+    /// checkpoint and no exit code.
+    mark: Option<String>,
+    pub(super) roots: Vec<(String, Type)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExitKind {
+    /// The body of a function or callable; `return` leaves it.
+    Function,
+    /// One `while` loop; `continue` leaves the current iteration.
+    Loop,
+}
+
+/// A scope that an early exit (`return`, `break`, `continue`) can leave.
+/// Scopes nested inside it need no entry of their own: their storage lies
+/// above this checkpoint, so one exit reclaims it too.
+pub(super) struct ExitScope {
+    pub(super) kind: ExitKind,
+    pub(super) checkpoint: ScopeCheckpoint,
+    /// Source type of the value carried out of the scope, if any.
+    pub(super) result: Option<Type>,
+}
+
+impl WasmCodeGen {
+    /// Reclaims the innermost function scope before a `return`. The returned
+    /// value is on the Wasm stack and survives; nothing else does.
+    pub(super) fn emit_function_exit(&mut self, has_value: bool) -> Result<(), CodeGenError> {
+        let Some(target) = self
+            .exit_scopes
+            .iter()
+            .rev()
+            .find(|scope| scope.kind == ExitKind::Function)
+        else {
+            return Ok(());
+        };
+        let (checkpoint, result) = (target.checkpoint.clone(), target.result.clone());
+        if has_value && result.is_none() {
+            return Err(CodeGenError::CannotInferType(
+                "cannot determine the source type of the returned value, so its storage cannot be preserved"
+                    .to_string(),
+            ));
+        }
+        self.end_scope_lifetime(&checkpoint, result.as_ref())
+    }
+
+    /// Reclaims the current loop iteration before a `continue`. Only values
+    /// held by bindings that outlive the loop survive.
+    pub(super) fn emit_loop_iteration_exit(&mut self) -> Result<(), CodeGenError> {
+        let Some(target) = self
+            .exit_scopes
+            .iter()
+            .rev()
+            .find(|scope| scope.kind == ExitKind::Loop)
+        else {
+            return Ok(());
+        };
+        let checkpoint = target.checkpoint.clone();
+        self.end_scope_lifetime(&checkpoint, None)
+    }
+
+    /// True unless every operation in `block` is known to leave the arena
+    /// untouched: literals, reads of local bindings, arithmetic and
+    /// comparison on scalars, assignments, conditionals, loops, matches,
+    /// calls of program functions that return scalars, and early exits made of
+    /// those. Any other call, constructor, string, or collection operation
+    /// counts as allocating. A scope that cannot allocate has no storage to
+    /// reclaim, so it takes no checkpoint and emits no exit code. A wrong "may
+    /// allocate" costs only code size; a scope that is skipped leaves its
+    /// storage to the enclosing scope's exit.
+    pub(super) fn block_may_allocate(&self, block: &BlockExpr) -> bool {
+        self.block_may_allocate_in(block, &HashMap::new())
+    }
+
+    pub(super) fn then_may_allocate(&self, then: &ThenExpr) -> bool {
+        self.then_may_allocate_in(then, &HashMap::new())
+    }
+
+    pub(super) fn match_may_allocate(&self, match_expr: &MatchExpr) -> bool {
+        self.match_may_allocate_in(match_expr, &HashMap::new())
+    }
+
+    pub(super) fn expr_may_allocate(&self, expr: &Expr) -> bool {
+        self.expr_may_allocate_in(expr, &HashMap::new())
+    }
+
+    // `bound` maps the names bound earlier in the code under analysis to
+    // whether they hold a scalar. Such names have no source type yet. A name
+    // that is neither bound nor an active local may be a function, and using
+    // a function as a value builds a closure.
+    fn block_may_allocate_in(&self, block: &BlockExpr, bound: &HashMap<String, bool>) -> bool {
+        let mut bound = bound.clone();
+        for stmt in &block.statements {
+            let allocates = match stmt {
+                Stmt::Binding(bind) => {
+                    let allocates = self.expr_may_allocate_in(&bind.value, &bound);
+                    let scalar = self.expr_is_scalar(&bind.value, &bound);
+                    let mut names = HashSet::new();
+                    Self::collect_pattern_binding_names(&bind.pattern, &mut names);
+                    let single = matches!(bind.pattern, Pattern::Ident(_));
+                    for name in names {
+                        bound.insert(name, single && scalar);
+                    }
+                    allocates
+                }
+                Stmt::Assignment(assign) => self.expr_may_allocate_in(&assign.value, &bound),
+                Stmt::Expr(expr) => self.expr_may_allocate_in(expr, &bound),
+            };
+            if allocates {
+                return true;
+            }
+        }
+        block
+            .expr
+            .as_deref()
+            .is_some_and(|expr| self.expr_may_allocate_in(expr, &bound))
+    }
+
+    fn then_may_allocate_in(&self, then: &ThenExpr, bound: &HashMap<String, bool>) -> bool {
+        self.expr_may_allocate_in(&then.condition, bound)
+            || self.block_may_allocate_in(&then.then_block, bound)
+            || then.else_ifs.iter().any(|(condition, block)| {
+                self.expr_may_allocate_in(condition, bound)
+                    || self.block_may_allocate_in(block, bound)
+            })
+            || then
+                .else_block
+                .as_ref()
+                .is_some_and(|block| self.block_may_allocate_in(block, bound))
+    }
+
+    fn match_may_allocate_in(&self, match_expr: &MatchExpr, bound: &HashMap<String, bool>) -> bool {
+        self.expr_may_allocate_in(&match_expr.expr, bound)
+            || match_expr.arms.iter().any(|arm| {
+                let mut arm_bound = bound.clone();
+                let mut names = HashSet::new();
+                Self::collect_pattern_binding_names(&arm.pattern, &mut names);
+                for name in names {
+                    arm_bound.insert(name, false);
+                }
+                self.block_may_allocate_in(&arm.body, &arm_bound)
+            })
+    }
+
+    /// Whether `expr` is known to evaluate to an `Int32`, `Int64`, `Float64`,
+    /// `Boolean`, or `Char`.
+    fn expr_is_scalar(&self, expr: &Expr, bound: &HashMap<String, bool>) -> bool {
+        let is_scalar_type = |ty: &Type| {
+            matches!(
+                ty,
+                Type::Named(name)
+                    if matches!(name.as_str(), "Int32" | "Int64" | "Float64" | "Boolean" | "Char")
+            )
+        };
+        match &expr.kind {
+            ExprKind::IntLit(_)
+            | ExprKind::FloatLit(_)
+            | ExprKind::BoolLit(_)
+            | ExprKind::CharLit(_) => true,
+            ExprKind::Ident(name) => match bound.get(name) {
+                Some(scalar) => *scalar,
+                None => self
+                    .lookup_active_local_source_type(name)
+                    .is_some_and(|ty| is_scalar_type(&ty)),
+            },
+            ExprKind::Unary(unary) => match unary.op {
+                UnaryOp::Not => true,
+                UnaryOp::Neg => self.expr_is_scalar(&unary.expr, bound),
+            },
+            ExprKind::Cast(cast) => is_scalar_type(&cast.target),
+            ExprKind::Binary(binary) => match binary.op {
+                BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge
+                | BinaryOp::And
+                | BinaryOp::Or => true,
+                _ => {
+                    self.expr_is_scalar(&binary.left, bound)
+                        && self.expr_is_scalar(&binary.right, bound)
+                }
+            },
+            ExprKind::Call(call) => match &call.function.kind {
+                ExprKind::Ident(name) => self.returns_scalar(name, bound),
+                _ => false,
+            },
+            ExprKind::Pipe(pipe) => match &pipe.target {
+                PipeTarget::Ident(name) => self.returns_scalar(name, bound),
+                PipeTarget::Expr(_) => false,
+            },
+            _ => self
+                .infer_expr_source_type(expr)
+                .is_some_and(|ty| is_scalar_type(&ty)),
+        }
+    }
+
+    /// A program function (not shadowed by a local) whose result is a scalar.
+    fn returns_scalar(&self, name: &str, bound: &HashMap<String, bool>) -> bool {
+        !bound.contains_key(name)
+            && !self.has_active_local_binding(name)
+            && self.user_function_names.contains(name)
+            && self.function_source_sigs.get(name).is_some_and(|sig| {
+                sig.type_params.is_empty()
+                    && matches!(
+                        &sig.result,
+                        Some(Type::Named(result))
+                            if matches!(result.as_str(), "Int32" | "Int64" | "Float64" | "Boolean" | "Char")
+                    )
+            })
+    }
+
+    fn expr_may_allocate_in(&self, expr: &Expr, bound: &HashMap<String, bool>) -> bool {
+        match &expr.kind {
+            ExprKind::IntLit(_)
+            | ExprKind::FloatLit(_)
+            | ExprKind::BoolLit(_)
+            | ExprKind::CharLit(_)
+            | ExprKind::Unit
+            | ExprKind::Break
+            | ExprKind::Continue
+            | ExprKind::Return(None) => false,
+            ExprKind::Ident(name) => {
+                !(bound.contains_key(name) || self.has_active_local_binding(name))
+            }
+            ExprKind::Unary(unary) => self.expr_may_allocate_in(&unary.expr, bound),
+            ExprKind::Cast(cast) => self.expr_may_allocate_in(&cast.expr, bound),
+            // String concatenation allocates; only scalar operands are safe.
+            ExprKind::Binary(binary) => {
+                !(self.expr_is_scalar(&binary.left, bound)
+                    && self.expr_is_scalar(&binary.right, bound)
+                    && !self.expr_may_allocate_in(&binary.left, bound)
+                    && !self.expr_may_allocate_in(&binary.right, bound))
+            }
+            ExprKind::Return(Some(inner)) => self.expr_may_allocate_in(inner, bound),
+            ExprKind::FieldAccess(object, _) => self.expr_may_allocate_in(object, bound),
+            // A program function with a scalar result leaves nothing in the
+            // arena: the callee reclaims its own scope, and no heap value
+            // comes back. The arguments are evaluated in the caller.
+            ExprKind::Call(call) => match &call.function.kind {
+                ExprKind::Ident(name) => {
+                    !self.returns_scalar(name, bound)
+                        || call
+                            .args
+                            .iter()
+                            .any(|arg| self.expr_may_allocate_in(arg, bound))
+                }
+                _ => true,
+            },
+            ExprKind::Pipe(pipe) => match &pipe.target {
+                PipeTarget::Ident(name) => {
+                    !self.returns_scalar(name, bound)
+                        || self.expr_may_allocate_in(&pipe.expr, bound)
+                }
+                PipeTarget::Expr(_) => true,
+            },
+            ExprKind::Block(block) => self.block_may_allocate_in(block, bound),
+            ExprKind::Then(then) => self.then_may_allocate_in(then, bound),
+            ExprKind::Match(match_expr) => self.match_may_allocate_in(match_expr, bound),
+            ExprKind::While(while_expr) => {
+                self.expr_may_allocate_in(&while_expr.condition, bound)
+                    || self.block_may_allocate_in(&while_expr.body, bound)
+            }
+            _ => true,
+        }
+    }
+
+    pub(super) fn scope_local(&mut self, ty: WasmType) -> String {
+        let name = format!("__restrict_scope$local${}", self.scope_local_counter);
+        self.scope_local_counter += 1;
+        self.scope_local_declarations
+            .push_str(&format!("    (local ${name} {})\n", self.wasm_type_str(ty)));
+        name
+    }
+
+    pub(super) fn begin_scope_lifetime(&mut self) -> ScopeCheckpoint {
+        self.begin_scope_lifetime_if(true)
+    }
+
+    /// Starts a scope's lifetime. With `may_allocate` false the scope's code
+    /// is known to allocate nothing, so no checkpoint is taken.
+    pub(super) fn begin_scope_lifetime_if(&mut self, may_allocate: bool) -> ScopeCheckpoint {
+        if !may_allocate {
+            return ScopeCheckpoint {
+                mark: None,
+                roots: Vec::new(),
+            };
+        }
+        let mark = self.scope_local(WasmType::I32);
+        self.output.push_str(&format!("    ;; Scope lifetime checkpoint\n    global.get $current_arena\n    i32.load offset=4\n    local.set ${mark}\n"));
+        let mut names = HashSet::new();
+        let mut roots = Vec::new();
+        for scope in self.active_local_bindings[self.scope_frame_base..]
+            .iter()
+            .rev()
+        {
+            for name in scope {
+                if names.insert(name.clone()) {
+                    if let Some(ty) = self.lookup_active_local_source_type(name) {
+                        let storage =
+                            if self.in_lambda_with_captures && self.captured_vars.contains(name) {
+                                format!("{name}_captured")
+                            } else {
+                                self.lookup_local_alias(name).unwrap_or(name).to_string()
+                            };
+                        roots.push((storage, ty));
+                    }
+                }
+            }
+        }
+        roots.sort_by(|a, b| a.0.cmp(&b.0));
+        ScopeCheckpoint {
+            mark: Some(mark),
+            roots,
+        }
+    }
+
+    pub(super) fn end_scope_lifetime(
+        &mut self,
+        scope: &ScopeCheckpoint,
+        result: Option<&Type>,
+    ) -> Result<(), CodeGenError> {
+        let Some(mark) = &scope.mark else {
+            return Ok(());
+        };
+        let result_helper = match result {
+            Some(ty) => self.scope_promoter(ty).map_err(|e| {
+                CodeGenError::UnsupportedFeature(format!("scope result: {ty}: {e}"))
+            })?,
+            None => None,
+        };
+        let mut root_helpers = Vec::new();
+        for (local, ty) in &scope.roots {
+            if let Some(helper) = self.scope_promoter(ty).map_err(|e| {
+                CodeGenError::UnsupportedFeature(format!("scope root {local}: {ty}: {e}"))
+            })? {
+                root_helpers.push((local.clone(), helper));
+            }
+        }
+        if result_helper.is_none() && root_helpers.is_empty() {
+            // Nothing that survives can point into the scope's storage, so
+            // dropping it is just moving the cursor back. The result, if any,
+            // stays on the Wasm stack untouched.
+            if self.instrument_memory {
+                self.output.push_str(&format!(
+                    "    local.get ${mark}\n    call $__restrict_scope$release\n"
+                ));
+            } else {
+                self.output.push_str(&format!(
+                    "    global.get $current_arena\n    local.get ${mark}\n    i32.store offset=4\n"
+                ));
+            }
+            return Ok(());
+        }
+        let result_local = if let Some(ty) = result {
+            let local = self.scope_local(self.convert_type(ty)?);
+            self.output.push_str(&format!("    local.set ${local}\n"));
+            Some(local)
+        } else {
+            None
+        };
+        self.output.push_str(&format!(
+            "    local.get ${mark}\n    call $__restrict_scope$prepare\n"
+        ));
+        if let (Some(helper), Some(local)) = (&result_helper, &result_local) {
+            self.output.push_str(&format!(
+                "    local.get ${local}\n    call ${helper}\n    local.set ${local}\n"
+            ));
+        }
+        for (local, helper) in &root_helpers {
+            self.output.push_str(&format!(
+                "    local.get ${local}\n    call ${helper}\n    local.set ${local}\n"
+            ));
+        }
+        self.output.push_str("    call $__restrict_scope$finish\n");
+        if let Some(local) = result_local {
+            self.output.push_str(&format!("    local.get ${local}\n"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn generate_scope_runtime(&mut self) -> Result<(), CodeGenError> {
+        let data = self.reserve_arena()?;
+        let map = self.reserve_arena()?;
+        // A smallest allocation occupies four bytes; forwarding entries need eight.
+        self.reserve_arena()?;
+        self.output.push_str(&format!(r#"
+  ;; Shared bounded scratch; never an arena per lexical block.
+  (global $__restrict_scope$mark (mut i32) (i32.const 0))
+  (global $__restrict_scope$end (mut i32) (i32.const 0))
+  (global $__restrict_scope$bytes (mut i32) (i32.const 0))
+  (global $__restrict_scope$entries (mut i32) (i32.const 0))
+  (global $__restrict_scope$existing (mut i32) (i32.const 0))
+  (func $__restrict_scope$prepare (param $mark i32)
+    local.get $mark global.set $__restrict_scope$mark
+    global.get $current_arena i32.load offset=4 global.set $__restrict_scope$end
+    i32.const 0 global.set $__restrict_scope$bytes
+    i32.const 0 global.set $__restrict_scope$entries)
+  (func $__restrict_scope$is_inner (param $p i32) (result i32)
+    local.get $p global.get $__restrict_scope$mark i32.ge_u
+    local.get $p global.get $__restrict_scope$end i32.lt_u i32.and)
+  (func $__restrict_scope$scratch (param $p i32) (result i32)
+    local.get $p call $__restrict_scope$is_inner i32.eqz
+    (if (then local.get $p return))
+    local.get $p global.get $__restrict_scope$mark i32.sub i32.const {data} i32.add)
+  (func $__restrict_scope$copy (param $p i32) (param $size i32) (result i32)
+    (local $i i32) (local $entry i32) (local $out i32) (local $aligned i32)
+    i32.const 0 global.set $__restrict_scope$existing
+    (block $missing
+      (loop $lookup
+        local.get $i global.get $__restrict_scope$entries i32.ge_u br_if $missing
+        i32.const {map} local.get $i i32.const 8 i32.mul i32.add local.tee $entry
+        i32.load local.get $p i32.eq
+        (if (then i32.const 1 global.set $__restrict_scope$existing local.get $entry i32.load offset=4 return))
+        local.get $i i32.const 1 i32.add local.set $i br $lookup))
+    local.get $p call $__restrict_scope$is_inner
+    (if (then
+      local.get $size i32.const 3 i32.add i32.const -4 i32.and local.set $aligned
+      global.get $__restrict_scope$bytes local.get $aligned i32.add i32.const {capacity} i32.gt_u
+      (if (then i32.const 1 global.set $arena_error_code local.get $size global.set $arena_error_requested_bytes unreachable))
+      global.get $__restrict_scope$mark global.get $__restrict_scope$bytes i32.add local.set $out
+      i32.const {data} global.get $__restrict_scope$bytes i32.add local.get $p local.get $size memory.copy
+    ) (else local.get $p local.set $out))
+    global.get $__restrict_scope$entries i32.const {capacity} i32.const 2 i32.div_u i32.ge_u
+    (if (then i32.const 1 global.set $arena_error_code unreachable))
+    i32.const {map} global.get $__restrict_scope$entries i32.const 8 i32.mul i32.add local.tee $entry
+    local.get $p i32.store
+    local.get $entry local.get $out i32.store offset=4
+    global.get $__restrict_scope$entries i32.const 1 i32.add global.set $__restrict_scope$entries
+    global.get $__restrict_scope$bytes local.get $aligned i32.add global.set $__restrict_scope$bytes
+    local.get $out)
+  (func $__restrict_scope$finish
+    global.get $__restrict_scope$mark i32.const {data} global.get $__restrict_scope$bytes memory.copy
+    global.get $current_arena
+    global.get $__restrict_scope$mark global.get $__restrict_scope$bytes i32.add i32.store offset=4
+"#, capacity=self.arena_size_bytes));
+        if self.instrument_memory {
+            self.output.push_str("    global.get $__restrict_scope$mark global.get $__restrict_scope$bytes i32.add\n    global.get $current_arena i32.sub i32.const 8 i32.sub global.set $arena_live_bytes\n    global.get $__restrict_scope$exit_count i32.const 1 i32.add global.set $__restrict_scope$exit_count\n");
+        }
+        self.output.push_str("  )\n");
+        // A scope with no surviving heap data only moves the cursor back.
+        // Uninstrumented code does that inline; this helper keeps the metrics.
+        if self.instrument_memory {
+            self.output.push_str("  (func $__restrict_scope$release (param $mark i32)\n    global.get $current_arena local.get $mark i32.store offset=4\n    global.get $current_arena i32.load offset=4 global.get $current_arena i32.sub i32.const 8 i32.sub global.set $arena_live_bytes\n    global.get $__restrict_scope$exit_count i32.const 1 i32.add global.set $__restrict_scope$exit_count\n  )\n");
+        }
+        Ok(())
+    }
+
+    pub(super) fn scope_promoter(&mut self, ty: &Type) -> Result<Option<String>, CodeGenError> {
+        if matches!(ty, Type::Named(n) if matches!(n.as_str(), "Int32"|"Int64"|"Float64"|"Boolean"|"Char"|"()"|"Unit"))
+        {
+            return Ok(None);
+        }
+        if matches!(ty, Type::Function(_, _)) {
+            return Ok(Some("__restrict_scope$closure".into()));
+        }
+        let identity = Self::source_type_identity(ty);
+        if let Some(helper) = self.scope_promoters.get(&identity) {
+            return Ok(Some(helper.clone()));
+        }
+        let helper = format!("__restrict_scope$value${}", self.scope_promoters.len());
+        self.scope_promoters.insert(identity, helper.clone());
+        let mut code = format!("  (func ${helper} (param $p i32) (result i32)\n    (local $out i32) (local $dst i32) (local $i i32)\n");
+        match ty {
+            Type::Named(n) if n == "String" => {
+                code.push_str("    local.get $p call $__restrict_scope$is_inner i32.eqz\n    (if (then local.get $p return))\n");
+                code.push_str("    local.get $p local.get $p i32.load i32.const 4 i32.add call $__restrict_scope$copy local.set $out\n");
+            }
+            Type::Generic(n, args) if n == "List" || n == "Array" => {
+                let elem = args
+                    .first()
+                    .ok_or_else(|| CodeGenError::UnsupportedType(ty.to_string()))?;
+                let size = self.type_size(elem);
+                // Preserve full capacity: filter may return length < capacity.
+                code.push_str(&format!("    local.get $p local.get $p i32.load offset=4 i32.const {size} i32.mul i32.const 8 i32.add call $__restrict_scope$copy local.set $out\n"));
+                // Array's second header word is element width, not capacity.
+                if n == "Array" {
+                    code = code.replace("i32.load offset=4 i32.const", "i32.load i32.const");
+                }
+                if let Some(child) = self.scope_promoter(elem)? {
+                    code.push_str(&format!("    local.get $out call $__restrict_scope$scratch local.set $dst\n    (block $done (loop $items\n      local.get $i local.get $p i32.load i32.ge_u br_if $done\n      local.get $dst i32.const 8 i32.add local.get $i i32.const {size} i32.mul i32.add\n      local.get $p i32.const 8 i32.add local.get $i i32.const {size} i32.mul i32.add i32.load call ${child} i32.store\n      local.get $i i32.const 1 i32.add local.set $i br $items))\n"));
+                }
+            }
+            Type::Generic(n, _) if n == "Range" => {
+                code.push_str(
+                    "    local.get $p i32.const 8 call $__restrict_scope$copy local.set $out\n",
+                );
+            }
+            Type::Generic(n, args) if n == "Option" || n == "Result" => {
+                let variants = if n == "Option" {
+                    vec![(0, None), (1, args.first().cloned())]
+                } else {
+                    vec![(0, args.get(1).cloned()), (1, args.first().cloned())]
+                };
+                self.scope_variant_code(&mut code, &variants)?;
+            }
+            Type::Named(n) if self.enums.contains_key(n) => {
+                let variants = self.enums[n]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| (i, v.payload.clone()))
+                    .collect::<Vec<_>>();
+                self.scope_variant_code(&mut code, &variants)?;
+            }
+            _ => {
+                let name = self
+                    .source_record_name(ty)
+                    .ok_or_else(|| {
+                        CodeGenError::UnsupportedFeature(format!(
+                            "scope preservation has no layout for {ty}"
+                        ))
+                    })?
+                    .to_string();
+                let fields = self
+                    .instantiated_record_fields(&name, Some(ty))
+                    .ok_or_else(|| CodeGenError::UnsupportedType(ty.to_string()))?;
+                let size: usize = fields.iter().map(|(_, t)| self.type_size(t)).sum();
+                code.push_str(&format!("    local.get $p i32.const {size} call $__restrict_scope$copy local.set $out\n    local.get $out call $__restrict_scope$scratch local.set $dst\n"));
+                let mut offset = 0;
+                for (_, field) in &fields {
+                    self.scope_field_code(&mut code, field, offset)?;
+                    offset += self.type_size(field);
+                }
+            }
+        }
+        code.push_str("    local.get $out\n  )\n");
+        // A previously forwarded object was already traversed. This also
+        // bounds traversal for shared subgraphs and recursive layouts.
+        let code = code.replace(
+            "local.set $out\n",
+            "local.set $out\n    global.get $__restrict_scope$existing (if (then local.get $out return))\n",
+        );
+        self.scope_helper_code.push_str(&code);
+        Ok(Some(helper))
+    }
+
+    fn scope_field_code(
+        &mut self,
+        code: &mut String,
+        ty: &Type,
+        offset: usize,
+    ) -> Result<(), CodeGenError> {
+        if let Some(child) = self.scope_promoter(ty)? {
+            code.push_str(&format!("    local.get $dst\n    local.get $p i32.load offset={offset} call ${child}\n    i32.store offset={offset}\n"));
+        }
+        Ok(())
+    }
+
+    fn scope_variant_code(
+        &mut self,
+        code: &mut String,
+        variants: &[(usize, Option<Type>)],
+    ) -> Result<(), CodeGenError> {
+        for (tag, payload) in variants {
+            let size = payload.as_ref().map_or(8, |t| 4 + self.type_size(t));
+            code.push_str(&format!("    local.get $p i32.load i32.const {tag} i32.eq\n    (if (then\n      local.get $p i32.const {size} call $__restrict_scope$copy local.set $out\n      local.get $out call $__restrict_scope$scratch local.set $dst\n"));
+            if let Some(ty) = payload {
+                self.scope_field_code(code, ty, 4)?;
+            }
+            code.push_str("    ))\n");
+        }
+        Ok(())
+    }
+
+    pub(super) fn generate_scope_helpers(&mut self) -> Result<(), CodeGenError> {
+        let mut code = "  (func $__restrict_scope$closure (param $p i32) (result i32)\n    (local $out i32) (local $dst i32)\n    local.get $p local.get $p i32.load offset=4 call $__restrict_scope$copy local.set $out\n    local.get $out call $__restrict_scope$scratch local.set $dst\n".to_string();
+        for (index, captures) in self.scope_closures.clone() {
+            code.push_str(&format!(
+                "    local.get $p i32.load i32.const {index} i32.eq\n    (if (then\n"
+            ));
+            let mut offset = 8;
+            for ty in captures {
+                self.scope_field_code(&mut code, &ty, offset)?;
+                offset += self.type_size(&ty);
+            }
+            code.push_str("    ))\n");
+        }
+        code.push_str("    local.get $out\n  )\n");
+        let code = code.replace(
+            "local.set $out\n",
+            "local.set $out\n    global.get $__restrict_scope$existing (if (then local.get $out return))\n",
+        );
+        self.output.push_str(&self.scope_helper_code);
+        self.output.push_str(&code);
+        Ok(())
+    }
+}

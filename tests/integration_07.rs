@@ -8,6 +8,10 @@ mod test_release_readiness_runtime;
 mod test_result;
 #[path = "cases/test_rustdoc_hygiene.rs"]
 mod test_rustdoc_hygiene;
+#[path = "cases/test_scope_early_exit.rs"]
+mod test_scope_early_exit;
+#[path = "cases/test_scope_lifetimes.rs"]
+mod test_scope_lifetimes;
 #[path = "cases/test_simple_record_function.rs"]
 mod test_simple_record_function;
 #[path = "cases/test_std_io_runtime.rs"]

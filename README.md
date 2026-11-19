@@ -514,17 +514,36 @@ Passing a non-Copy record or payload enum as `self` consumes it under the
 ordinary affine rules. Forms with associated types, generic or conditional
 `takes`, default methods, and dynamic dispatch are not in this initial slice.
 
-### Arena Memory Management
+### Scope Lifetime Management (Development)
+
+Each executing function, block, and callable body bounds its temporary data.
+Returned values survive in the enclosing execution, including nested records,
+collections, strings, and closure captures. Ordinary scopes use this rule
+without explicit arena blocks or lifetime annotations.
 
 ```restrict
-// Arena context with scoped temporary heap allocation
-fun process_batch: () -> Int32 = {
-    with Arena { } {
-        val big_list = [1, 2, 3, 4, 5]
-        big_list |> list_count
-    }
+fun make_message: () -> String = {
+    val temporary = [1, 2, 3]
+    temporary |> list_count
+    "scope" + " result"
+}
+
+fun main: () -> Boolean = {
+    val message = () make_message
+    message == "scope result"
 }
 ```
+
+While iterations and fold reductions reclaim obsolete replacement state, and
+`return`, `break`, and `continue` reclaim the scope they leave before they branch.
+The compiler shares arena storage and compacts surviving data at scope exit;
+it does not allocate a fixed arena for every pair of braces. Affine use remains
+a separate constraint. This introduces no Rust ownership or borrowing system.
+
+This is the post-v0.1.0 development implementation, not a claim about the
+published binary. Trap unwinding, async cleanup, and experimental TAT destructor
+stubs remain outside its guarantees. See [scope lifetimes](docs/public/en/guide/ownership.md)
+and the [implementation and validation record](docs/SCOPE_LIFETIME_IMPLEMENTATION.md).
 
 ### Temporal Affine Types (TAT)
 

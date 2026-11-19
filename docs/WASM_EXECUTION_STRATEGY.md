@@ -148,6 +148,30 @@ Current platform references:
 - [Docker alternative runtimes](https://docs.docker.com/engine/daemon/alternative-runtimes/)
 - [WebAssembly Web API](https://webassembly.github.io/spec/web-api/)
 
+## Scope Storage Amendment (Post-v0.1.0 Development)
+
+The core backend now bounds allocations by dynamic scope executions, using
+frame-local arena checkpoints and typed suffix compaction. Returned rich values
+and updated enclosing bindings are preserved; unrelated temporaries end at
+normal exit. Logical scopes share physical storage. While and fold reuse a
+checkpoint across iterations to reclaim obsolete replacement state. Reusable
+scratch and forwarding storage is bounded by the configured arena capacity.
+This changes internal allocation behavior, not Core or B1 boundary layouts.
+
+Host entries initialize storage only when no invocation is active. Internal
+calls, recursive exported calls, and synchronous re-entry preserve the caller's
+storage. Existing Component result-copy, post-return, and resource/callable
+adapters remain authoritative. own/borrow are ABI facts, not a newly introduced
+source ownership system. Trap unwind cleanup is not available: discard a
+trapped instance. Experimental TAT destructor stubs fail closed; ordinary
+values in temporal blocks follow the shared storage model.
+
+Instrumented artifacts keep physical reset counts separate from the new
+logical scope-exit count. Active-arena peak/live metrics exclude scratch and
+persistent Component storage. No cross-language performance improvement is
+claimed without new benchmark evidence. Published v0.1.0 artifacts predate
+this amendment.
+
 ## Design Consequences
 
 1. Host operations are modeled as explicit imported capabilities, not as

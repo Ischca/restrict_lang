@@ -153,12 +153,13 @@ pub const RESERVED_WAT_FUNCTION_NAMES: &[&str] = &[
     "trunc",
 ];
 
+mod scope_lifetime;
+
 const RECORD_TMP_MIN_COUNT: usize = 8;
 const DEFAULT_ARENA_SIZE_BYTES: u32 = 0x1000;
 const ARENA_HEADER_BYTES: u32 = 8;
 const ARENA_ERROR_EXHAUSTED: i32 = 1;
 const ARENA_ERROR_NO_ACTIVE_ARENA: i32 = 2;
-const WITH_ARENA_TMP_COUNT: usize = 8;
 const FLAT_RECORD_V1_MAX_SLOTS: usize = 16;
 const WASM_PAGE_SIZE_BYTES: u64 = 65_536;
 const MEMORY_DECLARATION_PLACEHOLDER: &str = "  (memory __restrict_initial_memory_pages__)\n";
@@ -296,6 +297,9 @@ pub struct WasmCodeGen {
     local_aliases: Vec<HashMap<String, String>>,
     /// Specific binding declarations that must use an emitted Wasm local alias.
     binding_local_aliases: HashMap<usize, String>,
+    /// Context fields always have distinct storage, including same-ABI shadows.
+    /// AST identity is only a lookup key; emitted aliases use a dense map index.
+    context_local_aliases: HashMap<usize, String>,
     /// Per-function dense indices for match expressions that need
     /// conflict-renamed pattern locals. Keyed by in-run AST identity; only
     /// the dense index reaches the emitted WAT, so output stays
@@ -403,8 +407,6 @@ pub struct WasmCodeGen {
     current_function: Option<String>,
     /// Generated WAT code output
     output: String,
-    /// Arena management for temporary allocations
-    arena_stack: Vec<u32>,
     /// Next available arena address
     next_arena_addr: u32,
     /// Default arena for global allocations
@@ -448,12 +450,21 @@ pub struct WasmCodeGen {
     list_literal_depth: usize,
     /// Number of list scratch temporaries declared in the current function.
     list_tmp_count: usize,
-    /// Current nesting depth for `with Arena` restore temporaries.
-    with_arena_depth: usize,
-    /// `arena_stack` length upon entering each active enclosing `while` loop.
-    loop_arena_depths: Vec<usize>,
     /// Expected ABI for the lambda currently being generated.
     lambda_abi_stack: Vec<LambdaAbiContext>,
+    scope_local_counter: usize,
+    scope_local_declarations: String,
+    scope_frame_base: usize,
+    scope_promoters: HashMap<String, String>,
+    scope_helper_code: String,
+    scope_closures: Vec<(usize, Vec<Type>)>,
+    /// Scopes that `return`, `break`, and `continue` leave early. Each entry
+    /// holds the checkpoint taken when that scope began, so an early exit can
+    /// reclaim storage just as a normal exit would.
+    exit_scopes: Vec<scope_lifetime::ExitScope>,
+    /// Set by a function or callable generator immediately before it emits its
+    /// body block; the block registers itself as the `return` target.
+    pending_function_exit: Option<Option<Type>>,
 }
 
 #[derive(Debug, Clone)]
@@ -521,6 +532,7 @@ impl WasmCodeGen {
             active_local_bindings: vec![HashSet::new()],
             local_aliases: vec![HashMap::new()],
             binding_local_aliases: HashMap::new(),
+            context_local_aliases: HashMap::new(),
             match_local_ids: HashMap::new(),
             collected_local_types: HashMap::new(),
             local_alias_counter: 0,
@@ -567,7 +579,6 @@ impl WasmCodeGen {
             next_mem_offset: 1024, // Start at 1024 to leave room for other data
             current_function: None,
             output: String::new(),
-            arena_stack: Vec::new(),
             next_arena_addr: 0x8000, // Arena starts at 32KB
             default_arena: None,
             lambda_counter: 0,
@@ -589,8 +600,14 @@ impl WasmCodeGen {
             record_tmp_count: RECORD_TMP_MIN_COUNT,
             list_literal_depth: 0,
             list_tmp_count: 1,
-            with_arena_depth: 0,
-            loop_arena_depths: Vec::new(),
+            scope_local_counter: 0,
+            scope_local_declarations: String::new(),
+            scope_frame_base: 0,
+            scope_promoters: HashMap::new(),
+            scope_helper_code: String::new(),
+            scope_closures: Vec::new(),
+            exit_scopes: Vec::new(),
+            pending_function_exit: None,
             lambda_abi_stack: Vec::new(),
         }
     }
@@ -897,6 +914,8 @@ impl WasmCodeGen {
         // Generate arena allocator functions
         self.generate_arena_functions()?;
 
+        self.generate_scope_runtime()?;
+
         // Generate list operation functions
         self.generate_list_functions()?;
 
@@ -1022,6 +1041,8 @@ impl WasmCodeGen {
         for lambda_func in &self.lambda_functions {
             self.output.push_str(lambda_func);
         }
+
+        self.generate_scope_helpers()?;
 
         // Generate function table if we have indirect calls
         if self.has_indirect_closure_call || !self.function_table.is_empty() {
@@ -6490,6 +6511,11 @@ impl WasmCodeGen {
 
     fn generate_arena_metric_declarations(&mut self) {
         self.output
+            .push_str("  (global $__restrict_scope$exit_count (mut i32) (i32.const 0))\n");
+        self.output.push_str(
+            "  (export \"__restrict_scope_exit_count\" (global $__restrict_scope$exit_count))\n",
+        );
+        self.output
             .push_str("  (global $arena_peak_bytes (mut i32) (i32.const 0))\n");
         self.output
             .push_str("  (global $arena_live_bytes (mut i32) (i32.const 0))\n");
@@ -6519,6 +6545,7 @@ impl WasmCodeGen {
             "arena_live_bytes",
             "arena_reset_count",
             "arena_allocation_count",
+            "__restrict_scope$exit_count",
         ] {
             self.output.push_str("    i32.const 0\n");
             self.output
@@ -10759,28 +10786,13 @@ impl WasmCodeGen {
             self.output
                 .push_str(&format!("    local.get ${}\n", record_tmp));
 
-            if let Some(cleanup_fn) = self
-                .cleanup_functions
-                .get(&record_lit.name)
-                .filter(|_| !self.temporal_scope_stack.is_empty())
+            if !self.temporal_scope_stack.is_empty()
+                && self.cleanup_functions.contains_key(&record_lit.name)
             {
-                self.output.push_str(&format!(
-                    "    ;; Auto-register {} for temporal cleanup\n",
+                return Err(CodeGenError::UnsupportedFeature(format!(
+                    "experimental temporal resource cleanup for '{}' has no validated scope-storage contract; use the synchronous Component resource ABI",
                     record_lit.name
-                ));
-                self.output.push_str("    local.tee $temp_resource\n");
-
-                let cleanup_index = match cleanup_fn.as_str() {
-                    "cleanup_file" => 1,
-                    "cleanup_database" => 2,
-                    "cleanup_transaction" => 3,
-                    _ => 0,
-                };
-
-                self.output
-                    .push_str(&format!("    i32.const {}\n", cleanup_index));
-                self.output.push_str("    call $register_resource\n");
-                self.output.push_str("    local.get $temp_resource\n");
+                )));
             }
 
             Ok(())
@@ -10958,13 +10970,14 @@ impl WasmCodeGen {
             )));
         }
 
+        let outer_scope_counter = std::mem::take(&mut self.scope_local_counter);
+        let outer_scope_declarations = std::mem::take(&mut self.scope_local_declarations);
+        let outer_scope_base = self.scope_frame_base;
         let outer_default_arena = self.default_arena;
         let outer_record_tmp_count = self.record_tmp_count;
         let outer_list_literal_depth = std::mem::replace(&mut self.list_literal_depth, 0);
         let outer_list_tmp_count = self.list_tmp_count;
-        let outer_loop_arena_depths = std::mem::take(&mut self.loop_arena_depths);
-        let outer_arena_stack = std::mem::take(&mut self.arena_stack);
-        let outer_with_arena_depth = std::mem::replace(&mut self.with_arena_depth, 0);
+        let outer_context_local_aliases = std::mem::take(&mut self.context_local_aliases);
         let outer_binding_local_aliases = std::mem::take(&mut self.binding_local_aliases);
         let outer_match_local_ids = std::mem::take(&mut self.match_local_ids);
         let outer_collected_local_types = std::mem::take(&mut self.collected_local_types);
@@ -10977,6 +10990,7 @@ impl WasmCodeGen {
             && self.exported_functions.contains(&func.name)
             && !self.function_requires_flat_record_adapter(&func.name);
         self.push_scope();
+        self.scope_frame_base = self.locals.len() - 1;
 
         for (idx, (param, (wasm_type, source_type))) in func
             .params
@@ -11055,6 +11069,8 @@ impl WasmCodeGen {
         }
 
         self.output.push('\n');
+
+        let scope_declaration_position = self.output.len();
 
         // Declare all local variables
         for (name, ty) in &locals {
@@ -11211,16 +11227,9 @@ impl WasmCodeGen {
             next_idx += 1;
         }
 
-        for depth in 0..WITH_ARENA_TMP_COUNT {
-            let name = format!("with_prev_arena_{}", depth);
-            self.output
-                .push_str(&format!("    (local ${} i32)\n", name));
-            self.add_local(&name, next_idx);
-            next_idx += 1;
-        }
-
         if is_host_entry {
-            self.output.push_str("    (local $entry_prev_arena i32)\n");
+            self.output
+                .push_str("    (local $entry_prev_arena i32)\n    (local $entry_owns_arena i32)\n");
             self.add_local("entry_prev_arena", next_idx);
             next_idx += 1;
         }
@@ -11238,32 +11247,46 @@ impl WasmCodeGen {
             }
         }
 
-        // Initialize a default arena for host entry points. Internal helper
-        // functions inherit their caller's arena unless they enter `with Arena`.
+        // Only a host call with no active invocation initializes storage.
+        // Internal calls and synchronous re-entry inherit the caller's arena;
+        // their frame-local checkpoints protect its data.
         let function_default_arena = if is_host_entry {
             let arena_addr = self.reserve_arena()?;
             self.default_arena = Some(arena_addr);
             Some(arena_addr)
         } else {
+            // A function generated while another entry point is in progress
+            // must not inherit that entry point's arena restore on `return`.
+            self.default_arena = None;
             None
         };
         if let Some(default_arena) = function_default_arena {
             self.output.push_str("    ;; Save caller arena\n");
             self.output.push_str("    global.get $current_arena\n");
             self.output.push_str("    local.set $entry_prev_arena\n");
+            self.output.push_str("    local.get $entry_prev_arena\n    i32.eqz\n    local.tee $entry_owns_arena\n    (if (then\n");
             self.output.push_str("    ;; Initialize default arena\n");
             self.output
                 .push_str(&format!("    i32.const {}\n", default_arena));
             self.output.push_str("    call $arena_init\n");
-            self.output.push_str("    global.set $current_arena\n\n");
+            self.output
+                .push_str("    global.set $current_arena\n    ))\n\n");
         }
 
         // Generate function body
+        let outer_exit_scopes = std::mem::take(&mut self.exit_scopes);
+        self.pending_function_exit = Some(
+            self.functions
+                .get(&func.name)
+                .and_then(|sig| sig.result)
+                .and(body_expected_source.clone()),
+        );
         if let Some(return_type) = body_expected_source.as_ref() {
             self.generate_block_with_expected_source(&func.body, return_type)?;
         } else {
             self.generate_block(&func.body)?;
         }
+        self.exit_scopes = outer_exit_scopes;
 
         // Drop expression values for functions whose Wasm ABI has no result.
         let function_returns_value = self
@@ -11281,12 +11304,15 @@ impl WasmCodeGen {
 
         // Reset entry-point default arena before returning to the host.
         if let Some(default_arena) = function_default_arena {
+            self.output
+                .push_str("    local.get $entry_owns_arena\n    (if (then\n");
             self.output.push_str("\n    ;; Reset default arena\n");
             self.output
                 .push_str(&format!("    i32.const {}\n", default_arena));
             self.output.push_str("    call $arena_reset\n");
             self.output.push_str("    local.get $entry_prev_arena\n");
-            self.output.push_str("    global.set $current_arena\n");
+            self.output
+                .push_str("    global.set $current_arena\n    ))\n");
         }
 
         self.output.push_str("  )\n");
@@ -11296,14 +11322,17 @@ impl WasmCodeGen {
         self.record_tmp_count = outer_record_tmp_count;
         self.list_literal_depth = outer_list_literal_depth;
         self.list_tmp_count = outer_list_tmp_count;
-        self.loop_arena_depths = outer_loop_arena_depths;
-        self.arena_stack = outer_arena_stack;
-        self.with_arena_depth = outer_with_arena_depth;
         self.binding_local_aliases = outer_binding_local_aliases;
         self.match_local_ids = outer_match_local_ids;
         self.collected_local_types = outer_collected_local_types;
         self.local_alias_counter = outer_local_alias_counter;
         self.current_function = outer_current_function;
+        self.context_local_aliases = outer_context_local_aliases;
+        self.output
+            .insert_str(scope_declaration_position, &self.scope_local_declarations);
+        self.scope_local_counter = outer_scope_counter;
+        self.scope_local_declarations = outer_scope_declarations;
+        self.scope_frame_base = outer_scope_base;
         Ok(())
     }
 
@@ -11348,6 +11377,65 @@ impl WasmCodeGen {
     }
 
     fn generate_block_internal(
+        &mut self,
+        block: &BlockExpr,
+        as_expression: bool,
+        expected_source: Option<&Type>,
+    ) -> Result<(), CodeGenError> {
+        let function_exit = self.pending_function_exit.take();
+        let registered_exit = function_exit.is_some();
+        let scope = self.begin_scope_lifetime_if(self.block_may_allocate(block));
+        if let Some(result) = function_exit {
+            self.exit_scopes.push(scope_lifetime::ExitScope {
+                kind: scope_lifetime::ExitKind::Function,
+                checkpoint: scope.clone(),
+                result,
+            });
+        }
+        let inferred = expected_source
+            .cloned()
+            .or_else(|| self.infer_block_source_type(block));
+        self.push_scope();
+        let emitted = self.generate_block_contents(block, as_expression, expected_source);
+        if registered_exit {
+            self.exit_scopes.pop();
+        }
+        let final_expr = block
+            .expr
+            .as_deref()
+            .or_else(|| match block.statements.last() {
+                Some(Stmt::Expr(expr)) => Some(expr),
+                _ => None,
+            });
+        let leaves_value = final_expr.is_some_and(|expr| self.expr_leaves_value(expr))
+            || (final_expr.is_none() && (as_expression || block.statements.is_empty()));
+        let diverges = Self::block_diverges_codegen(block);
+        let result = emitted.and_then(|_| {
+            let result_ty = if leaves_value {
+                let inferred = inferred
+                    .or_else(|| self.infer_block_source_type(block))
+                    .or_else(|| final_expr.and_then(|expr| self.infer_expr_source_type(expr)))
+                    .or_else(|| final_expr.is_none().then(|| Type::Named("Unit".into())));
+                match inferred {
+                    Some(ty) => Some(ty),
+                    // Nothing runs after a block that always leaves early.
+                    None if diverges => return Ok(()),
+                    None => {
+                        return Err(CodeGenError::UnsupportedFeature(
+                            "scope result requires a known source layout (block expression)".into(),
+                        ))
+                    }
+                }
+            } else {
+                None
+            };
+            self.end_scope_lifetime(&scope, result_ty.as_ref())
+        });
+        self.pop_scope();
+        result
+    }
+
+    fn generate_block_contents(
         &mut self,
         block: &BlockExpr,
         as_expression: bool,
@@ -11496,6 +11584,57 @@ impl WasmCodeGen {
                     later_statements,
                     final_expr,
                 )
+            })
+            .or_else(|| self.infer_expr_source_type(value))
+            .or_else(|| {
+                if self.is_deferred_callable_expr(value) {
+                    return None;
+                }
+                // Follow later constraints through aliases and branch results.
+                // A variant's missing type argument may only become known when
+                // its value is stored in a record or passed to a typed callable.
+                for (index, stmt) in later_statements.iter().enumerate() {
+                    let (expr, context) = match stmt {
+                        Stmt::Binding(bind) => {
+                            let context = bind
+                                .type_annotation
+                                .clone()
+                                .or_else(|| self.infer_expr_source_type(&bind.value));
+                            let context = context.or_else(|| {
+                                let Pattern::Ident(later_name) = &bind.pattern else {
+                                    return None;
+                                };
+                                self.expected_source_for_ident_in_expr(
+                                    name,
+                                    &bind.value,
+                                    Some(&Type::Named("Unit".into())),
+                                )?;
+                                self.infer_unannotated_binding_source_type_from_later_context(
+                                    later_name,
+                                    &bind.value,
+                                    &later_statements[index + 1..],
+                                    final_expr,
+                                    expected_source,
+                                )
+                            });
+                            (&bind.value, context)
+                        }
+                        Stmt::Assignment(assign) => {
+                            (&assign.value, self.lookup_local_source_type(&assign.name))
+                        }
+                        Stmt::Expr(expr) => (expr, None),
+                    };
+                    if let Some(ty) = self
+                        .expected_source_for_ident_in_expr(name, expr, context.as_ref())
+                        .or_else(|| self.infer_ident_source_type_from_expr_usage(name, expr))
+                    {
+                        return Some(ty);
+                    }
+                }
+                final_expr.and_then(|expr| {
+                    self.expected_source_for_ident_in_expr(name, expr, expected_source)
+                        .or_else(|| self.infer_ident_source_type_from_expr_usage(name, expr))
+                })
             })
     }
 
@@ -12588,6 +12727,22 @@ impl WasmCodeGen {
             ExprKind::Block(block) => {
                 self.expected_source_for_ident_in_block(name, block, expected_source)
             }
+            ExprKind::RecordLit(record) => {
+                let record_ty = expected_source
+                    .cloned()
+                    .or_else(|| self.infer_expr_source_type(expr))?;
+                record.fields.iter().find_map(|field| {
+                    let FieldInit::Field {
+                        name: field_name,
+                        value,
+                    } = field
+                    else {
+                        return None;
+                    };
+                    let field_ty = self.instantiated_record_field_type(&record_ty, field_name)?;
+                    self.expected_source_for_ident_in_expr(name, value, Some(&field_ty))
+                })
+            }
             ExprKind::Then(then) => self
                 .expected_source_for_ident_in_block(name, &then.then_block, expected_source)
                 .or_else(|| {
@@ -13031,88 +13186,14 @@ impl WasmCodeGen {
         lifetime: &str,
         body: &BlockExpr,
     ) -> Result<(), CodeGenError> {
-        // Create a new arena for this temporal scope
-        let arena_addr = self.reserve_arena()?;
-
-        // Push arena onto stack and track temporal scope
-        self.arena_stack.push(arena_addr);
+        // Experimental temporal constraints do not change ordinary value
+        // storage. Host resource destruction needs a separate validated ABI.
         self.temporal_scope_stack.push(lifetime.to_string());
-        self.temporal_resources
-            .insert(lifetime.to_string(), Vec::new());
-
-        // Generate arena initialization
-        self.output.push_str(&format!(
-            "    ;; Initialize temporal scope arena for {} at address 0x{:x}\n",
-            lifetime, arena_addr
-        ));
-        self.output
-            .push_str(&format!("    i32.const {}\n", arena_addr));
-        self.output.push_str("    call $arena_init\n");
-        self.output.push_str("    drop\n"); // Drop arena address as we track it internally
-
-        // Set this arena as current
-        self.output
-            .push_str(&format!("    i32.const {}\n", arena_addr));
-        self.output.push_str("    global.set $current_arena\n");
-
-        // Save current resource list state (for nested scopes)
-        self.output.push_str(&format!(
-            "    ;; Save resource list state for temporal scope {}\n",
-            lifetime
-        ));
-        self.output.push_str("    global.get $resource_list_head\n");
-        self.output.push_str("    local.tee $temp_resource\n"); // Reuse temp_resource for saved state
-
-        // Generate the body expressions
-        self.generate_block_as_expression(body)?;
-
-        // CRITICAL: Clean up all resources registered in this temporal scope
-        self.output.push_str(&format!(
-            "    ;; Clean up all resources for temporal scope {}\n",
-            lifetime
-        ));
-        self.output.push_str("    call $cleanup_resources\n");
-
-        // Restore previous resource list state
-        self.output
-            .push_str("    ;; Restore previous resource list state\n");
-        self.output.push_str("    local.get $temp_resource\n");
-        self.output.push_str("    global.set $resource_list_head\n");
-
-        // Clean up arena memory
-        self.output.push_str(&format!(
-            "    ;; Reset temporal scope arena for {}\n",
-            lifetime
-        ));
-        self.output
-            .push_str(&format!("    i32.const {}\n", arena_addr));
-        self.output.push_str("    call $arena_reset\n");
-
-        // Restore previous arena if any
-        self.arena_stack.pop();
+        let result = self.generate_block_as_expression(body);
         self.temporal_scope_stack.pop();
-        self.temporal_resources.remove(lifetime);
-
-        if let Some(prev_arena) = self.arena_stack.last() {
-            self.output.push_str("    ;; Restore previous arena\n");
-            self.output
-                .push_str(&format!("    i32.const {}\n", prev_arena));
-            self.output.push_str("    global.set $current_arena\n");
-        } else if let Some(default_arena) = self.default_arena {
-            self.output.push_str("    ;; Restore default arena\n");
-            self.output
-                .push_str(&format!("    i32.const {}\n", default_arena));
-            self.output.push_str("    global.set $current_arena\n");
-        } else {
-            // No arena to restore
-            self.output.push_str("    i32.const 0\n");
-            self.output.push_str("    global.set $current_arena\n");
-        }
-
-        Ok(())
+        result
     }
 
-    /// Register a resource for cleanup in the current temporal scope
     #[allow(dead_code)]
     fn register_temporal_resource(
         &mut self,
@@ -13309,11 +13390,12 @@ impl WasmCodeGen {
                 self.generate_while_expr(while_expr)?;
             }
             ExprKind::Break => {
-                self.unwind_loop_arenas();
+                // The loop's own exit (after `$while_break`) reclaims the
+                // iteration, so a plain branch is enough.
                 self.output.push_str("    br $while_break\n");
             }
             ExprKind::Continue => {
-                self.unwind_loop_arenas();
+                self.emit_loop_iteration_exit()?;
                 self.output.push_str("    br $while_loop\n");
             }
             ExprKind::Return(value) => {
@@ -13374,6 +13456,18 @@ impl WasmCodeGen {
         }
     }
 
+    fn block_ends_without_value(block: &BlockExpr) -> bool {
+        block.expr.is_none() && !matches!(block.statements.last(), Some(Stmt::Expr(_)))
+    }
+
+    fn expr_diverges_codegen_match(match_expr: &MatchExpr) -> bool {
+        !match_expr.arms.is_empty()
+            && match_expr
+                .arms
+                .iter()
+                .all(|arm| Self::block_diverges_codegen(&arm.body))
+    }
+
     fn block_diverges_codegen(block: &BlockExpr) -> bool {
         if let Some(expr) = &block.expr {
             return Self::expr_diverges_codegen(expr);
@@ -13395,24 +13489,6 @@ impl WasmCodeGen {
                 .iter()
                 .all(|(_, block)| Self::block_diverges_codegen(block))
             && Self::block_diverges_codegen(else_block)
-    }
-
-    fn unwind_loop_arenas(&mut self) {
-        let loop_depth = self
-            .loop_arena_depths
-            .last()
-            .copied()
-            .unwrap_or(self.arena_stack.len());
-        for (depth, arena_addr) in self.arena_stack.iter().enumerate().skip(loop_depth).rev() {
-            self.output
-                .push_str("    ;; Reset with Arena scope before loop jump\n");
-            self.output
-                .push_str(&format!("    i32.const {}\n", arena_addr));
-            self.output.push_str("    call $arena_reset\n");
-            self.output
-                .push_str(&format!("    local.get $with_prev_arena_{}\n", depth));
-            self.output.push_str("    global.set $current_arena\n");
-        }
     }
 
     fn generate_return_expr(&mut self, value: Option<&Expr>) -> Result<(), CodeGenError> {
@@ -13444,25 +13520,19 @@ impl WasmCodeGen {
             self.emit_zero_value(wasm_ty, "    ");
         }
 
-        for (depth, arena_addr) in self.arena_stack.iter().enumerate().rev() {
-            self.output
-                .push_str("    ;; Reset with Arena scope before return\n");
-            self.output
-                .push_str(&format!("    i32.const {}\n", arena_addr));
-            self.output.push_str("    call $arena_reset\n");
-            self.output
-                .push_str(&format!("    local.get $with_prev_arena_{}\n", depth));
-            self.output.push_str("    global.set $current_arena\n");
-        }
+        self.emit_function_exit(expected_wasm_result.is_some())?;
 
         if let Some(default_arena) = self.default_arena {
             self.output
                 .push_str("    ;; Reset default arena before return\n");
             self.output
+                .push_str("    local.get $entry_owns_arena\n    (if (then\n");
+            self.output
                 .push_str(&format!("    i32.const {}\n", default_arena));
             self.output.push_str("    call $arena_reset\n");
             self.output.push_str("    local.get $entry_prev_arena\n");
-            self.output.push_str("    global.set $current_arena\n");
+            self.output
+                .push_str("    global.set $current_arena\n    ))\n");
         }
 
         self.output.push_str("    return\n");
@@ -13509,6 +13579,17 @@ impl WasmCodeGen {
             }
         }
 
+        let capture_types = free_vars
+            .iter()
+            .map(|(name, _)| {
+                free_var_sources.get(name).cloned().ok_or_else(|| {
+                    CodeGenError::UnsupportedFeature(format!(
+                        "scope preservation requires a capture layout for {name}"
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        self.scope_closures.push((table_index, capture_types));
         let lambda_locals = self.collect_lambda_locals(lambda)?;
         let lambda_record_tmp_count =
             RECORD_TMP_MIN_COUNT.max(Self::max_record_tmp_depth_in_expr(&lambda.body));
@@ -13626,9 +13707,6 @@ impl WasmCodeGen {
         for depth in 0..lambda_record_tmp_count {
             lambda_code.push_str(&format!("    (local $record_tmp_{} i32)\n", depth));
         }
-        for depth in 0..WITH_ARENA_TMP_COUNT {
-            lambda_code.push_str(&format!("    (local $with_prev_arena_{} i32)\n", depth));
-        }
         for (name, ty) in &lambda_locals {
             lambda_code.push_str(&format!(
                 "    (local ${} {})\n",
@@ -13636,6 +13714,8 @@ impl WasmCodeGen {
                 self.wasm_type_str(*ty)
             ));
         }
+
+        let scope_declaration_position = lambda_code.len();
 
         // Generate local declarations for captured variables
         if !free_vars.is_empty() {
@@ -13688,20 +13768,20 @@ impl WasmCodeGen {
         let old_record_tmp_count = self.record_tmp_count;
         let old_list_literal_depth = self.list_literal_depth;
         let old_list_tmp_count = self.list_tmp_count;
-        let old_with_arena_depth = self.with_arena_depth;
-        let old_arena_stack = std::mem::take(&mut self.arena_stack);
-        let old_loop_arena_depths = std::mem::take(&mut self.loop_arena_depths);
         self.record_literal_depth = 0;
         self.record_tmp_count = lambda_record_tmp_count;
         self.list_literal_depth = 0;
         self.list_tmp_count = lambda_list_tmp_count;
-        self.with_arena_depth = 0;
 
         // Save current output and switch to lambda code
         let saved_output = std::mem::replace(&mut self.output, lambda_code);
 
+        let old_scope_counter = std::mem::take(&mut self.scope_local_counter);
+        let old_scope_declarations = std::mem::take(&mut self.scope_local_declarations);
+        let old_scope_base = self.scope_frame_base;
         // Set up local scope for lambda
         self.push_scope();
+        self.scope_frame_base = self.locals.len() - 1;
         for (i, (param, param_ty)) in lambda.params.iter().zip(abi.params.iter()).enumerate() {
             self.add_local(&param.name, i as u32);
             self.set_local_type(&param.name, *param_ty);
@@ -13731,7 +13811,16 @@ impl WasmCodeGen {
         // as an i32 zero so every indirect callable has a concrete result slot.
         // Direct Unit-producing operations such as `print` leave no Wasm value,
         // so complete the closure ABI explicitly in that case.
-        let body_result = self.generate_expr(&lambda.body);
+        let outer_exit_scopes = std::mem::take(&mut self.exit_scopes);
+        let lifetime = self.begin_scope_lifetime_if(self.expr_may_allocate(&lambda.body));
+        self.exit_scopes.push(scope_lifetime::ExitScope {
+            kind: scope_lifetime::ExitKind::Function,
+            checkpoint: lifetime.clone(),
+            result: Some(abi.source_result.clone()),
+        });
+        let mut body_result =
+            self.generate_expr_with_expected_source(&lambda.body, &abi.source_result);
+        self.exit_scopes = outer_exit_scopes;
         if body_result.is_ok()
             && Self::is_unit_source_type(&abi.source_result)
             && !self.expr_leaves_value(&lambda.body)
@@ -13740,7 +13829,15 @@ impl WasmCodeGen {
             self.output.push_str("    i32.const 0\n");
         }
 
+        if body_result.is_ok() {
+            body_result = self.end_scope_lifetime(&lifetime, Some(&abi.source_result));
+        }
         self.pop_scope();
+        self.output
+            .insert_str(scope_declaration_position, &self.scope_local_declarations);
+        self.scope_local_counter = old_scope_counter;
+        self.scope_local_declarations = old_scope_declarations;
+        self.scope_frame_base = old_scope_base;
 
         // Restore output and save lambda code
         lambda_code = std::mem::replace(&mut self.output, saved_output);
@@ -13753,9 +13850,6 @@ impl WasmCodeGen {
         self.record_tmp_count = old_record_tmp_count;
         self.list_literal_depth = old_list_literal_depth;
         self.list_tmp_count = old_list_tmp_count;
-        self.with_arena_depth = old_with_arena_depth;
-        self.arena_stack = old_arena_stack;
-        self.loop_arena_depths = old_loop_arena_depths;
 
         body_result?;
 
@@ -17325,8 +17419,8 @@ impl WasmCodeGen {
             &call.args[2],
             vec![acc_ty, item_ty],
             acc_ty,
-            vec![acc_source_ty.clone(), item_source_ty],
-            acc_source_ty,
+            vec![acc_source_ty.clone(), item_source_ty.clone()],
+            acc_source_ty.clone(),
         )?;
         self.output.push_str("    local.set $iter_func\n");
 
@@ -17336,6 +17430,26 @@ impl WasmCodeGen {
         self.output.push_str("    i32.const 0\n");
         self.output.push_str("    local.set $iter_index\n");
 
+        let mut lifetime = self.begin_scope_lifetime();
+        // These values may exist only in compiler temporaries (an inline input
+        // or reducer need not have a source binding). Their outer graphs can
+        // acquire newly allocated children during a callback, so preserving
+        // just the accumulator would reclaim still-reachable array elements or
+        // captured state at the iteration checkpoint.
+        lifetime.roots.extend([
+            (
+                "iter_list".into(),
+                Type::Generic("List".into(), vec![item_source_ty.clone()]),
+            ),
+            (
+                "iter_func".into(),
+                Type::Function(
+                    vec![acc_source_ty.clone(), item_source_ty],
+                    Box::new(acc_source_ty.clone()),
+                ),
+            ),
+            (self.iter_acc_local(acc_ty).into(), acc_source_ty.clone()),
+        ]);
         self.output.push_str("    (loop $fold_loop\n");
         self.output.push_str("      local.get $iter_index\n");
         self.output.push_str("      local.get $iter_len\n");
@@ -17352,6 +17466,7 @@ impl WasmCodeGen {
             "          local.set ${}\n",
             self.iter_acc_local(acc_ty)
         ));
+        self.end_scope_lifetime(&lifetime, None)?;
         self.increment_local("iter_index")?;
         self.output.push_str("          br $fold_loop\n");
         self.output.push_str("        )\n");
@@ -17899,7 +18014,7 @@ impl WasmCodeGen {
             ExprKind::BoolLit(_) => Some(Type::Named("Boolean".to_string())),
             ExprKind::CharLit(_) => Some(Type::Named("Char".to_string())),
             ExprKind::StringLit(_) => Some(Type::Named("String".to_string())),
-            ExprKind::Unit => Some(Type::Named("Unit".to_string())),
+            ExprKind::Unit | ExprKind::While(_) => Some(Type::Named("Unit".to_string())),
             ExprKind::Ident(name) => self.lookup_visible_value_source_type(name).or_else(|| {
                 if let Some(function_name) = self.lookup_generic_function_alias(name) {
                     return self.named_function_source_type(&function_name);
@@ -17986,6 +18101,28 @@ impl WasmCodeGen {
                     return self.infer_index_getter_source_type(&lowered, None);
                 }
 
+                if let ExprKind::Lambda(lambda) = &call.function.kind {
+                    let arg_types = call
+                        .args
+                        .iter()
+                        .map(|arg| self.infer_expr_source_type(arg))
+                        .collect::<Option<Vec<_>>>()?;
+                    if arg_types.len() != lambda.params.len() {
+                        return None;
+                    }
+                    let bindings = lambda
+                        .params
+                        .iter()
+                        .zip(arg_types)
+                        .map(|(param, ty)| {
+                            (
+                                param.name.clone(),
+                                param.type_annotation.clone().unwrap_or(ty),
+                            )
+                        })
+                        .collect();
+                    return self.infer_expr_source_type_with_bindings(&lambda.body, &bindings);
+                }
                 if let ExprKind::VariantRef(path) = &call.function.kind {
                     if path.builtin() == Some(BuiltinVariant::OptionSome) {
                         return match call.args.as_slice() {
@@ -18692,7 +18829,7 @@ impl WasmCodeGen {
             ExprKind::BoolLit(_) => Some(Type::Named("Boolean".to_string())),
             ExprKind::CharLit(_) => Some(Type::Named("Char".to_string())),
             ExprKind::StringLit(_) => Some(Type::Named("String".to_string())),
-            ExprKind::Unit => Some(Type::Named("Unit".to_string())),
+            ExprKind::Unit | ExprKind::While(_) => Some(Type::Named("Unit".to_string())),
             ExprKind::Unary(unary) => match unary.op {
                 UnaryOp::Not => Some(Type::Named("Boolean".to_string())),
                 UnaryOp::Neg => self.infer_expr_source_type_with_bindings(&unary.expr, bindings),
@@ -18706,6 +18843,24 @@ impl WasmCodeGen {
                     return self.infer_index_getter_source_type(&lowered, Some(bindings));
                 }
 
+                if let ExprKind::Lambda(lambda) = &call.function.kind {
+                    let arg_types = call
+                        .args
+                        .iter()
+                        .map(|arg| self.infer_expr_source_type_with_bindings(arg, bindings))
+                        .collect::<Option<Vec<_>>>()?;
+                    if arg_types.len() != lambda.params.len() {
+                        return None;
+                    }
+                    let mut nested = bindings.clone();
+                    for (param, ty) in lambda.params.iter().zip(arg_types) {
+                        nested.insert(
+                            param.name.clone(),
+                            param.type_annotation.clone().unwrap_or(ty),
+                        );
+                    }
+                    return self.infer_expr_source_type_with_bindings(&lambda.body, &nested);
+                }
                 if let ExprKind::VariantRef(path) = &call.function.kind {
                     if path.builtin() == Some(BuiltinVariant::OptionSome) {
                         return match call.args.as_slice() {
@@ -19181,7 +19336,9 @@ impl WasmCodeGen {
             Some(Stmt::Expr(expr)) => {
                 self.infer_expr_source_type_with_bindings(expr, &block_bindings)
             }
-            _ => None,
+            // A block that ends in a binding or an assignment, or is empty,
+            // evaluates to Unit.
+            _ => Some(Type::Named("Unit".to_string())),
         }
     }
 
@@ -19294,7 +19451,20 @@ impl WasmCodeGen {
             result = Self::merge_source_types(result, self.infer_block_source_type(block));
         }
 
-        result
+        result.or_else(|| Self::unit_valued_then(then))
+    }
+
+    /// A conditional without `else`, or whose branches all run only
+    /// statements or leave early, evaluates to Unit.
+    fn unit_valued_then(then: &ThenExpr) -> Option<Type> {
+        (then.else_block.is_none()
+            || std::iter::once(&then.then_block)
+                .chain(then.else_ifs.iter().map(|(_, block)| block))
+                .chain(then.else_block.iter())
+                .all(|block| {
+                    Self::block_ends_without_value(block) || Self::block_diverges_codegen(block)
+                }))
+        .then(|| Type::Named("Unit".to_string()))
     }
 
     fn infer_then_source_type_with_bindings(
@@ -19318,7 +19488,7 @@ impl WasmCodeGen {
             );
         }
 
-        result
+        result.or_else(|| Self::unit_valued_then(then))
     }
 
     fn merge_source_types(left: Option<Type>, right: Option<Type>) -> Option<Type> {
@@ -19617,10 +19787,18 @@ impl WasmCodeGen {
                         .cloned();
                 }
 
-                return self
-                    .local_source_types
+                // Wasm storage is predeclared in the frame even when source
+                // activation occurs in a nested lexical block.
+                let storage_name = self
+                    .local_aliases
                     .get(index)
                     .and_then(|scope| scope.get(name))
+                    .map(String::as_str)
+                    .unwrap_or(name);
+                return self.local_source_types[self.scope_frame_base..=index]
+                    .iter()
+                    .rev()
+                    .find_map(|scope| scope.get(storage_name))
                     .cloned();
             }
         }
@@ -21591,6 +21769,29 @@ impl WasmCodeGen {
         expected_source: Option<&Type>,
     ) -> Result<(), CodeGenError> {
         match &expr.kind {
+            ExprKind::Binary(binary) => {
+                self.collect_locals_from_expr(&binary.left, locals)?;
+                self.collect_locals_from_expr(&binary.right, locals)?;
+            }
+            ExprKind::Unary(unary) => self.collect_locals_from_expr(&unary.expr, locals)?,
+            ExprKind::Cast(cast) => {
+                self.collect_locals_from_expr_with_expected(&cast.expr, locals, Some(&cast.target))?
+            }
+            ExprKind::ListLit(items) | ExprKind::ArrayLit(items) => {
+                for item in items {
+                    self.collect_locals_from_expr(item, locals)?;
+                }
+            }
+            ExprKind::RecordLit(record) => {
+                for field in &record.fields {
+                    match field {
+                        FieldInit::Field { value, .. } | FieldInit::Spread(value) => {
+                            self.collect_locals_from_expr(value, locals)?
+                        }
+                    }
+                }
+            }
+
             ExprKind::Block(block) => {
                 self.collect_locals_from_block_with_expected(block, locals, expected_source)?;
             }
@@ -21696,8 +21897,23 @@ impl WasmCodeGen {
                             } else {
                                 self.infer_expr_type(value)?
                             };
-                            locals.push((name.clone(), wasm_ty));
-                            scoped_bindings.push((name.clone(), wasm_ty, source_ty));
+                            let binding_id = std::ptr::from_ref(binding) as usize;
+                            let storage_name =
+                                if let Some(alias) = self.context_local_aliases.get(&binding_id) {
+                                    alias.clone()
+                                } else {
+                                    // '$' cannot occur in a source identifier,
+                                    // so user locals cannot collide with this storage.
+                                    let alias = format!(
+                                        "__restrict_context${}${}",
+                                        self.context_local_aliases.len(),
+                                        name
+                                    );
+                                    self.context_local_aliases.insert(binding_id, alias.clone());
+                                    alias
+                                };
+                            locals.push((storage_name.clone(), wasm_ty));
+                            scoped_bindings.push((name.clone(), storage_name, wasm_ty, source_ty));
                         }
                         FieldInit::Spread(expr) => {
                             self.collect_locals_from_expr(expr, locals)?;
@@ -21706,10 +21922,13 @@ impl WasmCodeGen {
                 }
 
                 self.push_scope();
-                for (name, wasm_ty, source_ty) in &scoped_bindings {
+                for (name, storage_name, wasm_ty, source_ty) in &scoped_bindings {
+                    self.set_local_alias(name, storage_name.clone());
                     self.set_local_type(name, *wasm_ty);
+                    self.set_local_type(storage_name, *wasm_ty);
                     if let Some(source_ty) = source_ty {
                         self.set_local_source_type(name, source_ty.clone());
+                        self.set_local_source_type(storage_name, source_ty.clone());
                         self.register_record_var_type(name, source_ty);
                     }
                     self.activate_local_binding(name);
@@ -21850,20 +22069,6 @@ impl WasmCodeGen {
                 self.collect_locals_from_expr(&range.start, locals)?;
                 self.collect_locals_from_expr(&range.end, locals)?;
             }
-            ExprKind::ListLit(items) | ExprKind::ArrayLit(items) => {
-                for item in items {
-                    self.collect_locals_from_expr(item, locals)?;
-                }
-            }
-            ExprKind::RecordLit(record) => {
-                for field in &record.fields {
-                    match field {
-                        FieldInit::Field { value, .. } | FieldInit::Spread(value) => {
-                            self.collect_locals_from_expr(value, locals)?;
-                        }
-                    }
-                }
-            }
             ExprKind::Clone(clone) => {
                 let clone_id = self.alloc_node_id(Self::ast_node_key(expr.id, 2));
                 locals.push((format!("__clone_tmp_{}", clone_id), WasmType::I32));
@@ -21889,21 +22094,11 @@ impl WasmCodeGen {
                     }
                 }
             }
-            ExprKind::Binary(binary) => {
-                self.collect_locals_from_expr(&binary.left, locals)?;
-                self.collect_locals_from_expr(&binary.right, locals)?;
-            }
             ExprKind::FieldAccess(object, _) => {
                 self.collect_locals_from_expr(object, locals)?;
             }
             ExprKind::Return(Some(inner)) => {
                 self.collect_locals_from_expr(inner, locals)?;
-            }
-            ExprKind::Unary(unary) => {
-                self.collect_locals_from_expr(&unary.expr, locals)?;
-            }
-            ExprKind::Cast(cast) => {
-                self.collect_locals_from_expr(&cast.expr, locals)?;
             }
             _ => {}
         }
@@ -22387,6 +22582,36 @@ impl WasmCodeGen {
     }
 
     fn generate_match_expr_with_expected_source(
+        &mut self,
+        expr_id: NodeId,
+        match_expr: &MatchExpr,
+        expected_source: Option<&Type>,
+    ) -> Result<(), CodeGenError> {
+        let lifetime = self.begin_scope_lifetime_if(self.match_may_allocate(match_expr));
+        let result = expected_source
+            .cloned()
+            .or_else(|| self.infer_match_source_type_with_bindings(match_expr, &HashMap::new()))
+            .or_else(|| {
+                // Every arm only runs statements or leaves early.
+                (!match_expr.arms.is_empty()
+                    && match_expr.arms.iter().all(|arm| {
+                        Self::block_ends_without_value(&arm.body)
+                            || Self::block_diverges_codegen(&arm.body)
+                    }))
+                .then(|| Type::Named("Unit".into()))
+            });
+        self.generate_match_contents_with_expected_source(expr_id, match_expr, expected_source)?;
+        match result {
+            Some(result) => self.end_scope_lifetime(&lifetime, Some(&result)),
+            // Nothing runs after a match whose arms all leave early.
+            None if Self::expr_diverges_codegen_match(match_expr) => Ok(()),
+            None => Err(CodeGenError::UnsupportedFeature(
+                "scope result requires a known source layout (match expression)".into(),
+            )),
+        }
+    }
+
+    fn generate_match_contents_with_expected_source(
         &mut self,
         expr_id: NodeId,
         match_expr: &MatchExpr,
@@ -23099,6 +23324,26 @@ impl WasmCodeGen {
         then: &ThenExpr,
         expected_source: Option<&Type>,
     ) -> Result<(), CodeGenError> {
+        let lifetime = self.begin_scope_lifetime_if(self.then_may_allocate(then));
+        let result = expected_source
+            .cloned()
+            .or_else(|| self.infer_then_source_type(then));
+        self.generate_then_contents_with_expected_source(then, expected_source)?;
+        match result {
+            Some(result) => self.end_scope_lifetime(&lifetime, Some(&result)),
+            // Nothing runs after a conditional whose branches all leave early.
+            None if Self::then_all_branches_diverge_codegen(then) => Ok(()),
+            None => Err(CodeGenError::UnsupportedFeature(
+                "scope result requires a known source layout (conditional expression)".into(),
+            )),
+        }
+    }
+
+    fn generate_then_contents_with_expected_source(
+        &mut self,
+        then: &ThenExpr,
+        expected_source: Option<&Type>,
+    ) -> Result<(), CodeGenError> {
         let result_type = if let Some(expected_source) = expected_source {
             self.convert_type(expected_source)?
         } else {
@@ -23194,24 +23439,44 @@ impl WasmCodeGen {
     }
 
     fn generate_while_expr(&mut self, while_expr: &WhileExpr) -> Result<(), CodeGenError> {
-        self.loop_arena_depths.push(self.arena_stack.len());
+        let lifetime = self.begin_scope_lifetime_if(
+            self.expr_may_allocate(&while_expr.condition)
+                || self.block_may_allocate(&while_expr.body),
+        );
+        self.exit_scopes.push(scope_lifetime::ExitScope {
+            kind: scope_lifetime::ExitKind::Loop,
+            checkpoint: lifetime.clone(),
+            result: None,
+        });
         self.output.push_str("    (block $while_break\n");
         self.output.push_str("      (loop $while_loop\n");
 
-        // Generate condition
-        let cond_res = self.generate_expr(&while_expr.condition);
-        if let Err(err) = cond_res {
-            self.loop_arena_depths.pop();
-            return Err(err);
-        }
+        // Conditions have their own temporary lifetime on every evaluation.
+        let condition_lifetime =
+            self.begin_scope_lifetime_if(self.expr_may_allocate(&while_expr.condition));
+        self.generate_expr(&while_expr.condition)?;
+        self.end_scope_lifetime(&condition_lifetime, Some(&Type::Named("Boolean".into())))?;
 
         self.output.push_str("        (if\n");
         self.output.push_str("          (then\n");
 
         // Generate body
-        let body_res = self.generate_block(&while_expr.body);
-        self.loop_arena_depths.pop();
-        body_res?;
+        self.generate_block(&while_expr.body)?;
+        let final_expr =
+            while_expr
+                .body
+                .expr
+                .as_deref()
+                .or_else(|| match while_expr.body.statements.last() {
+                    Some(Stmt::Expr(expr)) => Some(expr),
+                    _ => None,
+                });
+        if final_expr.is_some_and(|expr| self.expr_leaves_value(expr))
+            || while_expr.body.statements.is_empty()
+        {
+            self.output.push_str("    drop\n");
+        }
+        self.end_scope_lifetime(&lifetime, None)?;
 
         // Loop back
         self.output.push_str("            br $while_loop\n");
@@ -23220,6 +23485,8 @@ impl WasmCodeGen {
         self.output.push_str("      )\n");
         self.output.push_str("    )\n");
 
+        self.exit_scopes.pop();
+        self.end_scope_lifetime(&lifetime, None)?;
         // While loops return unit
         self.output.push_str("    i32.const 0 ;; unit\n");
 
@@ -23246,8 +23513,20 @@ impl WasmCodeGen {
             with_expr.context_name
         ));
 
+        let lifetime = self.begin_scope_lifetime();
         self.push_scope();
-        let result = self.generate_with_expr_inner(with_expr, expected_source);
+        let outer_captured_vars = self.captured_vars.clone();
+        let result_type = expected_source
+            .cloned()
+            .or_else(|| {
+                let bindings = self.context_source_bindings(with_expr, &HashMap::new());
+                self.infer_block_source_type_with_bindings(&with_expr.body, &bindings)
+            })
+            .unwrap_or_else(|| Type::Named("Unit".into()));
+        let result = self
+            .generate_with_expr_inner(with_expr, expected_source)
+            .and_then(|_| self.end_scope_lifetime(&lifetime, Some(&result_type)));
+        self.captured_vars = outer_captured_vars;
         self.pop_scope();
         result
     }
@@ -23257,12 +23536,7 @@ impl WasmCodeGen {
         with_expr: &WithExpr,
         expected_source: Option<&Type>,
     ) -> Result<(), CodeGenError> {
-        let arena_scope = if with_expr.context_name == "Arena" {
-            Some(self.begin_with_arena_scope()?)
-        } else {
-            None
-        };
-
+        let mut scoped_bindings = Vec::new();
         if !with_expr.bindings.is_empty() {
             self.output.push_str("    ;; Context field bindings:\n");
             for binding in &with_expr.bindings {
@@ -23283,17 +23557,21 @@ impl WasmCodeGen {
                             self.infer_expr_type(value)?
                         };
 
-                        if self.lookup_local(name).is_none() {
-                            return Err(CodeGenError::UndefinedVariable(name.clone()));
+                        let storage_name = self
+                            .context_local_aliases
+                            .get(&(std::ptr::from_ref(binding) as usize))
+                            .cloned()
+                            .ok_or_else(|| CodeGenError::UndefinedVariable(name.clone()))?;
+                        self.output
+                            .push_str(&format!("    local.set ${}\n", storage_name));
+                        // Keep completed initializers live while subsequent
+                        // initializers run, without exposing their source names.
+                        self.set_local_type(&storage_name, wasm_ty);
+                        if let Some(source_ty) = &source_ty {
+                            self.set_local_source_type(&storage_name, source_ty.clone());
                         }
-
-                        self.output.push_str(&format!("    local.set ${}\n", name));
-                        self.set_local_type(name, wasm_ty);
-                        if let Some(source_ty) = source_ty {
-                            self.set_local_source_type(name, source_ty.clone());
-                            self.register_record_var_type(name, &source_ty);
-                        }
-                        self.activate_local_binding(name);
+                        self.activate_local_binding(&storage_name);
+                        scoped_bindings.push((name, storage_name, wasm_ty, source_ty));
                     }
                     FieldInit::Spread(_) => {
                         return Err(CodeGenError::NotImplemented(
@@ -23304,56 +23582,37 @@ impl WasmCodeGen {
             }
         }
 
+        // Context initializers share the enclosing lexical environment, just
+        // as in the type checker. Introduce all field names only for the body.
+        for (name, storage_name, wasm_ty, source_ty) in scoped_bindings {
+            self.active_local_bindings
+                .last_mut()
+                .expect("context scope is active")
+                .remove(&storage_name);
+            self.set_local_alias(name, storage_name);
+            self.set_local_type(name, wasm_ty);
+            if let Some(source_ty) = source_ty {
+                self.set_local_source_type(name, source_ty.clone());
+                self.register_record_var_type(name, &source_ty);
+            }
+            self.captured_vars.retain(|captured| captured != name);
+            self.activate_local_binding(name);
+        }
+
         // Generate the body block
         self.output.push_str("    ;; Context body:\n");
         self.generate_block_internal(&with_expr.body, true, expected_source)?;
-
-        if let Some((depth, arena_addr)) = arena_scope {
-            self.end_with_arena_scope(depth, arena_addr)?;
+        if with_expr
+            .body
+            .expr
+            .as_deref()
+            .is_some_and(|expr| !self.expr_leaves_value(expr))
+        {
+            self.output.push_str("    i32.const 0\n");
         }
 
         self.output.push_str("    ;; End with context\n");
 
-        Ok(())
-    }
-
-    fn begin_with_arena_scope(&mut self) -> Result<(usize, u32), CodeGenError> {
-        if self.with_arena_depth >= WITH_ARENA_TMP_COUNT {
-            return Err(CodeGenError::UnsupportedFeature(format!(
-                "`with Arena` nesting deeper than {} scopes",
-                WITH_ARENA_TMP_COUNT
-            )));
-        }
-
-        let depth = self.with_arena_depth;
-        self.with_arena_depth += 1;
-
-        let arena_addr = self.reserve_arena()?;
-        self.arena_stack.push(arena_addr);
-
-        self.output.push_str("    ;; Enter with Arena scope\n");
-        self.output.push_str("    global.get $current_arena\n");
-        self.output
-            .push_str(&format!("    local.set $with_prev_arena_{}\n", depth));
-        self.output
-            .push_str(&format!("    i32.const {}\n", arena_addr));
-        self.output.push_str("    call $arena_init\n");
-        self.output.push_str("    global.set $current_arena\n");
-
-        Ok((depth, arena_addr))
-    }
-
-    fn end_with_arena_scope(&mut self, depth: usize, arena_addr: u32) -> Result<(), CodeGenError> {
-        self.output.push_str("    ;; Exit with Arena scope\n");
-        self.output
-            .push_str(&format!("    i32.const {}\n", arena_addr));
-        self.output.push_str("    call $arena_reset\n");
-        self.output
-            .push_str(&format!("    local.get $with_prev_arena_{}\n", depth));
-        self.output.push_str("    global.set $current_arena\n");
-
-        self.arena_stack.pop();
-        self.with_arena_depth -= 1;
         Ok(())
     }
 

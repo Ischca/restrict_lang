@@ -10,7 +10,63 @@ This document is the **single authoritative specification** for Restrict Languag
 - **Affine Types**: Each variable can be used at most once (unless marked mutable)
 - **Temporal Affine Types (TAT)**: Planned/experimental automatic resource cleanup with temporal scopes; outside the default v0.0.1 gate
 - **No Side Effects**: Expression statements must be pure
-- **Arena Memory**: Deterministic memory management without garbage collection
+- **Scope Lifetimes**: Each executing scope bounds temporary data; returned values survive in its enclosing execution, using compiler-managed arena storage
+
+## Scope Lifetime Semantics (Post-v0.1.0 Development Implementation)
+
+A function body, lexical block, context body, or callable invocation introduces
+an execution lifetime. Lambda definition and lambda invocation are distinct:
+definition saves captures; each invocation creates a fresh lifetime. Branch
+blocks execute only when selected. Recursive frames, each while iteration,
+and each collection callback have their own execution lifetimes.
+
+Ordinary values passed from an outer lifetime remain in that lifetime. New
+allocations whose data is needed only inside a scope are reclaimed on normal
+exit. A returned value survives in the enclosing execution, recursively
+including record fields, list/array elements, strings, variant payloads, and
+closure environments. Updating an enclosing mutable binding likewise preserves
+its new value. Updating an outer array also preserves newly stored heap-backed
+elements while keeping the outer array's address. `with Arena` follows these
+same rules and permits heap results.
+
+While and fold reuse their execution storage across repetitions: obsolete
+replacement state is reclaimed, while genuinely growing live data consumes
+capacity. Lexical bindings and Wasm call frames remain distinct: lexical
+visibility governs references, dynamic execution governs allocation cleanup.
+All scopes share this logical model; a new physical fixed-capacity arena for
+every `{ }` is neither required nor implemented.
+
+The current lowering uses arena cursor checkpoints and type-directed copying
+into bounded reusable scratch storage before compacting the surviving suffix.
+Forwarding preserves shared substructure. Outer/static pointers are unchanged;
+only typed pointer fields are relocated. Active enclosing bindings are
+conservative roots until the containing scope ends; last-use reclamation is
+not guaranteed. This is deterministic scope-exit compaction, not a tracing
+collector running independently of scope execution.
+
+Affine use constraints and temporal escape checks remain independent. No Rust
+ownership/borrow system or ordinary-value lifetime annotations are introduced.
+Component `own`/`borrow` retain their synchronous ABI meaning, independently of
+source storage lifetimes. Core internal pointers remain compiler-private;
+Component adapters copy results before invocation storage is reset.
+
+Early exits follow the same rules. `return value` leaves the enclosing
+function or callable body, `continue` leaves the current `while` iteration, and
+`break` leaves the loop; the `?? return`, `?? break`, `?? continue` forms and an
+exit inside the right operand of `&&` or `||` behave the same way. Each exit
+first reclaims the scope it leaves, in the same way as a normal exit. A
+`return` keeps only its value, and `continue` and `break` keep only the values
+held by bindings that outlive the loop. Every scope nested inside the one being
+left ends with it, so a loop that exits early on every pass still runs in
+bounded storage. Normal `Result::Err` is a value, not an early exit. Postfix
+`?`, async suspension, and cancellation are not implemented. An uncaught trap bypasses epilogues; discard the instance after inspecting
+diagnostics. Experimental temporal blocks use the same ordinary-value storage,
+but the unvalidated File/Database/Transaction destructor-stub path fails closed.
+It is not evidence of implemented TAT host cleanup. B1 resources remain supported
+through the checked Component ABI.
+
+These semantics describe this development implementation, not the already
+published v0.1.0 artifact or every historical first-class-scope proposal.
 
 ## Compilation and Host Model
 
@@ -141,9 +197,11 @@ current-live-byte, allocation-count, and reset-count globals plus
 `__restrict_memory_metrics_reset`. This instrumentation is for benchmarks and
 diagnostic hosts; it changes generated bookkeeping and therefore must not be
 used as the timed artifact in a performance comparison. Peak and live byte
-counts exclude the arena header. The current counters describe the B0
-single-host-entry arena path and do not claim aggregate accounting for nested
-arenas.
+counts exclude the arena header and scratch storage. `__restrict_arena_reset_count`
+continues to count physical arena resets. The development backend also exports
+`__restrict_scope_exit_count` for logical exits, reset by the same metrics-reset
+function. Live and peak counters describe the active invocation arena, not
+aggregate Component resource/boundary storage or all reentrant frames.
 
 The version boundary is:
 

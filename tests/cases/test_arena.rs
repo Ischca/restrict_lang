@@ -26,13 +26,10 @@ fn type_check(source: &str) -> Result<(), String> {
         .map_err(|e| format!("Type error: {}", e))
 }
 
-fn assert_arena_escape_rejected(source: &str) {
-    let err = type_check(source).expect_err("arena heap-backed result should be rejected");
-    assert!(
-        err.contains("Arena result cannot escape"),
-        "error should explain arena result escape, got: {}",
-        err
-    );
+fn assert_arena_result_preserved(source: &str) {
+    type_check(source).expect("ordinary heap results survive into the enclosing scope");
+    let wat = compile(source).expect("heap result compaction has a typed layout");
+    assert!(wat.contains("call $__restrict_scope$finish"));
 }
 
 #[test]
@@ -113,8 +110,7 @@ fn test_arena_list_allocation() {
 
 #[test]
 fn test_arena_value_escape() {
-    // Values created in arena should not escape the block
-    // This is a semantic test - the type system should catch this
+    // Scalar values created inside an explicit arena remain useful outside it.
     let source = r#"
         fun main: () = {
             val x = with Arena {
@@ -163,7 +159,7 @@ fn test_arena_scalar_result_escape_allowed() {
 }
 
 #[test]
-fn test_arena_list_result_escape_rejected() {
+fn test_arena_list_result_preserved() {
     let source = r#"
         fun main: () -> List<Int32> = {
             with Arena {
@@ -172,11 +168,11 @@ fn test_arena_list_result_escape_rejected() {
         }
     "#;
 
-    assert_arena_escape_rejected(source);
+    assert_arena_result_preserved(source);
 }
 
 #[test]
-fn test_arena_array_result_escape_rejected() {
+fn test_arena_array_result_preserved() {
     let source = r#"
         fun main: () -> Array<Int32, 3> = {
             with Arena {
@@ -186,11 +182,11 @@ fn test_arena_array_result_escape_rejected() {
         }
     "#;
 
-    assert_arena_escape_rejected(source);
+    assert_arena_result_preserved(source);
 }
 
 #[test]
-fn test_arena_string_result_escape_rejected() {
+fn test_arena_string_result_preserved() {
     let source = r#"
         fun main: () -> String = {
             with Arena {
@@ -199,5 +195,5 @@ fn test_arena_string_result_escape_rejected() {
         }
     "#;
 
-    assert_arena_escape_rejected(source);
+    assert_arena_result_preserved(source);
 }

@@ -1,14 +1,14 @@
 # Affine Types
 
-Affine ownership is the rule that a value may be used at most once unless the
-type is copyable or the binding is mutable. Restrict uses this rule to make
-resource flow explicit without requiring a garbage collector.
+Affine use is the rule that a binding may be referenced at most once unless
+its type is copyable or the binding is mutable. It is independent of the
+[scope lifetime rules](ownership.md), which determine how long storage survives.
 
 ## Copyable And Affine Values
 
 The current copyable primitives are `Int32`, `Int64`, `Float64`, `Boolean`,
 `Char`, and `()`. These values can be reused because copying them is cheap and
-does not duplicate heap ownership.
+does not duplicate heap-backed state.
 
 ```restrict
 fun main: () -> Int32 = {
@@ -52,8 +52,8 @@ move values through a pipeline.
 
 ## Functions Consume Arguments
 
-Function arguments are values. Passing an affine value transfers ownership to
-the function.
+Function arguments are values. Passing an affine value uses that binding's
+permitted reference. The data retains its enclosing storage lifetime.
 
 ```restrict
 record Payload {
@@ -157,12 +157,12 @@ fun main: () -> Int32 = {
 }
 ```
 
-The token cannot be spent again after it moves into `use_token`.
+The `token` binding cannot be referenced again after this call.
 
 ## State Machines
 
-Different record types can encode valid states, and functions move ownership
-from one state to the next.
+Different record types can encode valid states, and functions return the value
+representing the next state.
 
 ```restrict
 record ClosedConnection {
@@ -197,7 +197,7 @@ There is no value left that can be sent after the connection is closed.
 
 ## Best Practices
 
-1. Prefer left-to-right OSV pipelines for ownership transfer.
+1. Prefer left-to-right OSV pipelines for affine value transformations.
 2. Use copyable primitives freely, but treat heap-backed values as affine.
 3. Use `mut val` for local mutation only when it clarifies the code.
 4. Return the next value when a function transforms an affine resource.
@@ -207,4 +207,4 @@ There is no value left that can be sent after the connection is closed.
 
 - [Variables and Mutability](variables.md) - How affine types affect bindings
 - [Type System](types.md) - Copyable primitives and heap-backed affine values
-- [OSV Word Order](osv-order.md) - How calls express ownership flow
+- [OSV Word Order](osv-order.md) - How calls compose value transformations

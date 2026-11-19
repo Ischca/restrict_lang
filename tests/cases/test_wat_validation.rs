@@ -2622,16 +2622,13 @@ fun main: () -> Int32 = {
     let lambda_wat = &wat[lambda_start..];
 
     assert!(
-        lambda_wat.contains("(local $with_prev_arena_0 i32)"),
-        "lambda functions should declare Arena restore scratch locals:\n{lambda_wat}"
+        lambda_wat.contains(";; Scope lifetime checkpoint"),
+        "lambda invocation and its Arena block need frame-local checkpoints"
     );
     assert!(
-        lambda_wat.contains("local.set $with_prev_arena_0"),
-        "lambda-local `with Arena` should start at depth 0 even when the lambda is created inside another Arena scope:\n{lambda_wat}"
-    );
-    assert!(
-        !lambda_wat.contains("local.set $with_prev_arena_1"),
-        "lambda codegen should not inherit the outer function's Arena nesting depth:\n{lambda_wat}"
+        lambda_wat.contains("call $__restrict_scope$finish")
+            || lambda_wat.contains("local.get $__restrict_scope$local$0\n    i32.store offset=4"),
+        "lambda scopes must reclaim temporary allocations on exit"
     );
 }
 

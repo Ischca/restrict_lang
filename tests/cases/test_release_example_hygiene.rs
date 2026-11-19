@@ -14,6 +14,7 @@ struct ReleaseExampleCliException {
 }
 
 const RELEASE_EXAMPLES: &[&str] = &[
+    "examples/scope_lifetimes.rl",
     "examples/checkout_review.rl",
     "examples/order_pricing.rl",
     "examples/generic_inference.rl",

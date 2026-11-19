@@ -169,9 +169,6 @@ pub enum TypeError {
     /// Context not available in current scope
     UnavailableContext(String),
 
-    /// Heap-backed value escapes an arena scope
-    ArenaEscape(String),
-
     /// Feature not yet implemented
     UnsupportedFeature(String),
 
@@ -359,11 +356,6 @@ impl fmt::Display for TypeError {
             TypeError::UnavailableContext(name) => {
                 write!(f, "Context {name} is not available in this scope")
             }
-            TypeError::ArenaEscape(ty) => write!(
-                f,
-                "Arena result cannot escape with heap-backed type: {}",
-                sanitize_diagnostic_text(ty)
-            ),
             TypeError::UnsupportedFeature(message) => {
                 write!(
                     f,
@@ -11573,32 +11565,9 @@ impl TypeChecker {
         self._contexts.truncate(original_len);
 
         cleanup_result?;
-        let result_ty = result?;
-        if is_arena_context {
-            self.check_arena_result_escape(&result_ty)?;
-        }
-        Ok(result_ty)
-    }
-
-    fn check_arena_result_escape(&self, ty: &TypedType) -> Result<(), TypeError> {
-        if Self::is_arena_scalar_result(ty) {
-            Ok(())
-        } else {
-            Err(TypeError::ArenaEscape(format_typed_type(ty)))
-        }
-    }
-
-    fn is_arena_scalar_result(ty: &TypedType) -> bool {
-        match ty {
-            TypedType::Int32
-            | TypedType::Int64
-            | TypedType::Float64
-            | TypedType::Boolean
-            | TypedType::Char
-            | TypedType::Unit => true,
-            TypedType::Temporal { base_type, .. } => Self::is_arena_scalar_result(base_type),
-            _ => false,
-        }
+        // Ordinary values are preserved into the enclosing scope by codegen.
+        // Temporal escape and affine use remain checked by the ordinary block rules.
+        result
     }
 
     fn _is_context_available(&self, name: &str) -> bool {

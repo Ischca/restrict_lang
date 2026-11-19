@@ -343,9 +343,10 @@ fn context_policy_gate_example_compiles_to_wat() {
     let wat = compile_to_wat(&source).expect("context policy gate example should compile");
 
     assert!(wat.contains("(func $adjusted_score"));
-    assert!(wat.contains("local.set $minimum_score"));
-    assert!(wat.contains("local.set $risk_penalty"));
     assert!(wat.contains("call $adjusted_score"));
+    // Context fields use distinct lexical storage aliases. Their emitted names
+    // are private; verify that the resulting locals form a valid Wasm module.
+    let _ = instantiate_wat("context policy gate", &wat);
 }
 
 #[test]

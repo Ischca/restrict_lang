@@ -28,21 +28,21 @@ fn test_recursive_program(input: &str, expected_function: &str) {
 #[test]
 fn test_simple_factorial_recursive_function() {
     let input = r#"
-    fun factorial: (n: Int32) -> Int32 = {
+    fun fact: (n: Int32) -> Int32 = {
         n <= 1 then {
             1
         } else {
             val next = n - 1;
-            val partial = next |> factorial;
+            val partial = next |> fact;
             n * partial
         }
     }
 
     fun main: () -> Int32 = {
-        5 |> factorial
+        5 |> fact
     }"#;
 
-    test_recursive_program(input, "factorial");
+    test_recursive_program(input, "fact");
 }
 
 #[test]
@@ -139,12 +139,12 @@ fn test_tail_recursive_function() {
         }
     }
 
-    fun factorial: (n: Int32) -> Int32 = {
+    fun fact: (n: Int32) -> Int32 = {
         (n, 1) factorial_tail
     }
 
     fun main: () -> Int32 = {
-        5 |> factorial
+        5 |> fact
     }"#;
 
     test_recursive_program(input, "factorial_tail");
@@ -157,18 +157,18 @@ fn test_tail_recursive_function() {
     let mut codegen = WasmCodeGen::new();
     let wat_code = codegen.generate(&program).unwrap();
 
-    assert!(wat_code.contains("(func $factorial"));
+    assert!(wat_code.contains("(func $fact"));
     assert!(wat_code.contains("call $factorial_tail"));
 }
 
 #[test]
 fn test_recursive_with_complex_types() {
     let input = r#"
-    fun list_length: (lst: List<Int32>) -> Int32 = {
+    fun count_items: (lst: List<Int32>) -> Int32 = {
         lst match {
             [] => { 0 }
             [head | tail] => {
-                val rest_len = tail |> list_length;
+                val rest_len = tail |> count_items;
                 1 + rest_len
             }
         }
@@ -176,10 +176,10 @@ fn test_recursive_with_complex_types() {
 
     fun main: () -> Int32 = {
         val mylist = [1, 2, 3, 4, 5];
-        mylist |> list_length
+        mylist |> count_items
     }"#;
 
-    test_recursive_program(input, "list_length");
+    test_recursive_program(input, "count_items");
 }
 
 #[test]

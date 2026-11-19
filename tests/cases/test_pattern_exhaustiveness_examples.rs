@@ -75,7 +75,7 @@ fun use_result: (result: Option<Int32>) -> Int32 = {
 #[test]
 fn example_list_processing_completeness() {
     let source = r#"
-fun list_length: (items: List<Int32>) -> Int32 = {
+fun count_items: (items: List<Int32>) -> Int32 = {
     items match {
         [] => { 0 }
     }

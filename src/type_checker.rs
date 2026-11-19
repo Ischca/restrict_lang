@@ -1113,6 +1113,15 @@ impl TypeChecker {
         matches!(name, "display" | "print" | "println")
     }
 
+    fn reject_reserved_wat_function_name(name: &str) -> Result<(), TypeError> {
+        if crate::codegen::RESERVED_WAT_FUNCTION_NAMES.contains(&name) {
+            return Err(TypeError::UnsupportedFeature(format!(
+                "function name '{name}' is already used by a built-in runtime function and would produce a duplicate WebAssembly function; expected a name that is not built in, found '{name}'. Rename the function, for example 'my_{name}'"
+            )));
+        }
+        Ok(())
+    }
+
     fn validate_unique_parameter_names(owner: &str, params: &[Param]) -> Result<(), TypeError> {
         let mut names = HashSet::new();
         for param in params {
@@ -6500,6 +6509,7 @@ impl TypeChecker {
                 func.name
             )));
         }
+        Self::reject_reserved_wat_function_name(&func.name)?;
         self.validate_declared_form_bounds(&func.type_params)?;
         // Push type parameter scope for generics
         self.push_type_param_scope(&func.type_params);
@@ -13645,8 +13655,8 @@ fun main: (item: Box<Int64>) -> Box<Int64> = {
 
         // Test factorial function works with copy semantics
         let factorial_input = r#"
-            fun factorial: (n: Int32) -> Int32 = {
-                n <= 1 then { 1 } else { n * (n - 1) factorial }  // Uses 'n' twice - should work with copy semantics
+            fun fact: (n: Int32) -> Int32 = {
+                n <= 1 then { 1 } else { n * (n - 1) fact }  // Uses 'n' twice - should work with copy semantics
             }
         "#;
         assert!(check_program_str(factorial_input).is_ok());

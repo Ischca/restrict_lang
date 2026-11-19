@@ -59,6 +59,6 @@ pub fun char_digit_value: (c: Char) -> Option<Int32> = {
     (c |> is_ascii_digit) then {
         ((c |> char_code) - 48) Option::Some
     } else {
-        () Option::None
+        Option::None
     }
 }

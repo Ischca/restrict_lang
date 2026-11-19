@@ -80,7 +80,7 @@ fun first_unassigned_driver: (
         Some(existing) => { (existing) Option::Some }
         None => {
             driver match {
-                Some(person) => { () Option::None }
+                Some(person) => { Option::None }
                 None => { (shipment_id) Option::Some }
             }
         }
@@ -118,7 +118,7 @@ fun build_plan: (
     val initial = FulfillmentState {
         priority_total: 0,
         fragile_count: 0,
-        first_unassigned: () Option::None,
+        first_unassigned: Option::None,
         manual_count: 0
     }
     val final_state = (aggregate_shipments, initial, |state, shipment| (state, shipment) add_shipment) fold
@@ -130,7 +130,7 @@ fun build_plan: (
     } = final_state
     val manual_scores = score_shipments |> manual_scores_for
     val audit_codes: List<Int32> = [] |> (|codes| (codes, fallback_codes) choose_first)
-    val missing_driver: Option<Int32> = () Option::None |> (|empty| (empty, first_unassigned) choose_first)
+    val missing_driver: Option<Int32> = Option::None |> (|empty| (empty, first_unassigned) choose_first)
 
     FulfillmentPlan {
         priority_total: priority_total,
@@ -156,7 +156,7 @@ fun main: () -> FulfillmentPlan = {
             zone: 5,
             value: 81,
             fragile: false,
-            driver: () Option::None
+            driver: Option::None
         }
     ]
     val score_shipments: List<Shipment> = [
@@ -172,7 +172,7 @@ fun main: () -> FulfillmentPlan = {
             zone: 3,
             value: 44,
             fragile: false,
-            driver: () Option::None
+            driver: Option::None
         }
     ]
     val fallback_codes = [710, 711]

@@ -200,7 +200,7 @@ Option<T> takes Container<T> {
 
     // Empty Option is always None.
     // 空のOptionは常にNone。
-    empty: || { () Option::None }
+    empty: || { Option::None }
 
     // Appending to an Option replaces its content.
     // Optionへの追加はその内容を置き換える。

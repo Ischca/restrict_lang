@@ -87,7 +87,7 @@ fun choose_first_unowned: (
         Some(existing) => { (existing) Option::Some }
         None => {
             owner match {
-                Some(person) => { () Option::None }
+                Some(person) => { Option::None }
                 None => { (ticket_id) Option::Some }
             }
         }
@@ -121,7 +121,7 @@ fun build_report: (
     val initial = QueueState {
         total_score: 0,
         overdue_count: 0,
-        first_unowned: () Option::None,
+        first_unowned: Option::None,
         routed_count: 0
     }
     val final_state = (tickets, initial, |current, ticket| (current, ticket) add_ticket) fold
@@ -152,7 +152,7 @@ fun main: () -> QueueReport = {
             severity: 1,
             age_hours: 12,
             vip: false,
-            owner: () Option::None
+            owner: Option::None
         }
     ]
     val scores = scoring_tickets |> routed_scores
@@ -170,7 +170,7 @@ fun main: () -> QueueReport = {
             severity: 2,
             age_hours: 60,
             vip: false,
-            owner: () Option::None
+            owner: Option::None
         }
     ]
     val fallback_codes = [800]

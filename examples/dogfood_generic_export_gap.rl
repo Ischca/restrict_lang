@@ -64,7 +64,7 @@ fun main: () -> PublishDecision = {
         build_id: 1001,
         risk_score: 27,
         owner_override: (314) Option::Some,
-        check_override: () Option::None,
+        check_override: Option::None,
         default_checks: [10, 20, 30]
     };
 

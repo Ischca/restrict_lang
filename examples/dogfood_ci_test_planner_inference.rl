@@ -139,7 +139,7 @@ fun remember_unowned: (
         None => {
             owner match {
                 Some(person) => {
-                    () Option::None
+                    Option::None
                 }
                 None => {
                     (change_id) Option::Some
@@ -201,7 +201,7 @@ fun initial_state: () -> CiPlannerState = {
         total_score: 0,
         selected_count: 0,
         flaky_count: 0,
-        first_unowned: () Option::None,
+        first_unowned: Option::None,
         selected_ids: [],
         quarantined_suites: []
     }
@@ -212,7 +212,7 @@ fun blank_plan: () -> CiPlan = {
         total_score: 0,
         selected_count: 0,
         flaky_count: 0,
-        first_unowned: () Option::None,
+        first_unowned: Option::None,
         candidates: [],
         selected_ids: [],
         quarantined_suites: [],
@@ -314,7 +314,7 @@ fun plan_ci_tests: (
         candidates: candidates,
         selected_ids: selected_ids,
         quarantined_suites: quarantined_suites,
-        skipped_suites: () Option::None,
+        skipped_suites: Option::None,
         route: route
     }
 }
@@ -334,7 +334,7 @@ fun main: () -> CiPlan = {
             suite: 2,
             risk: 4,
             touched_files: 8,
-            owner: () Option::None,
+            owner: Option::None,
             status: 2
         }
     ]
@@ -352,13 +352,13 @@ fun main: () -> CiPlan = {
             suite: 3,
             risk: 2,
             touched_files: 2,
-            owner: () Option::None,
+            owner: Option::None,
             status: 2
         }
     ]
     val suite_bias = InferenceBox {
         value: 4,
-        fallback: () Option::None,
+        fallback: Option::None,
         history: []
     }
     val policy = CiPolicy {

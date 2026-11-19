@@ -53,7 +53,7 @@ fun maybe_review: (score: Int32) -> Option<Int32> = {
     score < 75 then {
         (score) Option::Some
     } else {
-        () Option::None
+        Option::None
     }
 }
 

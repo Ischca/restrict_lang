@@ -112,7 +112,7 @@ fun remember_first_unowned: (
         None => {
             owner match {
                 Some(person) => {
-                    () Option::None
+                    Option::None
                 }
                 None => {
                     (service_id) Option::Some
@@ -179,7 +179,7 @@ fun main: () -> Int32 = {
             tier: 3,
             latency_ms: 98,
             error_rate: 1,
-            owner: () Option::None
+            owner: Option::None
         },
         ServiceSignal {
             service_id: 13,
@@ -198,7 +198,7 @@ fun main: () -> Int32 = {
     val paged = (candidates, |candidate| candidate |> is_paged) filter
     val routed_risks = (paged, |candidate| candidate |> routed_risk) map
     val total_risk = (routed_risks, 0, |total, risk| total + risk) fold
-    val first_unowned = (() Option::None, () Option::None, 12) remember_first_unowned
+    val first_unowned = (Option::None, Option::None, 12) remember_first_unowned
 
     (first_unowned, total_risk) choose_value
 }

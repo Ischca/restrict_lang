@@ -220,7 +220,7 @@ fun remember_first_unowned: (
         None => {
             owner match {
                 Some(person) => {
-                    () Option::None
+                    Option::None
                 }
                 None => {
                     (ticket_id) Option::Some
@@ -235,7 +235,7 @@ fun initial_state: (audit_notes: List<Int32>) -> SupportState = {
         total_score: 0,
         urgent_count: 0,
         stale_count: 0,
-        first_unowned: () Option::None,
+        first_unowned: Option::None,
         escalation_ids: [],
         audit_notes: audit_notes
     }
@@ -347,7 +347,7 @@ fun plan_support_escalation: (
         candidates: candidates,
         escalation_ids: escalation_ids,
         audit_notes: audit_notes,
-        deferred_owner: () Option::None,
+        deferred_owner: Option::None,
         route: route
     }
 }
@@ -368,7 +368,7 @@ fun main: () -> EscalationPlan = {
             severity: 2,
             wait_minutes: 35,
             tier: 3,
-            owner: () Option::None,
+            owner: Option::None,
             tags: [2],
             reopen_count: 0
         }
@@ -388,7 +388,7 @@ fun main: () -> EscalationPlan = {
             severity: 1,
             wait_minutes: 20,
             tier: 2,
-            owner: () Option::None,
+            owner: Option::None,
             tags: [1],
             reopen_count: 0
         }

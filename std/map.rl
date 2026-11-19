@@ -75,7 +75,7 @@ pub fun smap_get: <V>(m: StringMap<V>, key: String) -> Option<V> = {
             found_idx >= 0 then {
                 vs[found_idx] Option::Some
             } else {
-                () Option::None
+                Option::None
             }
         }
     }
@@ -230,7 +230,7 @@ pub fun imap_get: <V>(m: IntMap<V>, key: Int32) -> Option<V> = {
             found_idx >= 0 then {
                 vs[found_idx] Option::Some
             } else {
-                () Option::None
+                Option::None
             }
         }
     }

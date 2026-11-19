@@ -54,13 +54,13 @@ pub fun result_and_then: <T, U, E>(res: Result<T, E>, f: T -> Result<U, E>) -> R
 pub fun result_ok: <T, E>(res: Result<T, E>) -> Option<T> = {
     res match {
         Ok (value) => { (value) Option::Some }
-        Err (err) => { () Option::None }
+        Err (err) => { Option::None }
     }
 }
 
 pub fun result_err: <T, E>(res: Result<T, E>) -> Option<E> = {
     res match {
-        Ok (value) => { () Option::None }
+        Ok (value) => { Option::None }
         Err (err) => { (err) Option::Some }
     }
 }

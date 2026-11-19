@@ -52,7 +52,7 @@ fun main: () -> Int32 = {
     val sample: Checkout = Checkout {
         subtotal: 120,
         expedited: true,
-        discount: () Option::None,
+        discount: Option::None,
         risk_flags: ([]) Option::Some
     }
 

@@ -70,7 +70,7 @@ fun escalation_code: (approved: Boolean, owner: Int32) -> Result<Int32, Int32> =
 fun default_audit_sidecar: () -> ReviewAuditSidecar = {
     ReviewAuditSidecar {
         reviewer_notes: [],
-        skipped_reviewer: () Option::None,
+        skipped_reviewer: Option::None,
         sampled_signal_ids: ([]) Option::Some
     }
 }
@@ -107,12 +107,12 @@ fun main: () -> ReviewSummary = {
         ReviewSignal {
             severity: 1,
             confidence: 2,
-            reviewer: () Option::None
+            reviewer: Option::None
         }
     ]
     val batch = ReviewBatch {
         signals: signals,
-        manual_override: () Option::None,
+        manual_override: Option::None,
         fallback_owner: 42,
         launch_risk_limit: 30
     }

@@ -43,7 +43,7 @@ fun calibration_offset: (needs_adjustment: Boolean) -> Option<Float64> = {
             (-0.25) Option::Some
         }
         false => {
-            () Option::None
+            Option::None
         }
     }
 }

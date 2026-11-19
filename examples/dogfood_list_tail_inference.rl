@@ -55,7 +55,7 @@ export fun dogfood_list_tail_inference_score: () -> Int64 = {
     val snapshot = readings match {
         [] => {
             TailSnapshot {
-                head: () Option::None,
+                head: Option::None,
                 tail: [],
                 route: (3_000_000_000) Result::Err
             }

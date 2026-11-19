@@ -28,7 +28,7 @@ fun main: () -> Int32 = {
     val buffered_scores = (check_scores, apply_buffer) map
     val passing_scores = (buffered_scores, |score| score >= 80) filter
     val total_score = (passing_scores, 0, |total, score| total + score) fold
-    val manual_override: Option<Int32> = () Option::None
+    val manual_override: Option<Int32> = Option::None
     val final_score = (manual_override, total_score) choose_or
     val release = final_score |> classify_release
 

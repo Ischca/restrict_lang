@@ -137,7 +137,7 @@ fun first_missing_owner: (
         Some(existing) => { (existing) Option::Some }
         None => {
             owner match {
-                Some(person) => { () Option::None }
+                Some(person) => { Option::None }
                 None => { (task_id) Option::Some }
             }
         }
@@ -149,7 +149,7 @@ fun initial_state: () -> QueueState = {
         total_score: 0,
         ready_count: 0,
         blocked_count: 0,
-        first_unowned: () Option::None,
+        first_unowned: Option::None,
         alert_codes: []
     }
 }
@@ -197,7 +197,7 @@ fun empty_plan: () -> QueuePlan = {
         total_score: 0,
         ready_count: 0,
         blocked_count: 0,
-        first_unowned: () Option::None,
+        first_unowned: Option::None,
         cards: [],
         alert_codes: [],
         deferred_ids: ([]) Option::Some
@@ -237,7 +237,7 @@ fun plan_queue: (
         first_unowned: first_unowned,
         cards: cards,
         alert_codes: alert_codes,
-        deferred_ids: () Option::None
+        deferred_ids: Option::None
     }
 }
 
@@ -255,7 +255,7 @@ fun main: () -> QueuePlan = {
             priority: 5,
             estimate: 13,
             blocked: true,
-            owner: () Option::None
+            owner: Option::None
         }
     ]
     val card_tasks: List<Task> = [
@@ -271,7 +271,7 @@ fun main: () -> QueuePlan = {
             priority: 6,
             estimate: 5,
             blocked: false,
-            owner: () Option::None
+            owner: Option::None
         }
     ]
     val policy = QueuePolicy {

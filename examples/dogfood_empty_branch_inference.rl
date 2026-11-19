@@ -33,7 +33,7 @@ fun resolve_reviewer: (
     fallback_owner: Int32
 ) -> Option<Int32> = {
     freeze_rollout then {
-        () Option::None
+        Option::None
     } else {
         manual_owner match {
             Some(owner) => {
@@ -43,7 +43,7 @@ fun resolve_reviewer: (
                 risk >= 75 then {
                     (fallback_owner) Option::Some
                 } else {
-                    () Option::None
+                    Option::None
                 }
             }
         }
@@ -80,7 +80,7 @@ fun deferred_codes_for: (
         risk >= 90 then {
             ([risk, 90]) Option::Some
         } else {
-            () Option::None
+            Option::None
         }
     }
 }
@@ -125,7 +125,7 @@ fun main: () -> Int32 = {
         ticket_id: 42,
         customer_tier: 4,
         failed_checks: 2,
-        manual_owner: () Option::None,
+        manual_owner: Option::None,
         freeze_rollout: false
     }
     val plan = (request, 77) build_plan

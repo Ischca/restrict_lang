@@ -126,7 +126,7 @@ fun main: () -> ReleaseDecision = {
         Signal {
             severity: 12.0,
             confidence: 0.4,
-            owner: () Option::None
+            owner: Option::None
         }
     ]
     val audit_signals: List<Signal> = [
@@ -140,7 +140,7 @@ fun main: () -> ReleaseDecision = {
         scoring_signals: scoring_signals,
         audit_signals: audit_signals,
         blocker_codes: [],
-        override_owner: () Option::None,
+        override_owner: Option::None,
         config: config
     }
 

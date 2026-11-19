@@ -54,7 +54,7 @@ fun assess_change: (change: Change) -> ReviewPlan = {
             score >= 75 then {
                 (id) Option::Some
             } else {
-                () Option::None
+                Option::None
             }
         }
     }

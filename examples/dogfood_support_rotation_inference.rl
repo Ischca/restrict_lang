@@ -89,7 +89,7 @@ fun score_rotation: () -> Int32 = {
         active_window: [3..8],
         load_limit: 75,
         fallback_owner: 31,
-        manual_owner: () Option::None
+        manual_owner: Option::None
     }
     val tickets = [
         SupportTicket {
@@ -100,7 +100,7 @@ fun score_rotation: () -> Int32 = {
         SupportTicket {
             severity: 1,
             age_hours: 3,
-            customer_tier: () Option::None
+            customer_tier: Option::None
         },
         SupportTicket {
             severity: 3,

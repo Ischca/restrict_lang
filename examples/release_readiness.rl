@@ -86,7 +86,7 @@ fun first_missing_owner: (
         Some(existing) => { (existing) Option::Some }
         None => {
             owner match {
-                Some(person) => { () Option::None }
+                Some(person) => { Option::None }
                 None => { (change_id) Option::Some }
             }
         }
@@ -125,7 +125,7 @@ fun finish_decision: (
         first_unowned
     } = state
     val blocker_codes: List<Int32> = [] |> (|empty_codes| (empty_codes, fallback_codes) choose_first)
-    val missing_owner: Option<Int32> = () Option::None |> (|empty_owner| (empty_owner, first_unowned) choose_first)
+    val missing_owner: Option<Int32> = Option::None |> (|empty_owner| (empty_owner, first_unowned) choose_first)
     val approval_threshold = customer_visible_count |> (|count| count * 15 + 80)
 
     ReleaseDecision {
@@ -147,7 +147,7 @@ fun assess_release: (
         total_risk: 0,
         uncovered_count: 0,
         customer_visible_count: 0,
-        first_unowned: () Option::None
+        first_unowned: Option::None
     }
     val final_state = (changes, initial, |state, change| (state, change) accumulate_change) fold
     val scores = scores_input |> review_scores
@@ -168,7 +168,7 @@ fun main: () -> ReleaseDecision = {
             risk: 45,
             test_coverage: 73,
             customer_visible: false,
-            owner: () Option::None
+            owner: Option::None
         }
     ]
     val scoring_changes: List<Change> = [

@@ -57,7 +57,7 @@ export fun impl_dispatch_inference_score: () -> Int32 = {
         ServiceSignal { failures: 2, latency_ms: 15, owner: (4) Option::Some }
     ], |signal| (signal, 3) risk) map
     val rollout_scores = ([
-        RolloutSignal { canary_failures: 1, exposure_percent: 20, owner: () Option::None }
+        RolloutSignal { canary_failures: 1, exposure_percent: 20, owner: Option::None }
     ], |signal| (signal, 5) risk) map
 
     val service_total = (service_scores, 0, add_int) fold

@@ -73,7 +73,7 @@ fun first_missing_owner: (
         Some(existing) => { (existing) Option::Some }
         None => {
             owner match {
-                Some(person) => { () Option::None }
+                Some(person) => { Option::None }
                 None => { (alert_id) Option::Some }
             }
         }
@@ -153,7 +153,7 @@ fun initial_state: () -> TriageState = {
         total_score: 0,
         stale_count: 0,
         page_count: 0,
-        first_unowned: () Option::None,
+        first_unowned: Option::None,
         routed_codes: []
     }
 }
@@ -219,7 +219,7 @@ fun sample_incident_report: () -> TriageReport = {
         Alert {
             id: 12,
             severity: 2,
-            owner: () Option::None,
+            owner: Option::None,
             stale: false,
             acknowledged: true
         }
@@ -228,7 +228,7 @@ fun sample_incident_report: () -> TriageReport = {
         Alert {
             id: 21,
             severity: 4,
-            owner: () Option::None,
+            owner: Option::None,
             stale: false,
             acknowledged: false
         },

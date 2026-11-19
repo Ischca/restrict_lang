@@ -42,7 +42,7 @@ export fun dogfood_option_container_lambda_score: (
     val reviewer_load: Option<Int32> = has_reviewer_load then {
         (18) Option::Some
     } else {
-        () Option::None
+        Option::None
     }
     val input = ReviewPolicyInput {
         base_risk: base_risk,

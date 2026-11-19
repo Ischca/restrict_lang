@@ -59,7 +59,7 @@ pub fun list_find: <T>(items: List<T>, pred: T -> Boolean) -> Option<T> = {
     found_idx >= 0 then {
         xs[found_idx] Option::Some
     } else {
-        () Option::None
+        Option::None
     }
 }
 

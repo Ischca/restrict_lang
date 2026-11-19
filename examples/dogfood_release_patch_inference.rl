@@ -42,7 +42,7 @@ fun hold_owner_for: (
     freeze_rollout then {
         reviewer
     } else {
-        () Option::None
+        Option::None
     }
 }
 
@@ -74,7 +74,7 @@ fun main: () -> Int32 = {
         risk_score: 0,
         required_checks: 3,
         passing_checks: 1,
-        hold_owner: () Option::None,
+        hold_owner: Option::None,
         audit_codes: [100],
         route: (0) Result::Ok
     }

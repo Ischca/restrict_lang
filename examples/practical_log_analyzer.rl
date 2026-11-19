@@ -33,11 +33,11 @@ record LogEntry {
 fun parse_level: (raw: String) -> Result<LogLevel, String> = {
     mut val clean = raw |> string_trim
     (clean == "INFO") then {
-        (() LogLevel::Info) Result::Ok
+        (LogLevel::Info) Result::Ok
     } else (clean == "WARN") then {
-        (() LogLevel::Warn) Result::Ok
+        (LogLevel::Warn) Result::Ok
     } else (clean == "ERROR") then {
-        (() LogLevel::Error) Result::Ok
+        (LogLevel::Error) Result::Ok
     } else {
         ("unknown level: " + clean) Result::Err
     }
@@ -50,10 +50,10 @@ fun extract_kv_value: (token: String, prefix: String) -> Option<String> = {
             ((key |> string_trim) == prefix) then {
                 (value |> string_trim) Option::Some
             } else {
-                () Option::None
+                Option::None
             }
         }
-        _ => { () Option::None }
+        _ => { Option::None }
     }
 }
 
@@ -102,7 +102,7 @@ fun parse_log_line: (line: String) -> Result<LogEntry, String> = {
                                         escalated: false
                                     }
                                     // Payload-free enum == and Copy semantics + consumed-val .clone update
-                                    val needs_escalation = (level == () LogLevel::Error) || ((level == () LogLevel::Warn) && (latency_ms >= 200))
+                                    val needs_escalation = (level == LogLevel::Error) || ((level == LogLevel::Warn) && (latency_ms >= 200))
                                     val final_entry = needs_escalation then {
                                         base.clone { escalated: true }
                                     } else {
@@ -183,7 +183,7 @@ export fun analyze_logs_summary: () -> Int32 = {
 }
 
 fun main: () -> () = {
-    val err_level = () LogLevel::Error
+    val err_level = LogLevel::Error
     val summary = () analyze_logs_summary
     ("level=" + (err_level display) + " summary=" + (summary display)) |> println
 }

@@ -42,7 +42,7 @@ fun remember_unowned: (
         Some(existing) => { (existing) Option::Some }
         None => {
             owner match {
-                Some(person) => { () Option::None }
+                Some(person) => { Option::None }
                 None => { (probe_id) Option::Some }
             }
         }
@@ -142,7 +142,7 @@ fun main: () -> ServiceAlert = {
         total_latency: 0,
         failed_count: 0,
         stale_count: 0,
-        first_unowned: () Option::None
+        first_unowned: Option::None
     }
     val probes: List<ServiceProbe> = [
         ServiceProbe {
@@ -157,7 +157,7 @@ fun main: () -> ServiceAlert = {
             latency_ms: 920,
             failures: 1,
             stale: true,
-            owner: () Option::None
+            owner: Option::None
         }
     ]
     val rollup = (probes, initial, |state, probe| (state, probe) add_probe) fold

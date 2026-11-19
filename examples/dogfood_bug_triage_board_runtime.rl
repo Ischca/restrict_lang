@@ -60,7 +60,7 @@ fun first_missing_owner: (
         Some(existing) => { (existing) Option::Some }
         None => {
             owner match {
-                Some(person) => { () Option::None }
+                Some(person) => { Option::None }
                 None => { (ticket_id) Option::Some }
             }
         }
@@ -122,7 +122,7 @@ fun build_board: (tickets: List<RuntimeTicket>) -> RuntimeBoardReport = {
     val initial = RuntimeBoardState {
         score_total: 0,
         page_count: 0,
-        first_unowned: () Option::None,
+        first_unowned: Option::None,
         escalation_codes: [],
         scores: []
     }
@@ -161,7 +161,7 @@ fun sample_bug_triage_board: () -> RuntimeBoardReport = {
         severity: 2,
         age_hours: 18,
         customer_impact: false,
-        owner: () Option::None,
+        owner: Option::None,
         signals: second_signals
     }
     val tickets: List<RuntimeTicket> = [

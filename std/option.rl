@@ -20,7 +20,7 @@ pub fun option_unwrap_or_else: <T>(opt: Option<T>, fallback: () -> T) -> T = {
 pub fun option_and_then: <T, U>(opt: Option<T>, f: T -> Option<U>) -> Option<U> = {
     opt match {
         Some (value) => { value |> f }
-        None => { () Option::None }
+        None => { Option::None }
     }
 }
 
@@ -34,7 +34,7 @@ pub fun option_ok_or: <T, E>(opt: Option<T>, error: E) -> Result<T, E> = {
 pub fun option_flatten: <T>(opt: Option<Option<T>>) -> Option<T> = {
     opt match {
         Some (inner) => { inner }
-        None => { () Option::None }
+        None => { Option::None }
     }
 }
 
@@ -43,9 +43,9 @@ pub fun option_zip_with: <A, B, C>(left: Option<A>, right: Option<B>, combine: (
         Some (a) => {
             right match {
                 Some (b) => { ((a, b) combine) Option::Some }
-                None => { () Option::None }
+                None => { Option::None }
             }
         }
-        None => { () Option::None }
+        None => { Option::None }
     }
 }

@@ -161,7 +161,7 @@ fun remember_missing_previous: (
         None => {
             previous match {
                 Some(value) => {
-                    () Option::None
+                    Option::None
                 }
                 None => {
                     (key) Option::Some
@@ -176,7 +176,7 @@ fun initial_state: () -> MetricRollupState = {
         total_weighted: 0,
         warning_count: 0,
         critical_count: 0,
-        first_missing_previous: () Option::None,
+        first_missing_previous: Option::None,
         warning_keys: []
     }
 }
@@ -186,7 +186,7 @@ fun blank_report: () -> MetricReport = {
         total_weighted: 0,
         warning_count: 0,
         critical_count: 0,
-        first_missing_previous: () Option::None,
+        first_missing_previous: Option::None,
         scored: [],
         warning_keys: [],
         sampled_keys: ([]) Option::Some
@@ -268,7 +268,7 @@ fun rollup_metrics: (
         first_missing_previous: first_missing_previous,
         scored: scored,
         warning_keys: warning_keys,
-        sampled_keys: () Option::None
+        sampled_keys: Option::None
     }
 }
 
@@ -283,7 +283,7 @@ fun main: () -> MetricReport = {
         MetricSample {
             key: 12,
             current: 96,
-            previous: () Option::None,
+            previous: Option::None,
             weight: 3
         }
     ]
@@ -297,7 +297,7 @@ fun main: () -> MetricReport = {
         MetricSample {
             key: 22,
             current: 41,
-            previous: () Option::None,
+            previous: Option::None,
             weight: 1
         }
     ]
@@ -306,7 +306,7 @@ fun main: () -> MetricReport = {
         critical_limit: 90,
         owner_hint: MetricSlot {
             value: 404,
-            fallback: () Option::None
+            fallback: Option::None
         }
     }
 

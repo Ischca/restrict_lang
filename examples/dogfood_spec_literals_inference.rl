@@ -108,7 +108,7 @@ fun main: () -> LiteralPlan = {
         scale: 1.5e10,
         base: 0xFF,
         samples: [1_000, 2, 3],
-        owner: () Option::None
+        owner: Option::None
     }
 
     profile |> plan_profile

@@ -71,7 +71,7 @@ fun first_missing_owner: (
         Some(existing) => { (existing) Option::Some }
         None => {
             owner match {
-                Some(person) => { () Option::None }
+                Some(person) => { Option::None }
                 None => { (severity) Option::Some }
             }
         }
@@ -109,7 +109,7 @@ fun triage_alerts: (alerts: List<Alert>) -> TriageReport = {
     val initial = TriageState {
         total_score: 0,
         stale_count: 0,
-        first_unowned: () Option::None,
+        first_unowned: Option::None,
         page_count: 0
     }
     val final_state = (alerts, initial, |state, alert| (state, alert) add_alert) fold
@@ -126,7 +126,7 @@ fun main: () -> TriageReport = {
         },
         Alert {
             severity: 2,
-            owner: () Option::None,
+            owner: Option::None,
             stale: false,
             acknowledged: true
         }

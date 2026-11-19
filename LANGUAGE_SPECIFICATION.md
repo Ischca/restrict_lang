@@ -548,6 +548,14 @@ x && y          // Logical and
 x || y          // Logical or
 ```
 
+`&&` and `||` short-circuit. `a && b` evaluates `a`; when it is false, the result
+is false and `b` is not evaluated, otherwise the value of `b` is the result.
+`a || b` evaluates `a`; when it is true, the result is true and `b` is not
+evaluated, otherwise the value of `b` is the result. Both operands must be
+`Boolean`, and the result is `Boolean`. Operands are evaluated left to right.
+For the affine rules, a binding used in the right operand counts as used even
+when the right operand is not evaluated, so the check stays conservative.
+
 ### 5.4 Conditional Expressions, Loops, and Early Return
 ```rust
 condition then {
@@ -996,7 +1004,9 @@ The rules are:
    and `array_get` check the index against the length and trap
    (`unreachable`) when it is not smaller than the length. The index is
    compared as an unsigned value, so a negative `Int32` index traps as well.
-   There is no compile-time bounds check, not even for a literal index. For
+   There is no compile-time bounds check, not even for a literal index. Guard
+   an index with a short-circuit sentinel such as `(i < len) && (xs[i] > 0)`:
+   the right operand is not evaluated when `i` is out of range. For
    `List<T>` and `Array<T, N>` there is no `Option` result: use the `StringMap`
    and `IntMap` forms when a missing entry is expected.
 3. **Maps.** `StringMap<V>` and `IntMap<V>` are records of the standard library

@@ -14108,6 +14108,36 @@ impl WasmCodeGen {
             return Ok(());
         }
 
+        // Logical operators short-circuit: the right operand is evaluated
+        // only when the left operand does not already decide the result.
+        // Branch targets are named labels, so wrapping the right operand in
+        // an `if` does not shift any `br $while_break` / `br $while_loop`.
+        if matches!(binary.op, BinaryOp::And | BinaryOp::Or) {
+            // Keep the existing operand-type validation.
+            self.infer_binary_operand_type(binary)?;
+            self.generate_expr(&binary.left)?;
+            self.output.push_str("    (if (result i32)\n");
+            if binary.op == BinaryOp::And {
+                self.output.push_str("      (then\n");
+                self.generate_expr(&binary.right)?;
+                self.output.push_str("      )\n");
+                self.output.push_str("      (else\n");
+                self.output
+                    .push_str("        i32.const 0 ;; && short-circuit\n");
+                self.output.push_str("      )\n");
+            } else {
+                self.output.push_str("      (then\n");
+                self.output
+                    .push_str("        i32.const 1 ;; || short-circuit\n");
+                self.output.push_str("      )\n");
+                self.output.push_str("      (else\n");
+                self.generate_expr(&binary.right)?;
+                self.output.push_str("      )\n");
+            }
+            self.output.push_str("    )\n");
+            return Ok(());
+        }
+
         let operand_type = self.infer_binary_operand_type(binary)?;
 
         if operand_type == WasmType::F64 && binary.op == BinaryOp::Mod {
@@ -14116,16 +14146,9 @@ impl WasmCodeGen {
         }
 
         // Generate operands with the selected numeric ABI so integer literals
-        // in Int64 expressions are emitted as i64 values. Logical operators
-        // consume Boolean/i32 subexpressions, so their operands should keep
-        // their own expression-level codegen.
-        if matches!(binary.op, BinaryOp::And | BinaryOp::Or) {
-            self.generate_expr(&binary.left)?;
-            self.generate_expr(&binary.right)?;
-        } else {
-            self.generate_expr_with_wasm_type(&binary.left, operand_type)?;
-            self.generate_expr_with_wasm_type(&binary.right, operand_type)?;
-        }
+        // in Int64 expressions are emitted as i64 values.
+        self.generate_expr_with_wasm_type(&binary.left, operand_type)?;
+        self.generate_expr_with_wasm_type(&binary.right, operand_type)?;
 
         if operand_type == WasmType::I32
             && matches!(
@@ -14180,8 +14203,9 @@ impl WasmCodeGen {
             (_, BinaryOp::Gt) => "i32.gt_s",
             (_, BinaryOp::Le) => "i32.le_s",
             (_, BinaryOp::Ge) => "i32.ge_s",
-            (_, BinaryOp::And) => "i32.and",
-            (_, BinaryOp::Or) => "i32.or",
+            (_, BinaryOp::And | BinaryOp::Or) => {
+                unreachable!("logical operators are handled before generic binary op")
+            }
         };
 
         self.output.push_str(&format!("    {}\n", op));

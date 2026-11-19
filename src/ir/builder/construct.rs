@@ -406,7 +406,12 @@ impl<'a> CheckedIrBuilder<'a> {
                 self.push_typed_exprs_from_expr(&range.end, exprs, sites, bindings)?;
             }
             ExprKind::Lambda(lambda) => {
-                self.push_typed_exprs_from_expr(&lambda.body, exprs, sites, bindings)?;
+                // A lambda without parameter annotations is checked per use
+                // site, so the checker records no facts for its source body.
+                // Walking that body would demand types for calls inside it.
+                if self.checker.checked_expr_type(&lambda.body).is_some() {
+                    self.push_typed_exprs_from_expr(&lambda.body, exprs, sites, bindings)?;
+                }
             }
             ExprKind::Return(Some(inner)) => {
                 self.push_typed_exprs_from_expr(inner, exprs, sites, bindings)?;

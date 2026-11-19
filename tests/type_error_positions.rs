@@ -526,3 +526,79 @@ fn synthesized_expressions_have_no_range_and_ranges_do_not_affect_equality() {
     assert_eq!(*parsed, synthesized);
     assert!(!format!("{parsed:?}").contains("span"));
 }
+
+// ---------------------------------------------------------------------------
+// Pipe stages
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unknown_pipe_stage_points_at_the_stage() {
+    let error = assert_points_at_marker("fun main: () -> Int32 = {\n    1 ‸|> missing_stage\n}\n");
+    assert!(
+        matches!(&error, TypeError::UndefinedFunction(name) if name == "missing_stage"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn unknown_stage_in_the_middle_of_a_pipeline_points_at_that_stage() {
+    let error = assert_points_at_marker(
+        "fun inc: (n: Int32) -> Int32 = {\n    n + 1\n}\n\nfun main: () -> Int32 = {\n    1 |> inc ‸|> missing_stage |> inc\n}\n",
+    );
+    assert!(
+        matches!(&error, TypeError::UndefinedFunction(name) if name == "missing_stage"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn unknown_stage_of_a_multi_line_pipeline_points_at_its_line() {
+    let error = assert_points_at_marker(
+        "fun inc: (n: Int32) -> Int32 = {\n    n + 1\n}\n\nfun main: () -> Int32 = {\n    1\n        |> inc\n        ‸|> missing_stage\n        |> inc\n}\n",
+    );
+    assert!(
+        matches!(&error, TypeError::UndefinedFunction(name) if name == "missing_stage"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn unknown_stage_after_an_argument_tuple_points_at_the_verb() {
+    let error =
+        assert_points_at_marker("fun main: () -> Int32 = {\n    (1, 2) |> ‸missing_stage\n}\n");
+    assert!(
+        matches!(&error, TypeError::UndefinedFunction(name) if name == "missing_stage"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn unknown_scoped_verb_clause_points_at_the_verb() {
+    let error = assert_points_at_marker(
+        "fun main: () -> Int32 = {\n    1 |> ‸missing_stage { it + 1 }\n}\n",
+    );
+    assert!(
+        matches!(&error, TypeError::UndefinedFunction(name) if name == "missing_stage"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn pipe_into_a_non_callable_variable_points_at_the_stage() {
+    let error =
+        assert_points_at_marker("fun main: () -> Int32 = {\n    val x = 5\n    1 ‸|> x\n}\n");
+    assert!(
+        matches!(&error, TypeError::NonCallableVerb { name, .. } if name == "x"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn unknown_pipe_stage_has_the_error_of_the_direct_call() {
+    let piped = locate_with(
+        "fun main: () -> Int32 = {\n    1 ‸|> missing_stage\n}\n",
+        &[],
+    );
+    let direct = locate_with("fun main: () -> Int32 = {\n    1 ‸missing_stage\n}\n", &[]);
+    assert_eq!(piped.error, direct.error);
+}

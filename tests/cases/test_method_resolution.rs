@@ -98,7 +98,7 @@ fun main: () -> Int32 = {
 
     let err = type_check(input).expect_err("impl methods should use grouped OSV dispatch");
     assert!(
-        err.contains("Type error") && err.contains("Score"),
+        err.contains("Type error") && err.contains("Function total is not defined"),
         "error should reject pipe dispatch for impl methods in v0.0.1, got: {}",
         err
     );

@@ -1971,6 +1971,11 @@ The following syntax is **NO LONGER SUPPORTED** and will cause compilation error
 
 ### 15.2 Removed Operators
 - `|>>` mutable pipe operator (removed)
+- Binding a variable with the pipe: `value |> name` never creates `name`. The
+  token after `|>` is a verb, so a `name` that is no function, callable
+  variable, or method is the error `Function name is not defined`, and a
+  variable that holds a non-callable value is a non-callable verb error (the
+  same errors as the direct call `value name`). Write `val name = value`.
 
 ### 15.3 Removed Syntax Patterns
 - `val mut x = 5` (use `mut val x = 5`)

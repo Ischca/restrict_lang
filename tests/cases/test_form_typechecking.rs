@@ -105,8 +105,10 @@ fun show_block: (item: Item) -> String = {
 }
 
 #[test]
-fn complex_receiver_probe_does_not_claim_a_new_pipe_binding() {
-    check(
+fn complex_receiver_probe_does_not_claim_an_unknown_verb() {
+    // A complex receiver with no matching selector is not a method call, and
+    // a pipe never binds a name, so the stage is an undefined function.
+    let error = check(
         r#"
 record Item { value: Int32 }
 
@@ -116,7 +118,23 @@ fun select: (choose_left: Boolean, left: Item, right: Item) -> Item = {
 }
 "#,
     )
-    .expect("a complex receiver with no matching selector should remain a pipe binding");
+    .expect_err("a complex receiver with no matching selector is not a pipe binding");
+    assert!(
+        error.contains("Function selected is not defined"),
+        "{error}"
+    );
+
+    check(
+        r#"
+record Item { value: Int32 }
+
+fun select: (choose_left: Boolean, left: Item, right: Item) -> Item = {
+    val selected = (choose_left then { left } else { right })
+    selected
+}
+"#,
+    )
+    .expect("the same value bound with val should type-check");
 }
 
 #[test]

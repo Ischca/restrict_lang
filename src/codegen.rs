@@ -21023,7 +21023,9 @@ impl WasmCodeGen {
                             sig.result.is_some()
                                 || self.current_function != Some("main".to_string())
                         } else {
-                            // Binding leaves value
+                            // Builtin verbs such as `identity` pass the value
+                            // through. An unknown verb never gets this far:
+                            // generate_pipe_expr rejects it.
                             true
                         }
                     }
@@ -22007,12 +22009,10 @@ impl WasmCodeGen {
                         self.output.push_str("    i32.const 0\n");
                     }
                 } else {
-                    // It's a new binding: expr |> name
-                    // This should have been handled by the type checker to add the local
-                    self.generate_expr(&pipe.expr)?;
-                    self.output.push_str(&format!("    local.set ${}\n", name));
-                    // And leave it on the stack as the result
-                    self.output.push_str(&format!("    local.get ${}\n", name));
+                    // `|> name` is always a verb; a pipe never binds a name.
+                    // The type checker rejects an unknown verb, so reaching
+                    // here means it and codegen disagree about the name.
+                    return Err(CodeGenError::UndefinedFunction(name.clone()));
                 }
             }
             PipeTarget::Expr(target_expr) => {

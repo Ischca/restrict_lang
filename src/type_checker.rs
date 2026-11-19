@@ -11438,10 +11438,14 @@ impl TypeChecker {
                 } else if matches!(name.as_str(), "some" | "none") {
                     Err(lowercase_option_constructor_error(name))
                 } else {
-                    // Pipe to binding: expr |> name
-                    let expr_ty = self.check_expr(&pipe.expr)?;
-                    self.bind_var(name.clone(), expr_ty.clone(), false)?;
-                    Ok(expr_ty)
+                    // `|> name` is always a verb. A name that is no function,
+                    // callable variable, or method gets the same error as the
+                    // direct OSV call `expr name`; a pipe never binds a name.
+                    let call = CallExpr {
+                        function: Box::new(Expr::new(ExprKind::Ident(name.clone()))),
+                        args: vec![pipe.expr.clone()],
+                    };
+                    self.check_call_expr_with_expected_mode(&call, expected, false)
                 }
             }
             PipeTarget::Expr(target_expr) => {
@@ -14112,12 +14116,15 @@ fun main: (item: Box<Int64>) -> Box<Int64> = {
     }
 
     #[test]
-    fn test_pipe_binding() {
+    fn test_pipe_to_unknown_name_is_not_a_binding() {
         let input = r#"
             val x = 42 |> doubled
             val y = doubled
         "#;
-        assert!(check_program_str(input).is_ok());
+        assert!(matches!(
+            check_program_str(input),
+            Err(TypeError::UndefinedFunction(name)) if name == "doubled"
+        ));
     }
 
     #[test]
@@ -14513,7 +14520,8 @@ impl TypeChecker {
                 free_vars.extend(self.collect_free_variables(&pipe_expr.expr, bound_vars));
                 match &pipe_expr.target {
                     PipeTarget::Ident(_) => {
-                        // Target identifier is a binding, not a use
+                        // The verb name resolves to a function or method, not
+                        // to a name the pipe introduces.
                     }
                     PipeTarget::Expr(target_expr) => {
                         free_vars.extend(self.collect_free_variables(target_expr, bound_vars));

@@ -219,7 +219,7 @@ implemented and passes the v0.1.0 Component ABI gate.
 ```
 { }     // Block/Record delimiters
 ( )     // Expression/Parameter grouping
-[ ]     // List/Array literals
+[ ]     // List/Array literals; index access `container[index]` (Section 5.13)
 , ;     // Separators
 : .     // Type annotation, field access
 ::      // Type/variant namespace separator
@@ -266,6 +266,10 @@ and anonymous scopes:
 - **`??` continues like `|>`**: The fallback operator (Section 5.12) is a
   pipe-level stage, so `??` may begin a line and continue the expression on the
   previous line, in the middle of a pipeline.
+- **A `[` with no space before it is an index**: `xs[0]` is index access
+  (Section 5.13), while `xs [0]` is the value `xs` followed by the list literal
+  `[0]`. A line break or comment before the `[` also separates it from the
+  value.
 
 ```rust
 // Multi-line statements do not need semicolons
@@ -929,6 +933,85 @@ typing or code generation rule. Type errors for `??` name the operator: a left
 side that is not an `Option`, or a fallback whose type differs from the payload
 type. A missing right side (`value ??` followed by nothing usable) is a syntax
 error.
+
+### 5.13 Index Access
+
+`container[index]` reads one element of a container. It is sugar for a call of
+the get function of the container's type; its meaning is exactly that of the
+call:
+
+| Container type | Expands to | Result type |
+|---|---|---|
+| `List<T>` | `(container, index) list_get` | `T` |
+| `Array<T, N>` | `(container, index) array_get` | `T` |
+| `StringMap<V>` | `(container, key) smap_get` | `Option<V>` |
+| `IntMap<V>` | `(container, key) imap_get` | `Option<V>` |
+
+```rust
+mut val xs = [10, 20, 30]
+val first = xs[0]                       // (xs, 0) list_get
+val sum = xs[0] + xs[2]
+val cell = grid[row][col]               // chains with other indexes
+val width = shape.sides[0]              // and with `.field`
+val name = people[i].name
+val head = [1, 2, 3][0]                 // any expression may precede `[`
+val port = ports[i + 1]                 // any expression may be inside `[ ]`
+
+import std.map.{smap_get}
+val auth = counts["auth"] ?? 0          // (counts, "auth") smap_get ?? 0
+```
+
+The rules are:
+
+1. **Same consumption as the call.** `container[index]` consumes its container
+   and its index exactly like the corresponding function call. An immutable
+   `val` container is consumed by one index: after `val xs = [1, 2, 3]`, the
+   expression `xs[0] + xs[1]` is an affine violation (the second use of `xs`).
+   A `mut val` container can be indexed repeatedly, under the current rules
+   for mutable bindings. The element type makes no difference.
+2. **Out of bounds.** Index access behaves like the get function. `list_get`
+   and `array_get` check the index against the length and trap
+   (`unreachable`) when it is not smaller than the length. The index is
+   compared as an unsigned value, so a negative `Int32` index traps as well.
+   There is no compile-time bounds check, not even for a literal index. For
+   `List<T>` and `Array<T, N>` there is no `Option` result: use the `StringMap`
+   and `IntMap` forms when a missing entry is expected.
+3. **Maps.** `StringMap<V>` and `IntMap<V>` are records of the standard library
+   module `std.map`, so `m[k]` is a call of `smap_get` or `imap_get`, and that
+   function must be in scope, for example through `import std.map.{smap_get}`
+   or `import std.map.*`. The compiler never imports it by itself. When the
+   function is not in scope, the type error says so and shows the import. The
+   type is recognized by the record name `StringMap` or `IntMap`. The result
+   is an `Option<V>`; take the value with `??` or `match`.
+4. **Index type.** The index of a `List<T>`, `Array<T, N>`, or `IntMap<V>` is an
+   `Int32`; the key of a `StringMap<V>` is a `String`. A different type is a
+   type error that names the container, the expected index type, and the found
+   type: ``the index of `List<Int32>` must be `Int32`, found `String` ``.
+5. **Other types.** Index access on any other type, such as `String`, is a type
+   error that lists the types it works on (`List<T>`, `Array<T, N>`,
+   `StringMap<V>`, `IntMap<V>`). For a `String`, the error points to
+   `string_byte_at`. The type of the container must be known where it is
+   indexed; the compiler never picks a get function by default, so a value
+   whose type is still undetermined, such as the parameter of a lambda that has
+   no type context, is an error that asks for an annotation.
+6. **Syntax.** A `[` is an index only when it directly follows the previous
+   expression with no space, line break, or comment in between. `xs[0]` is an
+   index; `xs [0]` keeps its current reading as `xs` followed by the list
+   literal `[0]`. Index access is a postfix operation at the level of `.field`
+   (Section 13, level 1), so it chains with `.field`, `.clone`, and further
+   indexes: `grid[i][j]`, `rec.items[0]`, `xs[i].name`, `[1, 2, 3][0]`. The
+   text between `[` and `]` is any expression, and the closing `]` is
+   required. The formatter keeps the space before `[` exactly as written.
+7. **Not an assignment target.** `xs[i] = value` is not part of the language;
+   use `array_set`. Index assignment is future work.
+8. **Existing functions stay.** `list_get`, `array_get`, `smap_get`, and
+   `imap_get` remain available and are not deprecated.
+
+The compiler expands the syntax in the parser to a call of a reserved callee
+that no program can write, and the type checker and code generator replace the
+callee with the get function of the container type before treating the node as
+an ordinary call. Errors for index access name the index and the container;
+the reserved callee never appears in a message.
 
 ## 6. Patterns (for match expressions)
 
@@ -1653,8 +1736,9 @@ integration rather than implied core-language semantics.
 
 ## 13. Operator Precedence (Highest to Lowest)
 
-1. Field access, qualified variant names, grouped direct OSV calls, and scoped
-   verb clauses: `.field`, `.clone`, `Type::Variant`, `freeze`, `(value) f`,
+1. Field access, index access, qualified variant names, grouped direct OSV
+   calls, and scoped verb clauses: `.field`, `container[index]` (the `[` follows
+   the value with no space), `.clone`, `Type::Variant`, `freeze`, `(value) f`,
    `() f`, `values map { ... }`
 2. Unary: `!`, `-`
 3. Multiplicative: `*`, `/`, `%`
@@ -1690,8 +1774,8 @@ An anonymous scope also receives the complete expression to its left, so
 ## 14. Standard Library Types, Builtins, and Modules
 
 ### 14.1 Collections
-- `List<T>` - Dynamic list
-- `Array<T, N>` - Fixed-size array (`array_get`, `array_set`, `array_length`)
+- `List<T>` - Dynamic list (`list_get`; `xs[i]` is sugar for `(xs, i) list_get`, Section 5.13)
+- `Array<T, N>` - Fixed-size array (`array_get`, `array_set`, `array_length`; `xs[i]` is sugar for `(xs, i) array_get`, Section 5.13)
 - `Range<Int32>` - Range type from `[start..end]` with `Int32` endpoints (`map`, `filter`, `fold`, `range_start`, `range_end`, `range_to_list`)
 
 ### 14.2 Error Handling
@@ -1784,7 +1868,7 @@ Programs may import bundled pure-Restrict modules via `import std.<module>.*`,
 - `std.option`: `option_or`, `option_unwrap_or_else`, `option_and_then`, `option_ok_or`, `option_flatten`, `option_zip_with`
 - `std.result`: `result_is_ok`, `result_is_err`, `result_unwrap_or`, `result_unwrap_or_else`, `result_map`, `result_map_err`, `result_and_then`, `result_ok`, `result_err`
 - `std.list`: `IndexedInt`, `list_any`, `list_all`, `list_find`, `list_take`, `list_drop`, `list_range`, `list_sum`, `list_sum_i64`, `list_sum_f`, `list_product`, `list_enumerate_from`, `list_zip_with`
-- `std.map`: `StringMap<V>` (`smap_empty`, `smap_put`, `smap_get`, `smap_contains`, `smap_remove`, `smap_keys`, `smap_values`, `smap_len`) and `IntMap<V>` (`imap_*`)
+- `std.map`: `StringMap<V>` (`smap_empty`, `smap_put`, `smap_get`, `smap_contains`, `smap_remove`, `smap_keys`, `smap_values`, `smap_len`) and `IntMap<V>` (`imap_*`). `m[key]` is sugar for `(m, key) smap_get` / `(m, key) imap_get` and requires that get function to be imported (Section 5.13)
 - `std.string`: `string_is_empty`, `string_non_empty`, `string_repeat`, `string_join_simple`, `string_lines`, `string_words`, `string_replace`, `string_pad_left`, `string_pad_right`, `string_to_upper_ascii`, `string_to_lower_ascii`
 - `std.io`: `format_kv`, `println_kv`, `eprintln_labeled`
 - `std.lib`: `std_version`

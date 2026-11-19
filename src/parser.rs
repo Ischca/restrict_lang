@@ -73,6 +73,9 @@ const ANONYMOUS_SCOPE_ARITY_ERROR: &str =
 const ARGUMENT_TUPLE_SCOPE_ERROR: &str =
     "an argument tuple such as `(a, b)` is not a value and cannot open an anonymous scope; pipe it to a verb such as `(a, b) |> add` or `(values, 0) |> fold { |sum, value| ... }`";
 
+const INDEX_SYNTAX_ERROR: &str =
+    "a `[` that directly follows a value starts an index and needs an expression and a closing `]`, as in `xs[0]`; write a space before `[` to start a separate list literal";
+
 const FALLBACK_MISSING_RHS_ERROR: &str =
     "`??` needs a fallback value on its right, such as `value ?? 0`; write a pipe in the fallback with parentheses as `value ?? (key |> load)`, or leave the scope with `return`, `break`, or `continue`";
 
@@ -1877,6 +1880,15 @@ fn postfix_expr(input: &str) -> ParseResult<'_, Expr> {
 
     // Handle postfix operations
     loop {
+        // `container[index]`: the `[` must follow the value with no space, so
+        // `xs [0]` keeps its meaning of a value followed by a list literal.
+        if input.starts_with('[') {
+            let (after_index, index) = index_suffix(input)?;
+            expr = index_get_call(expr, index);
+            input = after_index;
+            continue;
+        }
+
         // Handle field access and other postfix operations
         let (new_input, op) = opt(alt((
             value(PostfixOp::Dot, expect_token(Token::Dot)),
@@ -1928,6 +1940,37 @@ fn postfix_expr(input: &str) -> ParseResult<'_, Expr> {
     }
 
     Ok((input, expr))
+}
+
+/// Parse `[index]` after a value. `input` starts at the `[`.
+///
+/// Once the `[` is seen directly after a value it can only be an index, so a
+/// missing expression or closing bracket is a committed failure.
+fn index_suffix(input: &str) -> ParseResult<'_, Expr> {
+    let (after_open, ()) = expect_token(Token::LBracket)(input)?;
+    let (after_index, index) = match expression(after_open) {
+        Ok(parsed) => parsed,
+        Err(nom::Err::Error(_)) => return user_syntax_failure(INDEX_SYNTAX_ERROR),
+        Err(err) => return Err(err),
+    };
+    match expect_token(Token::RBracket)(after_index) {
+        Ok((rest, ())) => Ok((rest, index)),
+        Err(nom::Err::Error(_)) => user_syntax_failure(INDEX_SYNTAX_ERROR),
+        Err(err) => Err(err),
+    }
+}
+
+/// Expand `container[index]` to a call of the reserved index callee.
+///
+/// The callee name cannot be written in source (see [`INDEX_GET_CALLEE`]); the
+/// type checker and code generator replace it with the get function of the
+/// container type, so affine use, evaluation order, and capture analysis are
+/// those of an ordinary call.
+fn index_get_call(container: Expr, index: Expr) -> Expr {
+    Expr::new(ExprKind::Call(CallExpr {
+        function: Box::new(Expr::new(ExprKind::Ident(INDEX_GET_CALLEE.to_string()))),
+        args: vec![Box::new(container), Box::new(index)],
+    }))
 }
 
 #[derive(Clone, Copy)]
@@ -3394,6 +3437,107 @@ mod tests {
             assert!(wl.constraints.is_empty());
         } else {
             panic!("Expected WithLifetime expression");
+        }
+    }
+
+    /// Shape of `source` where the written get function `getter` stands for the
+    /// reserved index callee, which no source program can spell.
+    fn explicit_index_shape(source: &str, getter: &str) -> String {
+        shape(&parse_complete_expression(source))
+            .replace(&format!("\"{getter}\""), &format!("\"{INDEX_GET_CALLEE}\""))
+    }
+
+    fn assert_index_shape(index_source: &str, explicit_source: &str) {
+        assert_eq!(
+            shape(&parse_complete_expression(index_source)),
+            explicit_index_shape(explicit_source, "list_get"),
+            "`{index_source}` should parse like `{explicit_source}`"
+        );
+    }
+
+    #[test]
+    fn test_index_expands_to_a_call_of_the_index_callee() {
+        let expr = parse_complete_expression("xs[0]");
+        let ExprKind::Call(call) = &expr.kind else {
+            panic!("`xs[0]` must expand to a call");
+        };
+        assert!(matches!(&call.function.kind, ExprKind::Ident(name) if name == INDEX_GET_CALLEE));
+        assert_eq!(call.args.len(), 2);
+        assert!(matches!(&call.args[0].kind, ExprKind::Ident(name) if name == "xs"));
+        assert!(matches!(call.args[1].kind, ExprKind::IntLit(0)));
+        assert_index_shape("xs[0]", "(xs, 0) list_get");
+    }
+
+    #[test]
+    fn test_index_chains_with_fields_and_other_indexes() {
+        assert_index_shape("grid[i][j]", "((grid, i) list_get, j) list_get");
+        assert_index_shape("rec.items[0]", "(rec.items, 0) list_get");
+        assert_index_shape("xs[i].name", "((xs, i) list_get).name");
+        assert_index_shape("xs[i].items[j]", "(((xs, i) list_get).items, j) list_get");
+    }
+
+    #[test]
+    fn test_index_on_a_list_literal() {
+        assert_index_shape("[1, 2, 3][0]", "([1, 2, 3], 0) list_get");
+    }
+
+    #[test]
+    fn test_index_accepts_any_expression() {
+        assert_index_shape("xs[i + 1]", "(xs, i + 1) list_get");
+        assert_index_shape("xs[ys[0]]", "(xs, (ys, 0) list_get) list_get");
+        assert_index_shape("xs[ i ]", "(xs, i) list_get");
+        assert_index_shape("xs[(a, b) add]", "(xs, (a, b) add) list_get");
+    }
+
+    #[test]
+    fn test_index_is_an_object_of_direct_osv() {
+        assert_index_shape("xs[0] f", "((xs, 0) list_get) f");
+        assert_index_shape("xs[0] |> f", "((xs, 0) list_get) |> f");
+    }
+
+    #[test]
+    fn test_index_inside_an_argument_tuple_and_operators() {
+        assert_index_shape("(xs[0], 1) add", "(((xs, 0) list_get), 1) add");
+        assert_index_shape("xs[0] + xs[1]", "((xs, 0) list_get) + ((xs, 1) list_get)");
+    }
+
+    #[test]
+    fn test_index_takes_a_fallback() {
+        assert_eq!(
+            shape(&parse_complete_expression("xs[0] ?? 1")),
+            shape(&parse_complete_expression(&fallback_match_text(
+                "xs[0]", "1"
+            )))
+        );
+        let expr = parse_complete_expression("m[\"k\"] ?? 0");
+        let ExprKind::Match(expansion) = expr.kind else {
+            panic!("`??` must expand to a match");
+        };
+        assert!(matches!(
+            &expansion.expr.kind,
+            ExprKind::Call(call)
+                if matches!(&call.function.kind, ExprKind::Ident(name) if name == INDEX_GET_CALLEE)
+        ));
+    }
+
+    #[test]
+    fn test_index_requires_no_space_before_the_bracket() {
+        // `xs [0]` is not an index: the expression ends before the list.
+        let (remaining, expr) = expression("xs [0]").unwrap();
+        assert!(matches!(&expr.kind, ExprKind::Call(_)) || remaining.trim_start().starts_with('['));
+        let contains_index = format!("{expr:?}").contains(INDEX_GET_CALLEE);
+        assert!(!contains_index, "`xs [0]` must not parse as an index");
+    }
+
+    #[test]
+    fn test_index_without_a_closing_bracket_is_a_syntax_error() {
+        for source in ["xs[0", "xs[", "xs[]", "xs[0 + ]"] {
+            match expression(source) {
+                Err(nom::Err::Failure(err)) => {
+                    assert_eq!(err.input, INDEX_SYNTAX_ERROR, "`{source}`");
+                }
+                other => panic!("`{source}` should be a committed index failure, got {other:?}"),
+            }
         }
     }
 }

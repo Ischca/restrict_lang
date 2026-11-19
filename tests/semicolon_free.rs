@@ -516,3 +516,296 @@ export fun main: () -> Int32 = {
 "#;
     assert_eq!(call_export_i32(source, "main"), 12);
 }
+
+#[test]
+fn index_access_reads_list_elements_of_every_scalar_and_string_type_in_wasm() {
+    let source = r#"
+export fun run_int32: () -> Int32 = {
+    mut val xs = [10, 20, 30]
+    xs[0] + xs[2]
+}
+
+export fun run_int64: () -> Int64 = {
+    val xs: List<Int64> = [10000000000, 20000000000]
+    xs[1]
+}
+
+export fun run_float64: () -> Float64 = {
+    val xs = [1.5, 2.5, 3.5]
+    xs[2]
+}
+
+export fun run_string: () -> Int32 = {
+    val words = ["a", "bcd", "ef"]
+    words[1] string_length
+}
+"#;
+    assert_eq!(call_export_i32(source, "run_int32"), 40);
+    assert_eq!(call_export::<i64>(source, "run_int64"), 20_000_000_000);
+    assert_eq!(call_export::<f64>(source, "run_float64"), 3.5);
+    assert_eq!(call_export_i32(source, "run_string"), 3);
+}
+
+#[test]
+fn index_access_reads_array_elements_of_every_scalar_and_string_type_in_wasm() {
+    let source = r#"
+export fun run_int32: () -> Int32 = {
+    with Arena {
+        val xs: Array<Int32, 3> = [10, 20, 30]
+        xs[1]
+    }
+}
+
+export fun run_int64: () -> Int64 = {
+    with Arena {
+        val xs: Array<Int64, 2> = [10000000000, 20000000000]
+        xs[0]
+    }
+}
+
+export fun run_float64: () -> Float64 = {
+    with Arena {
+        val xs: Array<Float64, 2> = [1.5, 2.5]
+        xs[1]
+    }
+}
+
+export fun run_string: () -> Int32 = {
+    with Arena {
+        val words: Array<String, 2> = ["ab", "cde"]
+        words[1] string_length
+    }
+}
+"#;
+    assert_eq!(call_export_i32(source, "run_int32"), 20);
+    assert_eq!(call_export::<i64>(source, "run_int64"), 10_000_000_000);
+    assert_eq!(call_export::<f64>(source, "run_float64"), 2.5);
+    assert_eq!(call_export_i32(source, "run_string"), 3);
+}
+
+#[test]
+fn index_access_matches_the_explicit_get_function_in_wasm() {
+    let source = r#"
+export fun run_explicit: () -> Int32 = {
+    mut val xs = [3, 5, 7]
+    ((xs, 0) list_get) + ((xs, 2) list_get)
+}
+
+export fun run_index: () -> Int32 = {
+    mut val xs = [3, 5, 7]
+    xs[0] + xs[2]
+}
+"#;
+    assert_eq!(
+        call_export_i32(source, "run_index"),
+        call_export_i32(source, "run_explicit")
+    );
+}
+
+#[test]
+fn index_access_on_a_mutable_list_can_be_read_repeatedly_in_wasm() {
+    let source = r#"
+export fun run_repeat: () -> Int32 = {
+    mut val xs = [1, 2, 3, 4]
+    xs[0] + xs[1] + xs[2] + xs[3] + xs[3]
+}
+
+export fun run_loop: () -> Int32 = {
+    mut val xs = [1, 2, 3, 4, 5]
+    val len = xs list_length
+    mut val i = 0
+    mut val sum = 0
+    i < len while {
+        sum = sum + xs[i]
+        i = i + 1
+    }
+    sum
+}
+"#;
+    assert_eq!(call_export_i32(source, "run_repeat"), 14);
+    assert_eq!(call_export_i32(source, "run_loop"), 15);
+}
+
+#[test]
+fn index_access_chains_through_nested_lists_and_records_in_wasm() {
+    let source = r#"
+record Holder {
+    items: List<Int32>,
+    id: Int32
+}
+
+record Named {
+    name: String,
+    weight: Int32
+}
+
+export fun run_grid: () -> Int32 = {
+    val grid = [[1, 2, 3], [4, 5, 6]]
+    mut val rows = grid
+    val i = 1
+    val j = 2
+    rows[i][j] + rows[0][0]
+}
+
+export fun run_field_items: () -> Int32 = {
+    val holder = Holder { items: [7, 8, 9], id: 1 }
+    holder.items[2]
+}
+
+export fun run_element_field: () -> Int32 = {
+    val people = [Named { name: "ann", weight: 4 }, Named { name: "bo", weight: 9 }]
+    people[1].weight
+}
+
+export fun run_literal: () -> Int32 = {
+    [1, 2, 3][1]
+}
+
+export fun run_index_in_index: () -> Int32 = {
+    mut val order = [2, 0, 1]
+    mut val values = [10, 20, 30]
+    values[order[0]] + values[order[1]]
+}
+"#;
+    assert_eq!(call_export_i32(source, "run_grid"), 7);
+    assert_eq!(call_export_i32(source, "run_field_items"), 9);
+    assert_eq!(call_export_i32(source, "run_element_field"), 9);
+    assert_eq!(call_export_i32(source, "run_literal"), 2);
+    assert_eq!(call_export_i32(source, "run_index_in_index"), 40);
+}
+
+#[test]
+fn index_access_is_an_object_of_osv_and_pipes_in_wasm() {
+    let source = r#"
+fun double: (n: Int32) -> Int32 = {
+    n * 2
+}
+
+fun add: (a: Int32, b: Int32) -> Int32 = {
+    a + b
+}
+
+export fun run_osv: () -> Int32 = {
+    val xs = [4, 5]
+    xs[1] double
+}
+
+export fun run_pipe: () -> Int32 = {
+    val xs = [4, 5]
+    xs[0] |> double
+}
+
+export fun run_tuple: () -> Int32 = {
+    mut val xs = [4, 5]
+    (xs[0], xs[1]) add
+}
+"#;
+    assert_eq!(call_export_i32(source, "run_osv"), 10);
+    assert_eq!(call_export_i32(source, "run_pipe"), 8);
+    assert_eq!(call_export_i32(source, "run_tuple"), 9);
+}
+
+#[test]
+fn index_access_works_in_generic_functions_and_control_flow_in_wasm() {
+    let source = r#"
+record Cell {
+    value: Int32
+}
+
+fun first_of: <T>(xs: List<T>) -> T = {
+    xs[0]
+}
+
+fun sum_to: (xs: List<Int32>, n: Int32) -> Int32 = {
+    mut val items = xs
+    mut val i = 0
+    mut val total = 0
+    (i < n) && (items[i] >= 0) while {
+        total = total + items[i]
+        i = i + 1
+    }
+    total
+}
+
+export fun run_generic_int: () -> Int32 = {
+    [41, 2] first_of
+}
+
+export fun run_generic_float: () -> Float64 = {
+    [1.25, 2.5] first_of
+}
+
+export fun run_loop_condition: () -> Int32 = {
+    ([1, 2, 3, -1, 9], 5) sum_to
+}
+
+export fun run_condition_and_match: () -> Int32 = {
+    mut val flags = [true, false]
+    mut val numbers = [3, 4]
+    val picked = flags[0] then { numbers[1] } else { numbers[0] }
+    flags[1] then { 0 } else { picked }
+}
+
+export fun run_record_field: () -> Int32 = {
+    mut val numbers = [5, 6]
+    val cell = Cell { value: numbers[1] }
+    cell.value
+}
+
+export fun run_option_elements: () -> Int32 = {
+    val options = [1 Option::Some, () Option::None]
+    mut val items = options
+    (items[0] ?? 0) + (items[1] ?? 10)
+}
+"#;
+    assert_eq!(call_export_i32(source, "run_generic_int"), 41);
+    assert_eq!(call_export::<f64>(source, "run_generic_float"), 1.25);
+    assert_eq!(call_export_i32(source, "run_loop_condition"), 6);
+    assert_eq!(call_export_i32(source, "run_condition_and_match"), 4);
+    assert_eq!(call_export_i32(source, "run_record_field"), 6);
+    assert_eq!(call_export_i32(source, "run_option_elements"), 11);
+}
+
+#[test]
+fn index_access_reads_array_fields_destructured_inside_an_arena_in_wasm() {
+    // Locals bound by a record pattern inside `with Arena` must keep their
+    // source types, or the index could not select `array_get`.
+    let source = r#"
+record Window {
+    ids: Array<Int32, 3>,
+    weights: Array<Float64, 2>,
+    fallback: Array<Option<Int32>, 2>
+}
+
+export fun run_ids: () -> Int32 = {
+    with Arena {
+        val window = Window {
+            ids: [1, 2, 3],
+            weights: [0.5, 1.5],
+            fallback: [() Option::None, 4 Option::Some]
+        }
+        val Window { ids, fallback, ..._ } = window
+        val middle = ids[1]
+        val reviewer = fallback[1]
+        reviewer match {
+            Some(value) => { middle + value }
+            None => { middle }
+        }
+    }
+}
+
+export fun run_weights: () -> Float64 = {
+    with Arena {
+        val window = Window {
+            ids: [1, 2, 3],
+            weights: [0.5, 1.5],
+            fallback: [() Option::None, 4 Option::Some]
+        }
+        val Window { weights, ..._ } = window
+        weights[1]
+    }
+}
+"#;
+    assert_eq!(call_export_i32(source, "run_ids"), 6);
+    assert_eq!(call_export::<f64>(source, "run_weights"), 1.5);
+}

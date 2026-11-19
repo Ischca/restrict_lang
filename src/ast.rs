@@ -380,6 +380,144 @@ pub struct BindDecl {
     pub value: Box<Expr>,
 }
 
+/// Callee name of the call a `container[index]` expression expands to.
+///
+/// `$` is not an identifier character, so no source program can write this
+/// name. The parser expands `c[k]` to `Call(Ident(INDEX_GET_CALLEE), [c, k])`,
+/// and the type checker and code generator replace the callee with the get
+/// function of the container type (see [`IndexContainer`]) before treating the
+/// node as an ordinary call.
+pub const INDEX_GET_CALLEE: &str = "index$get";
+
+/// Marker that follows [`INDEX_GET_CALLEE`] for the `StringMap` get function.
+const INDEX_SMAP_MARKER: &str = "$smap=";
+/// Marker that follows [`INDEX_GET_CALLEE`] for the `IntMap` get function.
+const INDEX_IMAP_MARKER: &str = "$imap=";
+
+/// Get functions of the maps, as they are named where an index access sits.
+///
+/// Module resolution renames imported declarations. An index access spells no
+/// function, so the module renamer records here which functions `smap_get` and
+/// `imap_get` denote in the module that contains the access; `None` means the
+/// module has no such function in scope.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IndexMapGetters {
+    pub smap_get: Option<String>,
+    pub imap_get: Option<String>,
+}
+
+/// Whether `name` is the reserved callee of an index access, with or without
+/// the map get functions recorded by module resolution.
+pub fn is_index_callee(name: &str) -> bool {
+    name == INDEX_GET_CALLEE
+        || name
+            .strip_prefix(INDEX_GET_CALLEE)
+            .is_some_and(|rest| rest.starts_with(INDEX_SMAP_MARKER))
+}
+
+/// The reserved callee that records the map get functions of a module.
+pub fn index_callee_with_map_getters(getters: &IndexMapGetters) -> String {
+    format!(
+        "{INDEX_GET_CALLEE}{INDEX_SMAP_MARKER}{}{INDEX_IMAP_MARKER}{}",
+        getters.smap_get.as_deref().unwrap_or(""),
+        getters.imap_get.as_deref().unwrap_or("")
+    )
+}
+
+/// Map get functions recorded in an index callee, or `None` for the plain
+/// callee written by the parser (where the plain names `smap_get` and
+/// `imap_get` apply).
+pub fn index_callee_map_getters(name: &str) -> Option<IndexMapGetters> {
+    let rest = name
+        .strip_prefix(INDEX_GET_CALLEE)?
+        .strip_prefix(INDEX_SMAP_MARKER)?;
+    let (smap, imap) = rest.split_once(INDEX_IMAP_MARKER)?;
+    let non_empty = |text: &str| (!text.is_empty()).then(|| text.to_string());
+    Some(IndexMapGetters {
+        smap_get: non_empty(smap),
+        imap_get: non_empty(imap),
+    })
+}
+
+/// Container types that support `container[index]`.
+///
+/// This is the single resolution table shared by the type checker and the
+/// code generator: the same container always selects the same get function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexContainer {
+    List,
+    Array,
+    StringMap,
+    IntMap,
+}
+
+impl IndexContainer {
+    /// Types written in diagnostics that list what can be indexed.
+    pub const SUPPORTED: &'static str = "`List<T>`, `Array<T, N>`, `StringMap<V>`, `IntMap<V>`";
+
+    /// Select the container from the head name of its type.
+    ///
+    /// The maps are `std.map` records, recognized by their name: `StringMap`
+    /// and `IntMap` as written, or as module resolution renames the records of
+    /// `std.map` when the importing module does not use their plain names.
+    pub fn from_type_name(name: &str) -> Option<Self> {
+        match name {
+            "List" => Some(Self::List),
+            "Array" => Some(Self::Array),
+            "StringMap" => Some(Self::StringMap),
+            "IntMap" => Some(Self::IntMap),
+            _ if name
+                == crate::module::mangle_module_name(
+                    &["std".into(), "map".into()],
+                    "StringMap",
+                ) =>
+            {
+                Some(Self::StringMap)
+            }
+            _ if name
+                == crate::module::mangle_module_name(&["std".into(), "map".into()], "IntMap") =>
+            {
+                Some(Self::IntMap)
+            }
+            _ => None,
+        }
+    }
+
+    /// The get function for this container where `getters` describe the module
+    /// of the access (`None`: the plain names apply). `None` is returned when
+    /// a map get function is not in scope.
+    pub fn getter_in_scope(self, getters: Option<&IndexMapGetters>) -> Option<String> {
+        match (self, getters) {
+            (Self::StringMap, Some(getters)) => getters.smap_get.clone(),
+            (Self::IntMap, Some(getters)) => getters.imap_get.clone(),
+            _ => Some(self.getter().to_string()),
+        }
+    }
+
+    /// The get function that `container[index]` expands to.
+    pub fn getter(self) -> &'static str {
+        match self {
+            Self::List => "list_get",
+            Self::Array => "array_get",
+            Self::StringMap => "smap_get",
+            Self::IntMap => "imap_get",
+        }
+    }
+
+    /// Name of the type the index must have.
+    pub fn index_type_name(self) -> &'static str {
+        match self {
+            Self::StringMap => "String",
+            Self::List | Self::Array | Self::IntMap => "Int32",
+        }
+    }
+
+    /// Whether the get function lives in `std.map` and must be imported.
+    pub fn getter_is_in_std_map(self) -> bool {
+        matches!(self, Self::StringMap | Self::IntMap)
+    }
+}
+
 /// Stable identity of an expression node within one `Program`.
 ///
 /// Ids are assigned as a dense pre-order numbering over the program
@@ -1440,5 +1578,60 @@ fun main: () -> Int32 = {
         let count = assign_node_ids(&mut program);
         assert_eq!(count as usize, before.len());
         assert_eq!(before, collect_node_ids(&program));
+    }
+
+    #[test]
+    fn index_callee_round_trips_the_map_getters_of_a_module() {
+        assert!(is_index_callee(INDEX_GET_CALLEE));
+        assert_eq!(index_callee_map_getters(INDEX_GET_CALLEE), None);
+        assert!(!is_index_callee("index"));
+        assert!(!is_index_callee("index$getter"));
+
+        let getters = IndexMapGetters {
+            smap_get: Some("__rl$mod_3_std_3_map_8_smap_get".to_string()),
+            imap_get: None,
+        };
+        let callee = index_callee_with_map_getters(&getters);
+        assert!(is_index_callee(&callee));
+        assert_eq!(index_callee_map_getters(&callee), Some(getters.clone()));
+
+        assert_eq!(
+            IndexContainer::StringMap.getter_in_scope(Some(&getters)),
+            Some("__rl$mod_3_std_3_map_8_smap_get".to_string())
+        );
+        assert_eq!(IndexContainer::IntMap.getter_in_scope(Some(&getters)), None);
+        assert_eq!(
+            IndexContainer::IntMap.getter_in_scope(None),
+            Some("imap_get".to_string())
+        );
+        assert_eq!(
+            IndexContainer::List.getter_in_scope(Some(&getters)),
+            Some("list_get".to_string())
+        );
+    }
+
+    #[test]
+    fn index_containers_are_selected_by_type_name_including_renamed_maps() {
+        assert_eq!(
+            IndexContainer::from_type_name("List"),
+            Some(IndexContainer::List)
+        );
+        assert_eq!(
+            IndexContainer::from_type_name("Array"),
+            Some(IndexContainer::Array)
+        );
+        assert_eq!(
+            IndexContainer::from_type_name("StringMap"),
+            Some(IndexContainer::StringMap)
+        );
+        assert_eq!(
+            IndexContainer::from_type_name("__rl$mod_3_std_3_map_6_IntMap"),
+            Some(IndexContainer::IntMap)
+        );
+        assert_eq!(IndexContainer::from_type_name("String"), None);
+        assert_eq!(
+            IndexContainer::from_type_name("__rl$mod_1_a_9_StringMap"),
+            None
+        );
     }
 }

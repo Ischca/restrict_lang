@@ -277,6 +277,23 @@ fn should_insert_space(
         );
     }
 
+    // `container[index]`: the parser reads a `[` as an index only when it
+    // follows a value with no space, so keep exactly the adjacency the source
+    // has. `xs[0]` stays an index and `xs [0]` keeps its space.
+    if matches!(curr, Token::LBracket)
+        && prev_idx + 1 == curr_idx
+        && ends_a_value(prev)
+        && matches!(
+            &items[prev_idx],
+            Item::Token {
+                attached_next: true,
+                ..
+            }
+        )
+    {
+        return false;
+    }
+
     // No space before `,`, `;`, `:`, `)`, `]`.
     if matches!(
         curr,
@@ -334,6 +351,24 @@ fn should_insert_space(
     let _ = delim_stack;
 
     true
+}
+
+/// Tokens that can end a value, after which an adjacent `[` is an index.
+fn ends_a_value(token: &Token) -> bool {
+    matches!(
+        token,
+        Token::Ident(_)
+            | Token::IntLit(_)
+            | Token::FloatLit(_)
+            | Token::StringLit(_)
+            | Token::CharLit(_)
+            | Token::True
+            | Token::False
+            | Token::Freeze
+            | Token::RParen
+            | Token::RBracket
+            | Token::RBrace
+    )
 }
 
 fn is_unary_minus_at(items: &[Item<'_>], minus_idx: usize) -> bool {
@@ -790,5 +825,58 @@ fun pipeline: (x: Int32) -> Int32 = {
         let first = format_source(input).unwrap();
         assert_eq!(first, expected);
         assert_eq!(format_source(&first).unwrap(), first);
+    }
+
+    #[test]
+    fn keeps_index_brackets_attached_and_spaced_brackets_spaced() {
+        let input = r#"fun demo:(xs:List<Int32>)->Int32={
+val a=xs[0]
+val b=xs[ 1 ]
+val c=[1,2,3][0]
+val d=(xs[0],xs[1+1]) add
+val e=grid[i][j]
+val f=rec.items[0].name
+val g=xs [0]
+val h=xs  [ 0 ]
+val k=xs[ys[0]]
+a
+}
+"#;
+        let expected = r#"fun demo: (xs: List<Int32>) -> Int32 = {
+    val a = xs[0]
+    val b = xs[1]
+    val c = [1, 2, 3][0]
+    val d = (xs[0], xs[1 + 1]) add
+    val e = grid[i][j]
+    val f = rec.items[0].name
+    val g = xs [0]
+    val h = xs [0]
+    val k = xs[ys[0]]
+    a
+}
+"#;
+        let formatted = format_source(input).unwrap();
+        assert_eq!(formatted, expected);
+        assert_eq!(format_source(&formatted).unwrap(), formatted);
+    }
+
+    #[test]
+    fn index_formatting_never_changes_how_the_source_parses() {
+        // Whether a `[` is an index depends only on the space before it, so the
+        // formatted source must keep each one exactly as it was written.
+        let input = r#"fun demo:(xs:List<Int32>)->Int32={
+val a=xs[0]
+val b=xs [0]
+val c=(xs)[0]
+val d="s"[0]
+a
+}
+"#;
+        let formatted = format_source(input).unwrap();
+        assert!(formatted.contains("val a = xs[0]"), "{formatted}");
+        assert!(formatted.contains("val b = xs [0]"), "{formatted}");
+        assert!(formatted.contains("val c = (xs)[0]"), "{formatted}");
+        assert!(formatted.contains("val d = \"s\"[0]"), "{formatted}");
+        assert_eq!(format_source(&formatted).unwrap(), formatted);
     }
 }

@@ -147,8 +147,17 @@ unary_expr          = [ unary_op ] postfix_expr ;
 
 postfix_expr        = primary_expr { postfix_suffix } ;
 
-postfix_suffix      = field_access | clone_suffix | await_suffix ;
-                      (* precedence: field > clone > await *)
+postfix_suffix      = index_suffix | field_access | clone_suffix | await_suffix ;
+                      (* precedence: index and field > clone > await *)
+
+index_suffix        = "[" lexeme_gap expression lexeme_gap "]" ;
+                      (* the "[" must directly follow the previous expression: no space,
+                         line break, or comment in between. `xs[0]` is an index; `xs [0]`
+                         is `xs` followed by the list literal `[0]`. Chains with .field
+                         and further indexes: grid[i][j], rec.items[0], xs[i].name.
+                         container[index] is sugar for a call of the get function of the
+                         container type: List -> list_get, Array -> array_get,
+                         StringMap -> smap_get, IntMap -> imap_get *)
 
 field_access        = "." identifier ;
 clone_suffix        = "." "clone" [ record_literal ] [ "freeze" ] ;
@@ -383,6 +392,7 @@ reserved for future extensions.
 - Line-bounded direct OSV: bare direct OSV (`a b`), scoped verb attachment, and anonymous scopes (`expr { ... }`) attach on the same line (`inline_gap`); multi-line pipelines continue explicitly via `|>`, infix operators, `.field` / `.clone`, or `then` / `else` / `match` / `while`
 - Pipe stages: `|>` is the multi-line spelling of every application form — `value |> verb`, `(a, b) |> verb`, `value |> verb { ... }`, and `value |> { ... }` elaborate to the same calls as their same-line spellings
 - Fallback stage: `value ?? fallback` is a pipe-level stage for `Option<T>` values; the parser expands it to `value match { Some(v) => { v } None => { fallback } }`, so the fallback is evaluated only for `None` and the result has type `T`
+- Index access: `container[index]` is a postfix suffix at the level of `.field`, recognized only when the `[` directly follows the value with no space; the parser expands it to a call of a reserved callee that the type checker and code generator resolve to `list_get`, `array_get`, `smap_get`, or `imap_get` by the container type, so consumption and out-of-bounds behavior are those of the function call
 - Postfix chain: `x.field.clone await` applies left-to-right
 - Pure expressions: `x + y` (or `x + y;` when discarding the value or placing multiple statements on one line) is allowed only if type checker confirms no side effects
 - Naming conventions: `UpperCamelCase` for nominal types, forms, contexts, and variant constructors; `snake_case` for functions, methods, variables, fields, modules, and lifetimes (see `docs/NAMING_AND_SYNTAX_DECISIONS.md`)

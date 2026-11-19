@@ -991,7 +991,7 @@ fn module_symbol_alias(
         .unwrap_or_else(|| mangle_module_name(module_path, name))
 }
 
-fn mangle_module_name(module_path: &[String], name: &str) -> String {
+pub(crate) fn mangle_module_name(module_path: &[String], name: &str) -> String {
     // `$` is valid in a WAT identifier but cannot be written by the Restrict
     // lexer, so source declarations cannot collide with this namespace.
     let mut mangled = String::from(INTERNAL_MODULE_NAME_PREFIX);
@@ -1275,6 +1275,15 @@ fn rename_expr(
 ) -> Expr {
     match expr.kind {
         ExprKind::Ident(name) if bound.contains(&name) => Expr::new(ExprKind::Ident(name)),
+        // An index access names no function, so record which `smap_get` and
+        // `imap_get` this module's renaming gives to it. The same text may
+        // resolve differently in each module (or not at all).
+        ExprKind::Ident(name) if crate::ast::is_index_callee(&name) => Expr::new(ExprKind::Ident(
+            crate::ast::index_callee_with_map_getters(&crate::ast::IndexMapGetters {
+                smap_get: rename_map.get("smap_get").cloned(),
+                imap_get: rename_map.get("imap_get").cloned(),
+            }),
+        )),
         ExprKind::Ident(name) => Expr::new(ExprKind::Ident(rename_name(name, rename_map))),
         ExprKind::VariantRef(mut path) => {
             path.enum_name = rename_name(path.enum_name, rename_map);

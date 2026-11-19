@@ -151,6 +151,10 @@ pub enum CodeGenError {
     #[error("Unsupported feature: {0}")]
     UnsupportedFeature(String),
 
+    /// A type needed for code generation could not be determined.
+    #[error("Cannot infer type: {0}")]
+    CannotInferType(String),
+
     /// The checked compiler state does not match the AST being lowered.
     #[error("Invalid checked compiler state: {0}")]
     InvalidCheckedIr(String),
@@ -12501,11 +12505,21 @@ impl WasmCodeGen {
             .type_annotation
             .clone()
             .or_else(|| self.infer_expr_source_type(&bind.value));
-        let _wasm_ty = if let Some(source_ty) = &source_ty {
+        let wasm_ty = if let Some(source_ty) = &source_ty {
             self.convert_type(source_ty)?
         } else {
             self.infer_expr_type(&bind.value)?
         };
+        // The prepass registers the types of the names this pattern binds in
+        // the scope it ran in. A `with` body prepass scope is gone by the time
+        // its statements are emitted, so register them again in the emission
+        // scope: later uses (such as an index access) need the source types.
+        self.collect_locals_from_pattern(
+            &bind.pattern,
+            &wasm_ty,
+            source_ty.as_ref(),
+            &mut Vec::new(),
+        )?;
         let bind_id = self.alloc_node_id(Self::ast_node_key(bind.value.id, 3));
         let scrutinee_local = format!("__pat_bind_scrutinee_{}", bind_id);
         let prefix = format!("__pb{}", bind_id);
@@ -14503,6 +14517,10 @@ impl WasmCodeGen {
     }
 
     fn generate_call_expr(&mut self, call: &CallExpr) -> Result<(), CodeGenError> {
+        if let Some(lowered) = self.lower_index_call(call, None)? {
+            return self.generate_call_expr(&lowered);
+        }
+
         if let ExprKind::VariantRef(path) = &call.function.kind {
             let argument = match call.args.as_slice() {
                 [] => None,
@@ -15016,6 +15034,16 @@ impl WasmCodeGen {
         expr: &Expr,
         expected_source: &Type,
     ) -> Result<(), CodeGenError> {
+        if let ExprKind::Call(call) = &expr.kind {
+            if let Some(lowered) = self.lower_index_call(call, None)? {
+                let lowered_expr = Expr {
+                    id: expr.id,
+                    kind: ExprKind::Call(lowered),
+                };
+                return self.generate_expr_with_expected_source(&lowered_expr, expected_source);
+            }
+        }
+
         if let ExprKind::Call(call) = &expr.kind {
             if let ExprKind::VariantRef(path) = &call.function.kind {
                 let argument = match call.args.as_slice() {
@@ -15973,6 +16001,68 @@ impl WasmCodeGen {
                 }
             })
             .collect()
+    }
+
+    /// Lower `container[index]` to a call of the get function of the container
+    /// type, or return `None` when `call` is not an index access.
+    ///
+    /// The container kind comes from the same [`IndexContainer`] table the type
+    /// checker uses. A container whose type is unknown here is an error: no get
+    /// function is chosen by default. `bindings` carries speculative local
+    /// types while a callable body is analysed ahead of its generation.
+    fn lower_index_call(
+        &self,
+        call: &CallExpr,
+        bindings: Option<&HashMap<String, Type>>,
+    ) -> Result<Option<CallExpr>, CodeGenError> {
+        let ExprKind::Ident(callee) = &call.function.kind else {
+            return Ok(None);
+        };
+        if !is_index_callee(callee) {
+            return Ok(None);
+        }
+        let [container, _index] = call.args.as_slice() else {
+            return Err(CodeGenError::UnsupportedFeature(
+                "an index access needs exactly a container and an index".to_string(),
+            ));
+        };
+        let container_ty = match bindings {
+            Some(bindings) if !bindings.is_empty() => {
+                self.infer_expr_source_type_with_bindings(container, bindings)
+            }
+            _ => self.infer_expr_source_type(container),
+        }
+        .ok_or_else(|| {
+            CodeGenError::CannotInferType(
+                "cannot determine the type of the value before `[`, so the index cannot select a get function"
+                    .to_string(),
+            )
+        })?;
+        let head = match &container_ty {
+            Type::Generic(name, _) | Type::Named(name) => name.as_str(),
+            _ => "",
+        };
+        let kind = IndexContainer::from_type_name(head).ok_or_else(|| {
+            CodeGenError::CannotInferType(format!(
+                "cannot index a value of type `{container_ty}`; indexing with `[...]` works on {}",
+                IndexContainer::SUPPORTED
+            ))
+        })?;
+        let getter = kind
+            .getter_in_scope(index_callee_map_getters(callee).as_ref())
+            .ok_or_else(|| {
+                CodeGenError::UndefinedFunction(format!(
+                    "{} (needed to index `{container_ty}`)",
+                    kind.getter()
+                ))
+            })?;
+        Ok(Some(CallExpr {
+            function: Box::new(Expr {
+                id: call.function.id,
+                kind: ExprKind::Ident(getter),
+            }),
+            args: call.args.clone(),
+        }))
     }
 
     fn indexed_collection_element_source_type(
@@ -17326,6 +17416,13 @@ impl WasmCodeGen {
                 self.infer_block_result_type(&with.body)
             }
             ExprKind::Call(call) => {
+                if let Some(lowered) = self.lower_index_call(call, None)? {
+                    return self.infer_expr_type(&Expr {
+                        id: expr.id,
+                        kind: ExprKind::Call(lowered),
+                    });
+                }
+
                 if let Some(source_ty) = self.infer_expr_source_type(expr) {
                     return self.convert_type(&source_ty);
                 }
@@ -17469,6 +17566,13 @@ impl WasmCodeGen {
                 Some(Type::Function(params, Box::new(return_ty)))
             }
             ExprKind::Call(call) => {
+                if let Ok(Some(lowered)) = self.lower_index_call(call, None) {
+                    return self.infer_expr_source_type(&Expr {
+                        id: expr.id,
+                        kind: ExprKind::Call(lowered),
+                    });
+                }
+
                 if let ExprKind::VariantRef(path) = &call.function.kind {
                     if path.builtin() == Some(BuiltinVariant::OptionSome) {
                         return match call.args.as_slice() {
@@ -18176,6 +18280,16 @@ impl WasmCodeGen {
                 self.infer_binary_source_type_with_bindings(binary, bindings)
             }
             ExprKind::Call(call) => {
+                if let Ok(Some(lowered)) = self.lower_index_call(call, Some(bindings)) {
+                    return self.infer_expr_source_type_with_bindings(
+                        &Expr {
+                            id: expr.id,
+                            kind: ExprKind::Call(lowered),
+                        },
+                        bindings,
+                    );
+                }
+
                 if let ExprKind::VariantRef(path) = &call.function.kind {
                     if path.builtin() == Some(BuiltinVariant::OptionSome) {
                         return match call.args.as_slice() {

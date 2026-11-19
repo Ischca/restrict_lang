@@ -82,6 +82,24 @@ pub enum TypeError {
         expected: String,
     },
 
+    /// `container[index]` on a type that has no index access
+    IndexUnsupportedType {
+        found: String,
+    },
+
+    /// `container[index]` on a map whose get function is not in scope
+    IndexGetterNotInScope {
+        container: String,
+        getter: String,
+    },
+
+    /// The index of `container[index]` has the wrong type
+    IndexTypeMismatch {
+        container: String,
+        expected: String,
+        found: String,
+    },
+
     /// Attempt to use a value that has already been consumed
     AffineViolation(String),
 
@@ -257,6 +275,39 @@ impl fmt::Display for TypeError {
                 sanitize_diagnostic_text(payload),
                 sanitize_diagnostic_text(payload),
                 sanitize_diagnostic_text(expected)
+            ),
+            TypeError::IndexUnsupportedType { found } => {
+                write!(
+                    f,
+                    "cannot index a value of type `{}`; indexing with `[...]` works on {}",
+                    sanitize_diagnostic_text(found),
+                    IndexContainer::SUPPORTED
+                )?;
+                if found == "String" {
+                    write!(
+                        f,
+                        "; to read one byte of a `String`, use `(text, index) string_byte_at`"
+                    )?;
+                }
+                Ok(())
+            }
+            TypeError::IndexGetterNotInScope { container, getter } => write!(
+                f,
+                "indexing `{}` calls `{}`, which is not in scope; import it with `import std.map.{{{}}}` (or `import std.map.*`)",
+                sanitize_diagnostic_text(container),
+                getter,
+                getter
+            ),
+            TypeError::IndexTypeMismatch {
+                container,
+                expected,
+                found,
+            } => write!(
+                f,
+                "the index of `{}` must be `{}`, found `{}`",
+                sanitize_diagnostic_text(container),
+                sanitize_diagnostic_text(expected),
+                sanitize_diagnostic_text(found)
             ),
             TypeError::AffineViolation(name) => {
                 write!(
@@ -4450,6 +4501,12 @@ impl TypeChecker {
         let ExprKind::Ident(name) = &call.function.kind else {
             return None;
         };
+
+        // The get function of an index access depends on the container type;
+        // callers fall back to checking the whole expression in a probe.
+        if is_index_callee(name) {
+            return None;
+        }
 
         if let Some(TypedType::Function {
             params,
@@ -9656,6 +9713,12 @@ impl TypeChecker {
         expected_return: Option<&TypedType>,
         allow_receiver_methods: bool,
     ) -> Result<TypedType, TypeError> {
+        if let ExprKind::Ident(name) = &call.function.kind {
+            if is_index_callee(name) {
+                return self.check_index_access(name, call, expected_return);
+            }
+        }
+
         // First check the function expression type
         match &call.function.kind {
             ExprKind::VariantRef(path) => {
@@ -9853,6 +9916,97 @@ impl TypeChecker {
                 )
             }
         }
+    }
+
+    /// The container kind `container[index]` selects for a value of `ty`.
+    ///
+    /// Maps are `std.map` records, so they are recognized by record name.
+    fn index_container_of(ty: &TypedType) -> Option<IndexContainer> {
+        match ty {
+            TypedType::List(_) => Some(IndexContainer::List),
+            TypedType::Array(_, _) => Some(IndexContainer::Array),
+            TypedType::Record { name, .. } => IndexContainer::from_type_name(name)
+                .filter(|container| container.getter_is_in_std_map()),
+            TypedType::Temporal { base_type, .. } => Self::index_container_of(base_type),
+            _ => None,
+        }
+    }
+
+    /// Check `container[index]`, which the parser expands to a call of
+    /// [`INDEX_GET_CALLEE`].
+    ///
+    /// The container type selects the get function from the shared
+    /// [`IndexContainer`] table, and the call is then checked as an ordinary
+    /// call of that function, so the container and the index are consumed
+    /// exactly once. Their types are only observed here through non-consuming
+    /// probes, which keeps every error in terms of the index.
+    fn check_index_access(
+        &mut self,
+        callee: &str,
+        call: &CallExpr,
+        expected_return: Option<&TypedType>,
+    ) -> Result<TypedType, TypeError> {
+        let [container, index] = call.args.as_slice() else {
+            return Err(TypeError::UnsupportedFeature(
+                "internal error: an index access needs exactly a container and an index"
+                    .to_string(),
+            ));
+        };
+
+        let Some(container_ty) = self.infer_method_receiver_type_non_consuming(container) else {
+            // Report the failure of the container expression itself, if any.
+            self.check_expr(container)?;
+            return Err(TypeError::CannotInferType(
+                "cannot determine the type of the value before `[`; annotate it so the index can select `List`, `Array`, `StringMap`, or `IntMap` access"
+                    .to_string(),
+            ));
+        };
+        if Self::contains_inference_internal_type(&container_ty) {
+            return Err(TypeError::CannotInferType(format!(
+                "cannot determine the element type of `{}` before `[`; annotate it so the index can be checked",
+                format_typed_type(&container_ty)
+            )));
+        }
+
+        let Some(kind) = Self::index_container_of(&container_ty) else {
+            return Err(TypeError::IndexUnsupportedType {
+                found: format_typed_type(&container_ty),
+            });
+        };
+        // Module resolution records which map get functions a module has in
+        // scope; the root program uses the plain names.
+        let getter = kind
+            .getter_in_scope(index_callee_map_getters(callee).as_ref())
+            .filter(|getter| !kind.getter_is_in_std_map() || self.functions.contains_key(getter))
+            .ok_or_else(|| TypeError::IndexGetterNotInScope {
+                container: format_typed_type(&container_ty),
+                getter: kind.getter().to_string(),
+            })?;
+
+        let expected_index = match kind.index_type_name() {
+            "String" => TypedType::String,
+            _ => TypedType::Int32,
+        };
+        if let Some(index_ty) = self.infer_method_receiver_type_non_consuming(index) {
+            if !Self::contains_inference_internal_type(&index_ty)
+                && !self.type_matches_expected(&expected_index, &index_ty)
+            {
+                return Err(TypeError::IndexTypeMismatch {
+                    container: format_typed_type(&container_ty),
+                    expected: format_typed_type(&expected_index),
+                    found: format_typed_type(&index_ty),
+                });
+            }
+        }
+
+        let getter_call = CallExpr {
+            function: Box::new(Expr {
+                id: call.function.id,
+                kind: ExprKind::Ident(getter),
+            }),
+            args: call.args.clone(),
+        };
+        self.check_call_expr_with_expected(&getter_call, expected_return)
     }
 
     fn enum_variant_payload(&self, path: &VariantPath) -> Result<Option<TypedType>, TypeError> {

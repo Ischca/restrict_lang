@@ -789,3 +789,192 @@ export fun main: () -> Int32 = {
     );
     assert_eq!(result, 1);
 }
+
+#[test]
+fn index_access_reads_string_and_int_maps_with_fallbacks_in_wasm() {
+    let result = run_main_i32(
+        r#"
+import std.map.*
+
+export fun main: () -> Int32 = {
+    val m0: StringMap<Int32> = () smap_empty
+    val m1 = (m0, "alpha", 10) smap_put
+    mut val m2 = (m1, "beta", 20) smap_put
+    val hit = m2["beta"] ?? 0
+    val miss = m2["delta"] ?? 7
+    val first = m2["alpha"] ?? 0
+
+    val sm0: StringMap<String> = () smap_empty
+    mut val sm1 = (sm0, "host", "localhost") smap_put
+    val host = sm1["host"] ?? ""
+    val port = sm1["port"] ?? "80"
+
+    val im0: IntMap<Int32> = () imap_empty
+    val im1 = (im0, 100, 3) imap_put
+    mut val im2 = (im1, 200, 4) imap_put
+    val im_hit = im2[200] ?? 0
+    val im_miss = im2[999] ?? 2
+
+    hit + miss + first + (host string_length) + (port string_length) + im_hit + im_miss
+}
+"#,
+    );
+    // 20 + 7 + 10 + 9 + 2 + 4 + 2
+    assert_eq!(result, 54);
+}
+
+#[test]
+fn index_access_on_a_map_returns_the_same_option_as_the_get_function_in_wasm() {
+    let result = run_main_i32(
+        r#"
+import std.map.{StringMap, smap_empty, smap_put, smap_get}
+
+fun payload: (found: Option<Int32>) -> Int32 = {
+    found match {
+        Some(value) => { value }
+        None => { -1 }
+    }
+}
+
+export fun main: () -> Int32 = {
+    val m0: StringMap<Int32> = () smap_empty
+    mut val m1 = (m0, "k", 5) smap_put
+    val by_index = m1["k"] payload
+    val by_call = ((m1, "k") smap_get) payload
+    val missing = m1["z"] payload
+    (by_index == by_call) then { 100 + missing } else { 0 }
+}
+"#,
+    );
+    assert_eq!(result, 99);
+}
+
+fn temp_module_dir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "restrict_index_{label}_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).expect("temp module dir should be created");
+    dir
+}
+
+#[test]
+fn index_access_in_an_imported_module_uses_that_modules_get_functions_in_wasm() {
+    // The helper module imports the map functions and indexes a map. The root
+    // program imports neither, so module resolution renames the helper's
+    // `std.map` declarations; the index must still find them.
+    let temp_dir = temp_module_dir("module");
+    fs::write(
+        temp_dir.join("lookup.rl"),
+        r#"
+import std.map.*
+
+export fun lookup_score: (n: Int32) -> Int32 = {
+    val m0: StringMap<Int32> = () smap_empty
+    val m1 = (m0, "auth", 4) smap_put
+    mut val m2 = (m1, "db", 6) smap_put
+    val i0: IntMap<Int32> = () imap_empty
+    mut val i1 = (i0, n, 100) imap_put
+    (m2["auth"] ?? 0) + (m2["db"] ?? 0) + (m2["none"] ?? 1) + (i1[n] ?? 0) + (i1[0 - 1] ?? 2)
+}
+"#,
+    )
+    .expect("lookup module should be written");
+
+    let source = r#"
+import lookup.{lookup_score}
+
+export fun main: () -> Int32 = {
+    7 lookup_score
+}
+"#;
+    let wasm = compile_with_std_to_wasm_profile(source, Some(&temp_dir), WasmTargetProfile::WasiP1)
+        .expect("a module that indexes maps should compile");
+    let (mut store, instance) = instantiate_wasm(&wasm);
+    let main_fn = instance
+        .get_typed_func::<(), i32>(&store, "main")
+        .expect("main should export");
+    // 4 + 6 + 1 + 100 + 2
+    assert_eq!(main_fn.call(&mut store, ()).expect("main should run"), 113);
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn index_access_in_an_imported_module_without_the_get_function_is_rejected() {
+    // The root imports `smap_get`, but the helper module does not: its index
+    // access must not borrow the root's function.
+    let temp_dir = temp_module_dir("scope");
+    fs::write(
+        temp_dir.join("lookup.rl"),
+        r#"
+import std.map.{StringMap, smap_empty, smap_put}
+
+export fun lookup_score: (n: Int32) -> Int32 = {
+    val m0: StringMap<Int32> = () smap_empty
+    mut val m1 = (m0, "auth", 4) smap_put
+    m1["auth"] ?? n
+}
+"#,
+    )
+    .expect("lookup module should be written");
+
+    let source = r#"
+import lookup.{lookup_score}
+import std.map.{smap_get}
+
+export fun main: () -> Int32 = {
+    7 lookup_score
+}
+"#;
+    let err = compile_with_std_to_wasm_profile(source, Some(&temp_dir), WasmTargetProfile::WasiP1)
+        .expect_err("the module has no smap_get in scope");
+    assert!(
+        err.contains("`smap_get`, which is not in scope") && !err.contains("index$"),
+        "{err}"
+    );
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn index_access_on_maps_returned_by_imported_functions_in_wasm() {
+    // The root names neither map record, so its map value has the renamed
+    // module type; only `smap_get` is imported there.
+    let temp_dir = temp_module_dir("returned");
+    fs::write(
+        temp_dir.join("maps.rl"),
+        r#"
+import std.map.*
+
+export fun make_map: () -> StringMap<Int32> = {
+    val m0: StringMap<Int32> = () smap_empty
+    (m0, "k", 5) smap_put
+}
+"#,
+    )
+    .expect("maps module should be written");
+
+    let source = r#"
+import maps.{make_map}
+import std.map.{smap_get}
+
+export fun main: () -> Int32 = {
+    mut val m = () make_map
+    (m["k"] ?? 0) + (m["z"] ?? 10)
+}
+"#;
+    let wasm = compile_with_std_to_wasm_profile(source, Some(&temp_dir), WasmTargetProfile::WasiP1)
+        .expect("indexing a renamed map record should compile");
+    let (mut store, instance) = instantiate_wasm(&wasm);
+    let main_fn = instance
+        .get_typed_func::<(), i32>(&store, "main")
+        .expect("main should export");
+    assert_eq!(main_fn.call(&mut store, ()).expect("main should run"), 15);
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}

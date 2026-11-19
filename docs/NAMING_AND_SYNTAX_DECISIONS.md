@@ -2,7 +2,7 @@
 
 **Status**: Accepted direction
 **Decision date**: 2026-11-18
-**Scope**: Official identifier naming conventions (`UpperCamelCase` / `snake_case`), line-bounded direct OSV / semicolon-free statement boundaries, pipe stages for scopes and argument tuples (Decision 3, 2026-11-19), and the `Option` fallback operator `??` (Decision 4, 2026-11-19)
+**Scope**: Official identifier naming conventions (`UpperCamelCase` / `snake_case`), line-bounded direct OSV / semicolon-free statement boundaries, pipe stages for scopes and argument tuples (Decision 3, 2026-11-19), the `Option` fallback operator `??` (Decision 4, 2026-11-19), and index access `container[index]` (Decision 5, 2026-11-19)
 
 This document records the language-architecture rationale behind Restrict's
 identifier naming conventions and line-bounded statement boundaries.
@@ -301,7 +301,8 @@ val range_bonus = (([0..entry_count], |i| i + 1) map, 0, |acc, x| acc + x) fold
   checker and code generator need no new cases.
 - Index access (`container[key]`) and the remaining brevity proposals are
   separate decisions and are not part of this one. The fallback for `Option`
-  (`??`) is recorded in Decision 4; its extension to `Result` stays open.
+  (`??`) is recorded in Decision 4, and index access in Decision 5; the
+  extension of `??` to `Result` stays open.
 
 ---
 
@@ -383,3 +384,100 @@ only to supply a second argument.
   of the same name inside the generated `match` and could change its value.
 - No new typing or code generation rule exists; any future change to `match`
   applies to `??` as well.
+
+---
+
+## Decision 5: Index Access `container[index]`
+
+**Decision date**: 2026-11-19
+
+### Problem Statement
+
+Reading one element of a list, array, or map needs a function call with an
+argument tuple: `(xs, i) list_get`. Inside an arithmetic expression or an index
+loop, the tuple and the verb surround what is the point of the expression:
+
+```restrict
+sum = sum + ((xs, i) list_get)
+val d = ((grid, row) list_get, col) list_get
+```
+
+The call form is correct but hides the shape of the data access, and nested
+reads grow in the wrong direction (the container is in the middle).
+
+### Considered Alternatives
+
+- **Option A (Chosen): sugar for the get function of the container type**
+  - `container[index]` is exactly a call of the get function of the container's
+    type: `List<T>` calls `list_get`, `Array<T, N>` calls `array_get`,
+    `StringMap<V>` calls `smap_get`, and `IntMap<V>` calls `imap_get`. The
+    result type is the result type of that function (`T` or `Option<V>`).
+  - Consumption and out-of-bounds behavior are those of the function call. An
+    immutable `val` container is consumed by one index, a `mut val` container
+    can be indexed repeatedly, and an index outside a `List` or `Array` traps.
+  - The map forms are calls of `std.map` functions, so the function must be in
+    scope. The compiler does not import it. A missing import is reported with
+    the import to write.
+  - A `[` is an index only when it directly follows the previous expression with
+    no space. `xs [0]` keeps its current reading as `xs` followed by a list
+    literal, so no existing program changes meaning.
+  - Index access is a postfix operation at the level of `.field` and chains
+    with it: `grid[i][j]`, `rec.items[0]`, `xs[i].name`, `[1, 2, 3][0]`.
+  - The parser expands it to a call of a callee name that no program can write
+    (it contains `$`). The type checker and code generator replace the callee
+    with the get function of the container type through one shared table and
+    then treat the node as an ordinary call. Evaluation order, affine use, and
+    capture analysis are those of a call without separate rules, and no new
+    expression kind has to be handled by every pass over the syntax tree.
+- **Option B (Rejected): do not consume the container when the element is a
+  `Copy` type**
+  - It matches the `.field` rule, where reading a `Copy` field leaves the record
+    usable, and it would let `xs[0] + xs[1]` work on an immutable list.
+  - Rejected because it makes two rules: index access would consume its
+    container for some element types and not for others, and it would differ
+    from the call it is documented to equal. The sugar keeps one rule: it is the
+    function call. A binding that is read repeatedly is written `mut val`.
+- **Option C (Rejected): return `Option<T>` for an out-of-bounds index**
+  - Rejected because every read in an index loop would need a default or a
+    `match`, even where the loop bound already guarantees the index, and the
+    type would differ from `list_get` and `array_get`. A map lookup, where a
+    missing key is normal, already returns `Option<V>`.
+- **Deferred: a general mechanism for user-defined indexable types**
+  - A form that user types adopt to define their own index operation would
+    replace the closed table. The current form system cannot target generic
+    types, so it cannot describe `List<T>` or `StringMap<V>`. The table of four
+    container types is the whole feature until it can.
+- **Deferred: indexing a `String`**
+  - Whether `text[i]` selects a byte or a character is not decided, and
+    `string_byte_at` already returns an `Option<Int32>` for a byte. A `String`
+    index is a type error that points to `string_byte_at`.
+- **Deferred: assignment to an index**
+  - `xs[i] = value` is not part of this decision. `array_set` remains the way to
+    write an array element.
+
+### Normative Rules
+
+1. `container[index]` is the call of the get function of the container type:
+   `list_get` for `List<T>`, `array_get` for `Array<T, N>`, `smap_get` for
+   `StringMap<V>`, and `imap_get` for `IntMap<V>`. No other type can be
+   indexed.
+2. Consumption and out-of-bounds behavior are those of the function call. There
+   is no special case for the element type.
+3. The map get function must be in scope; the compiler never imports it.
+4. A `[` with no space before it, directly after an expression, is an index.
+   `xs [0]` is not.
+5. Index access is a postfix operation at the level of `.field` and chains with
+   it and with other indexes.
+6. The existing get functions stay and are not deprecated.
+
+### Design Consequences
+
+- An index loop reads `sum = sum + xs[i]`, and nested data reads left to right
+  (`grid[i][j]`) instead of from the middle outward.
+- A repeated read of a list needs `mut val`, as it does for the get function.
+- Indexing a map yields an `Option<V>`, so `counts["auth"] ?? 0` combines with
+  Decision 4.
+- Errors name the index, the container type, and the expected index type. The
+  reserved callee never appears in a diagnostic.
+- The formatter keeps the presence or absence of the space before `[`, because
+  that space decides the meaning.

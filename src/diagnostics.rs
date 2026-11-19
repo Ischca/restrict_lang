@@ -883,6 +883,9 @@ fn find_custom_parser_failure_offset(source: &str, detail: &str) -> Option<usize
         }
         return None;
     }
+    if detail.contains("directly follows a value starts an index") {
+        return find_broken_index_offset(source, &mask);
+    }
     if detail.contains("`??` needs a fallback value on its right") {
         // Point at the `??` that has nothing usable after it: end of input, a
         // closing delimiter or separator, or a keyword that starts a
@@ -1099,6 +1102,56 @@ fn code_byte_mask(source: &str) -> Vec<bool> {
         i += 1;
     }
     mask
+}
+
+/// Locate the `[` of an index (a `[` directly after a value) that has no
+/// expression or no closing `]`.
+///
+/// Among the adjacent `[` in the source, the first one that is empty, never
+/// closed, or ends in an operator is the broken one. When every one looks
+/// complete, the first is reported.
+fn find_broken_index_offset(source: &str, mask: &[bool]) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let mut first = None;
+    for i in 1..bytes.len() {
+        if !mask[i] || bytes[i] != b'[' {
+            continue;
+        }
+        let prev = bytes[i - 1];
+        let follows_value = prev.is_ascii_alphanumeric()
+            || matches!(prev, b'_' | b')' | b']' | b'}' | b'"' | b'\'');
+        if !follows_value {
+            continue;
+        }
+        first.get_or_insert(i);
+
+        let mut depth = 0usize;
+        let mut close = None;
+        for (offset, byte) in bytes[i..].iter().enumerate() {
+            if !mask[i + offset] {
+                continue;
+            }
+            match byte {
+                b'[' => depth += 1,
+                b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(i + offset);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(close) = close else {
+            return Some(i);
+        };
+        let content = source[i + 1..close].trim();
+        if content.is_empty() || content.ends_with(|ch: char| "+-*/%<>=!&|,.?:".contains(ch)) {
+            return Some(i);
+        }
+    }
+    first
 }
 
 fn skip_non_code_ws(source: &str, mask: &[bool], mut idx: usize) -> usize {
@@ -1585,5 +1638,35 @@ fun make_quote: () -> Quote = {
             formatted.contains("^ exported item violates host ABI surface"),
             "{formatted}"
         );
+    }
+
+    #[test]
+    fn index_without_a_closing_bracket_points_at_the_open_bracket() {
+        let source =
+            "fun main: () -> Int32 = {\n    val a = ys[0]\n    val b = xs[1 + 2\n    a\n}\n";
+        let err = parse_program(source).expect_err("an index needs a closing bracket");
+        let message = format_parse_error(source, err);
+
+        assert!(
+            message.contains("starts an index and needs an expression and a closing `]`"),
+            "{message}"
+        );
+        assert!(message.contains("at line 3, column 15"), "{message}");
+        assert!(message.contains("    val b = xs[1 + 2"), "{message}");
+    }
+
+    #[test]
+    fn empty_and_unfinished_indexes_point_at_the_open_bracket() {
+        let source =
+            "fun main: () -> Int32 = {\n    val a = ys[\"k\"]\n    val b = xs[]\n    a\n}\n";
+        let err = parse_program(source).expect_err("an index needs an expression");
+        let message = format_parse_error(source, err);
+        assert!(message.contains("at line 3, column 15"), "{message}");
+
+        let source =
+            "fun main: () -> Int32 = {\n    val a = ys[0]\n    val b = xs[a + ]\n    a\n}\n";
+        let err = parse_program(source).expect_err("an index needs an expression");
+        let message = format_parse_error(source, err);
+        assert!(message.contains("at line 3, column 15"), "{message}");
     }
 }

@@ -1035,6 +1035,73 @@ export fun write_index_at_length: () -> Int32 = {
 }
 
 #[test]
+fn index_access_traps_on_out_of_bounds_like_the_get_functions(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"
+export fun list_index_at_length: () -> Int32 = {
+    val xs = [10, 20]
+    xs[2]
+}
+
+export fun list_negative_index: () -> Int32 = {
+    val xs = [10, 20]
+    val index = 0 - 1
+    xs[index]
+}
+
+export fun list_explicit_at_length: () -> Int32 = {
+    val xs = [10, 20]
+    (xs, 2) list_get
+}
+
+export fun array_index_at_length: () -> Int32 = {
+    with Arena {
+        val readings: Array<Int32, 2> = [10, 20]
+        readings[2]
+    }
+}
+
+export fun array_negative_index: () -> Int32 = {
+    with Arena {
+        val readings: Array<Int32, 2> = [10, 20]
+        val index = 0 - 1
+        readings[index]
+    }
+}
+
+export fun array_last_in_bounds: () -> Int32 = {
+    with Arena {
+        val readings: Array<Int32, 2> = [10, 20]
+        readings[1]
+    }
+}
+"#;
+
+    let (mut store, instance) = instantiate(source)?;
+    for name in [
+        "list_index_at_length",
+        "list_negative_index",
+        "list_explicit_at_length",
+        "array_index_at_length",
+        "array_negative_index",
+    ] {
+        let func = instance.get_typed_func::<(), i32>(&store, name)?;
+        let err = func
+            .call(&mut store, ())
+            .expect_err("an out-of-bounds index should trap");
+        assert_eq!(
+            err.as_trap_code(),
+            Some(TrapCode::UnreachableCodeReached),
+            "{name}"
+        );
+    }
+
+    let last = instance.get_typed_func::<(), i32>(&store, "array_last_in_bounds")?;
+    assert_eq!(last.call(&mut store, ())?, 20);
+    Ok(())
+}
+
+#[test]
 fn specialized_int64_list_runtime_abi_executes() -> Result<(), Box<dyn std::error::Error>> {
     let source = r#"
 export fun update_int64_list: () -> Int64 = {

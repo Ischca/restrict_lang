@@ -756,3 +756,179 @@ export fun probe: () -> Int32 = {
 "#;
     check_source(source).expect("a single use in the fallback is fine");
 }
+
+fn index_error(body: &str) -> TypeError {
+    let source = format!(
+        r#"
+record StringMap<V> {{
+    keys: List<String>,
+    values: List<V>
+}}
+
+record IntMap<V> {{
+    keys: List<Int32>,
+    values: List<V>
+}}
+
+record Plain {{
+    id: Int32
+}}
+
+fun smap_get: <V>(m: StringMap<V>, key: String) -> Option<V> = {{
+    () Option::None
+}}
+
+export fun probe: () -> Int32 = {{
+{body}
+}}
+"#
+    );
+    check_source(&source).expect_err("the index program must be rejected")
+}
+
+fn assert_index_error_hides_the_expansion(err: &TypeError) {
+    let message = err.to_string();
+    assert!(
+        !message.contains("index$get") && !message.contains("index$"),
+        "the reserved callee must not reach users: {message}"
+    );
+}
+
+#[test]
+fn index_rejects_a_string_and_points_at_string_byte_at() {
+    let err = index_error("    val text = \"hello\"\n    text[0]");
+    assert!(
+        matches!(&err, TypeError::IndexUnsupportedType { found } if found == "String"),
+        "{err:?}"
+    );
+    let message = err.to_string();
+    assert!(
+        message.contains("`List<T>`, `Array<T, N>`, `StringMap<V>`, `IntMap<V>`"),
+        "{message}"
+    );
+    assert!(message.contains("string_byte_at"), "{message}");
+    assert_index_error_hides_the_expansion(&err);
+}
+
+#[test]
+fn index_rejects_other_types_and_lists_the_supported_ones() {
+    for body in [
+        "    val n = 5\n    n[0]",
+        "    val flag = true\n    flag[0]",
+        "    val some = 1 Option::Some\n    some[0]",
+        "    val plain = Plain { id: 1 }\n    plain[0]",
+    ] {
+        let err = index_error(body);
+        assert!(
+            matches!(err, TypeError::IndexUnsupportedType { .. }),
+            "{body}: {err:?}"
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains("indexing with `[...]` works on `List<T>`"),
+            "{message}"
+        );
+        assert!(!message.contains("string_byte_at"), "{message}");
+        assert_index_error_hides_the_expansion(&err);
+    }
+}
+
+#[test]
+fn index_on_a_map_without_its_get_function_explains_how_to_import_it() {
+    let err =
+        index_error("    val m: IntMap<Int32> = IntMap { keys: [], values: [] }\n    m[1] ?? 0");
+    assert!(
+        matches!(&err, TypeError::IndexGetterNotInScope { container, getter }
+            if container == "IntMap<Int32>" && getter == "imap_get"),
+        "{err:?}"
+    );
+    let message = err.to_string();
+    assert!(
+        message.contains("import std.map.{imap_get}") && message.contains("import std.map.*"),
+        "{message}"
+    );
+    assert_index_error_hides_the_expansion(&err);
+}
+
+#[test]
+fn index_rejects_an_index_of_the_wrong_type() {
+    let err = index_error("    val xs = [1, 2, 3]\n    xs[\"a\"]");
+    assert_eq!(
+        err.to_string(),
+        "the index of `List<Int32>` must be `Int32`, found `String`"
+    );
+    assert_index_error_hides_the_expansion(&err);
+
+    let err = index_error("    val xs = [1, 2, 3]\n    val k: Int64 = 1\n    xs[k]");
+    assert!(
+        matches!(&err, TypeError::IndexTypeMismatch { expected, found, .. }
+            if expected == "Int32" && found == "Int64"),
+        "{err:?}"
+    );
+
+    let err = index_error(
+        "    val m: StringMap<Int32> = StringMap { keys: [], values: [] }\n    m[3] ?? 0",
+    );
+    assert_eq!(
+        err.to_string(),
+        "the index of `StringMap<Int32>` must be `String`, found `Int32`"
+    );
+    assert_index_error_hides_the_expansion(&err);
+}
+
+#[test]
+fn index_accepts_a_map_whose_get_function_is_a_user_definition() {
+    // `m[k]` is the call `(m, k) smap_get`, so any `smap_get` in scope serves.
+    let source = r#"
+record StringMap<V> {
+    keys: List<String>,
+    values: List<V>
+}
+
+fun smap_get: <V>(m: StringMap<V>, key: String) -> Option<V> = {
+    () Option::None
+}
+
+export fun probe: () -> Int32 = {
+    val m: StringMap<Int32> = StringMap { keys: [], values: [] }
+    m["k"] ?? 3
+}
+"#;
+    check_source(source).expect("the map get function in scope is used");
+}
+
+#[test]
+fn index_reads_of_an_immutable_list_twice_are_an_affine_violation() {
+    let err = index_error("    val xs = [1, 2, 3]\n    xs[0] + xs[1]");
+    assert!(
+        matches!(&err, TypeError::AffineViolation(name) if name == "xs"),
+        "{err:?}"
+    );
+    assert_index_error_hides_the_expansion(&err);
+}
+
+#[test]
+fn index_reads_of_a_mutable_list_repeatedly_are_accepted() {
+    let source = r#"
+export fun probe: () -> Int32 = {
+    mut val xs = [1, 2, 3]
+    xs[0] + xs[1] + xs[2]
+}
+"#;
+    check_source(source).expect("a mutable binding can be indexed repeatedly");
+}
+
+#[test]
+fn index_consumes_a_non_copy_index_expression_once() {
+    let err = index_error("    val m: StringMap<Int32> = StringMap { keys: [], values: [] }\n    val key = \"k\"\n    val a = m[key] ?? 0\n    val b = key\n    a");
+    assert!(
+        matches!(&err, TypeError::AffineViolation(name) if name == "key"),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn index_on_an_unannotated_lambda_parameter_is_rejected_without_the_reserved_name() {
+    let err = index_error("    val f = |xs| xs[0]\n    0");
+    assert_index_error_hides_the_expansion(&err);
+}

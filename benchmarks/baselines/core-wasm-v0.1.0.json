@@ -13,8 +13,8 @@
     "rustc": "rustc 1.94.1 (e408947bf 2026-03-25)"
   },
   "provenance": {
-    "sourceRevision": "d05505a9eb8d9134bd93704200698581447b9edf",
-    "generatedAtUnixSeconds": 1795067428,
+    "sourceRevision": "eb00fb63c36f9043e56078c01e45d2f8d20ff7c7",
+    "generatedAtUnixSeconds": 1795134372,
     "timingHost": {
       "os": "macos",
       "architecture": "aarch64",
@@ -32,19 +32,19 @@
       "expected": 599990000,
       "arenaBytes": 65536,
       "rawArtifact": {
-        "wasmSha256": "6e32f379d59cc54c6abf23c31fc24884455732f01bb65730d661bd55ef9232c1",
-        "wasmBytes": 30792,
-        "zstdBytes": 6984
+        "wasmSha256": "73fa897fee59879b35d53a31296ab39181a68816460ccb4bc0c89c57c4e17a8d",
+        "wasmBytes": 31573,
+        "zstdBytes": 7376
       },
       "optimizedArtifact": {
-        "wasmSha256": "2e95da7ebe83c76f6f40cb799faf7ece7c48ab45adbf2aa09430cdcd523442a0",
-        "wasmBytes": 1413,
-        "zstdBytes": 762
+        "wasmSha256": "2a84a702df5101e501e5aa75d7ed2329a7ebe1bf55cbdc2c8306895a21ce3969",
+        "wasmBytes": 1292,
+        "zstdBytes": 742
       },
       "instrumentedArtifact": {
-        "wasmSha256": "c28472bf4ea9fa5b1dbbbf687e274f1a666a52ed5cc572906153b9fd7c9c8910",
-        "wasmBytes": 1750,
-        "zstdBytes": 856
+        "wasmSha256": "8b9e2eadc11376a1d96297e187634e9c2430d285eba5b8236ecc816709c70d91",
+        "wasmBytes": 1697,
+        "zstdBytes": 862
       },
       "releaseReproducible": true,
       "memory": {
@@ -58,10 +58,10 @@
       "warmupIterations": 10,
       "iterations": 100,
       "timingReference": {
-        "optimizedCompileNs": 7587167,
-        "runtimeCompileNs": 69666,
-        "coldInstantiationNs": 10708,
-        "medianNs": 94667
+        "optimizedCompileNs": 6872291,
+        "runtimeCompileNs": 327333,
+        "coldInstantiationNs": 40709,
+        "medianNs": 80042
       }
     },
     {
@@ -73,19 +73,19 @@
       "expected": 75025,
       "arenaBytes": 65536,
       "rawArtifact": {
-        "wasmSha256": "36107a2545fa4af17e765cf28000759ebc500cc9a6acd836ad78e84ddc8a2bb9",
-        "wasmBytes": 31540,
-        "zstdBytes": 7105
+        "wasmSha256": "246ebe44979c9080e9cb52c83daaeec3b88d997ad4f6519aaa5e9aaa00fc73e3",
+        "wasmBytes": 32169,
+        "zstdBytes": 7468
       },
       "optimizedArtifact": {
-        "wasmSha256": "fdd75a7a9a6e6be9148cadb2d4bbdfa94901fd1b29aa4e0740e1d449ab80d646",
-        "wasmBytes": 2158,
-        "zstdBytes": 866
+        "wasmSha256": "fa23bde7911174e139311084f1e2d8d9bbe1d3465fe9d75ca1f3c933e55ea653",
+        "wasmBytes": 1885,
+        "zstdBytes": 827
       },
       "instrumentedArtifact": {
-        "wasmSha256": "974ab08e10cc4ecc4c0b129ac79c113bbd5bb1da47d5ecf209ec7dae55a1de22",
-        "wasmBytes": 2495,
-        "zstdBytes": 968
+        "wasmSha256": "c4be5bbab9163247121bf99b0ee504dedb2a6ec1defe78ddab40852c63a6d0b5",
+        "wasmBytes": 2290,
+        "zstdBytes": 943
       },
       "releaseReproducible": true,
       "memory": {
@@ -99,10 +99,10 @@
       "warmupIterations": 5,
       "iterations": 30,
       "timingReference": {
-        "optimizedCompileNs": 5172750,
-        "runtimeCompileNs": 33875,
-        "coldInstantiationNs": 5792,
-        "medianNs": 3572208
+        "optimizedCompileNs": 5883041,
+        "runtimeCompileNs": 39000,
+        "coldInstantiationNs": 7750,
+        "medianNs": 4798541
       }
     },
     {
@@ -114,23 +114,23 @@
       "expected": 1599850000,
       "arenaBytes": 1048576,
       "rawArtifact": {
-        "wasmSha256": "6e3867d1c33331e8fd4cb765ca3c46b423e39185c60dcab29627dfd9547be074",
-        "wasmBytes": 31645,
-        "zstdBytes": 7163
+        "wasmSha256": "456115eb8ba167d3cd733ef2cff2af832c158c66a0d438e75559f34076eaf718",
+        "wasmBytes": 32405,
+        "zstdBytes": 7589
       },
       "optimizedArtifact": {
-        "wasmSha256": "e9a3157610c73471d5c9e0760c7aa416c44fbc4ac88106db178dd12925f6c6ee",
-        "wasmBytes": 2467,
-        "zstdBytes": 1068
+        "wasmSha256": "5d6ce283d6c62950519098e51af85e57aee47430efe665de7bc630cbe6c3b97c",
+        "wasmBytes": 2314,
+        "zstdBytes": 1078
       },
       "instrumentedArtifact": {
-        "wasmSha256": "8707c2c4f212ab9825616a894230d0292522aff7a1b687a82be0baebfdde6e08",
-        "wasmBytes": 2833,
-        "zstdBytes": 1180
+        "wasmSha256": "97cf45be0a6ecb81d68f8fd6b8595dd0729912c3e0260a927a9c3ee3b17ecf02",
+        "wasmBytes": 2805,
+        "zstdBytes": 1230
       },
       "releaseReproducible": true,
       "memory": {
-        "peakBytes": 80000,
+        "peakBytes": 8,
         "allocationCount": 10000,
         "resetCount": 1,
         "liveBytesAfterCall": 0,
@@ -140,10 +140,10 @@
       "warmupIterations": 10,
       "iterations": 100,
       "timingReference": {
-        "optimizedCompileNs": 5383625,
-        "runtimeCompileNs": 40792,
-        "coldInstantiationNs": 109417,
-        "medianNs": 486125
+        "optimizedCompileNs": 5254791,
+        "runtimeCompileNs": 38500,
+        "coldInstantiationNs": 305041,
+        "medianNs": 634541
       }
     },
     {
@@ -155,23 +155,23 @@
       "expected": 54400,
       "arenaBytes": 1048576,
       "rawArtifact": {
-        "wasmSha256": "3c4ee2d2622a594e536c25f6c8ce60b6ecbee293686492b7acb40c053a906d70",
-        "wasmBytes": 33874,
-        "zstdBytes": 7596
+        "wasmSha256": "ca567f507ffb0bac81307f0707509bd24e1df8717208eccc95af0ed0af749173",
+        "wasmBytes": 34363,
+        "zstdBytes": 8005
       },
       "optimizedArtifact": {
-        "wasmSha256": "047833a1f5589ac724cf1b38405f33918d7e49ea0de5e4f3756e9fb3fec94bd7",
-        "wasmBytes": 4738,
-        "zstdBytes": 1519
+        "wasmSha256": "50d8ece56a4b77e1d9c55d0e5a74cddc63639509b11b5e2bf23cb64578d6afe1",
+        "wasmBytes": 4281,
+        "zstdBytes": 1507
       },
       "instrumentedArtifact": {
-        "wasmSha256": "4e1b9e48eea3759eb083711f09b7403b2bf1eef205b6f2c7beaa0d4556c579c4",
-        "wasmBytes": 5104,
-        "zstdBytes": 1635
+        "wasmSha256": "204593a5f9c01f4cf1d0fc84bb7d027b6bcc3b0290cae14686df5e3ea7561094",
+        "wasmBytes": 4772,
+        "zstdBytes": 1667
       },
       "releaseReproducible": true,
       "memory": {
-        "peakBytes": 86400,
+        "peakBytes": 432,
         "allocationCount": 1200,
         "resetCount": 1,
         "liveBytesAfterCall": 0,
@@ -186,10 +186,10 @@
       "warmupIterations": 5,
       "iterations": 30,
       "timingReference": {
-        "optimizedCompileNs": 5331875,
-        "runtimeCompileNs": 47125,
-        "coldInstantiationNs": 15250,
-        "medianNs": 482041
+        "optimizedCompileNs": 6091958,
+        "runtimeCompileNs": 68666,
+        "coldInstantiationNs": 121333,
+        "medianNs": 548167
       }
     }
   ]

@@ -58,7 +58,7 @@ Checker behavior today, confirmed with the compiler:
 
 | Source | Result |
 |---|---|
-| `text \|> { it \|> string_length }` | accepted |
+| `text { it \|> string_length }`, and the same with `\|>` before the brace | accepted |
 | `it` used twice inside that scope | affine violation |
 | a named scope binder `{ \|t\| ... }` used twice | affine violation |
 | a function parameter used twice | affine violation |
@@ -66,6 +66,8 @@ Checker behavior today, confirmed with the compiler:
 | two String fields read from one `val` record | affine violation |
 | two Int32 fields read from one `val` record | accepted |
 | a callback or a `while` body that reads an outer immutable String | rejected |
+| `(a, b) \|> { \|x, y\| ... }` | syntax error with a dedicated message |
+| `(a, b) { \|x, y\| ... }` | type error: lambda parameter types cannot be inferred |
 
 ## 2. Decided
 
@@ -107,21 +109,34 @@ Three kinds of block receive names:
 
 | Block | Names it receives |
 |---|---|
-| A scope opened from a value, `value \|> { ... }` | `it`, or the binder in `{ \|name\| ... }` |
+| A scope opened from a value, `value { ... }` | `it`, or the binder in `{ \|name\| ... }` |
 | A `match` arm | the names bound by the arm's pattern |
 | A block given to a verb such as `fold` or `map` | its binders, or `it` |
 
 When the block ends, the name is gone. `val` bindings and function parameters
 are used once. To use one of them several times, open a scope from it.
 
-`it` follows the same rule in every block. A rule under which `it` could be
-used many times after `|>` and once inside `map { ... }` was considered and not
-chosen (Section 6).
+The scope opened from a value is written `value { ... }`, with the brace on the
+same line as the value. `value |> { ... }` is the same scope written across
+lines. The specification defines the piped form as the same call as the
+same-line form, and this document does not change that.
 
-Several values can open one scope together: `(text, pad) |> { |text, pad| ... }`.
-This is a syntax error today and revises Decision 3 in
-`NAMING_AND_SYNTAX_DECISIONS.md`. The number of binders must match the number
-of values, and `it` is not available in this form.
+`it` follows the same rule in every block. A rule under which `it` could be
+used many times in a scope opened from a value and once inside `map { ... }`
+was considered and not chosen (Section 6).
+
+Several values can open one scope together:
+
+```rust
+(text, pad) { |text, pad| ... }
+
+(text, pad)
+    |> { |text, pad| ... }
+```
+
+Neither spelling is accepted today (Section 1). Allowing them revises Decision
+3 in `NAMING_AND_SYNTAX_DECISIONS.md`. The number of binders must match the
+number of values, and `it` is not available in this form.
 
 Because values are immutable (Section 2, point 5), there is no restriction on
 how a received name is used inside its block. It can be passed to any function,
@@ -174,20 +189,20 @@ that the specification lists as future syntax.
 @App
 fun handle: (request: Request) -> Response = {
     val Request { path, headers, body } = request
-    val trace = headers |> {
+    val trace = headers {
         ((it, "content-type") smap_get ?? "") != "application/json" then {
             return Response { status: 415, body: "unsupported media type" }
         }
         (it, "x-trace") smap_get ?? "-"
     }
-    val user_id = body |> {
+    val user_id = body {
         (it |> string_length) > 4096 then {
             return Response { status: 413, body: "payload too large" }
         }
         it |> parse_user_id ?? return Response { status: 400, body: "bad request" }
     }
     val user = (pool, user_id) pool_find_user ?? return Response { status: 404, body: "not found" }
-    user.name |> {
+    user.name {
         (logger, "[" + trace + "] found user " + it) log_info
         Response { status: 200, body: path + ": hello, " + it }
     }
@@ -217,7 +232,8 @@ found match {
 Opening a scope from a value is in the first README of the project
 (2023-11-08, commit `9a19325`). That README calls the language scope-based,
 states that every function is a scope, and shows `scopeA { numA print }`,
-`scopeA + scopeB { ... }`, and a block that receives the result of a call. It
+`scopeA + scopeB { ... }`, and a block that receives the result of a call. The
+same-line form `value { ... }` is what remains of that spelling. The README
 also has a section on restricted scopes, in which only permitted functions can
 be called.
 
@@ -293,7 +309,8 @@ given to a verb is used once, like a `val`. It keeps the lifetime of a name as
 short as possible and puts every place of repeated use behind one construct.
 
 It was not chosen for two reasons. The rule for `it` would depend on the kind
-of block: many uses after `|>`, one use inside `map { ... }`. And in the two
+of block: many uses in a scope opened from a value, one use inside
+`map { ... }`. And in the two
 most common blocks of the language, a writer who uses a received name twice
 would have to choose between destructuring, opening another scope, and
 extracting a function.

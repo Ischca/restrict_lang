@@ -26,7 +26,7 @@ reduce the choices open to downstream code, not add to them. The design record
 for how long a name stays usable is `docs/NAME_LIFETIME_DESIGN.md`.
 
 - **OSV (Object-Subject-Verb)**: Natural function composition: `value |> function`
-- **Affine Types**: Each variable can be used at most once (unless marked mutable)
+- **Affine Types**: Each name can be used at most once. A name that a block receives can be used any number of times inside that block (Section 7.4). Copy values and `mut val` bindings are exempt.
 - **Temporal Affine Types (TAT)**: Planned/experimental automatic resource cleanup with temporal scopes; outside the default v0.0.1 gate
 - **No Side Effects**: Expression statements must be pure
 - **Scope Lifetimes**: Each executing scope bounds temporary data; returned values survive in its enclosing execution, using compiler-managed arena storage
@@ -671,6 +671,16 @@ x match {
 }
 ```
 
+The names bound by an arm's pattern are received by that arm: inside the arm
+they may be used any number of times (Section 7.4).
+
+```rust
+found match {
+    Some(user) => { user.name + " <" + user.email + ">" }
+    None => { "" }
+}
+```
+
 ### 5.6 List/Array Literals
 ```rust
 [1, 2, 3]           // List literal
@@ -691,6 +701,16 @@ Point { x: 0, y: 0 }
 |x| x * 2           // Single parameter
 |x, y| x + y        // Multiple parameters
 |x: Int32| x + 1    // With type annotations
+```
+
+A lambda expression is a function value, so its parameters follow the rule for
+function parameters: a parameter whose type is not Copy can be used once
+(Section 7.4). To use an element several times, write the block form of
+Section 5.9 instead.
+
+```rust
+(names, |name| name + " / " + name) map    // ERROR: `name` is used twice
+names map { |name| name + " / " + name }   // OK: the block receives `name`
 ```
 
 ### 5.9 Scoped Verb Clauses
@@ -752,9 +772,13 @@ Rules:
   OSV object or tuple syntax.
 - Nested implicit focus scopes are rejected because two active `it` bindings
   make affine use and capture intent unclear. Name at least one scope binder.
-- Scope statements, the final result expression, captures, affine consumption,
-  temporal escape checks, and type inference follow the ordinary block and
-  lambda rules. The syntax does not grant captures additional uses.
+- The scope receives its binders: `it`, or the names in `{ |left, right| ... }`,
+  may be used any number of times inside the scope (Section 7.4). This is the
+  one point where a scope differs from the lambda expression it elaborates
+  through; a lambda expression's parameters are used once.
+- Scope statements, the final result expression, captures, temporal escape
+  checks, and type inference follow the ordinary block and lambda rules. The
+  syntax does not grant captures additional uses.
 - A scoped clause may execute its body zero, one, or many times according to
   the receiving function's contract. The braces express a lexical scope, not
   a guarantee of immediate or single execution.
@@ -824,6 +848,15 @@ Rules:
   diagnostic in this position.
 - The scope is an ordinary lexical lambda scope. It does not extend a temporal,
   arena, resource, or host-capability lifetime.
+- The scope receives its binder, so the binder may be used any number of times
+  inside the scope (Section 7.4). The object itself is used once, by opening
+  the scope. This is how a value is read more than once:
+
+  ```rust
+  val shown = text {
+      ((it |> string_length) > 80) then { "long: " + it } else { it }
+  }
+  ```
 - Exact-once application permits the same affine captures as an ordinary
   immediate unary lambda call. The usual affine and temporal checks still
   apply inside the body.
@@ -1269,6 +1302,61 @@ juxtaposition and anonymous scopes do not cross line breaks (Section 1.6).
 Semicolons (`;`) are optional and are only needed when placing multiple
 statements on the same line or when explicitly discarding a block's final
 expression as `()`.
+
+### 7.4 Name Use
+
+> A name can be used once. A name that a block receives can be used any number
+> of times inside that block.
+
+**Names used once.** A `val` binding (including each name bound by a
+destructuring `val`), a function parameter, and a parameter of a lambda
+expression (`|x| ...`) can be used at most once when the type is not Copy. A
+second use is an affine violation.
+
+**Received names.** Two kinds of block receive names:
+
+| Block | Names it receives |
+|---|---|
+| A scope written `{ ... }` or `{ |a, b| ... }`: an anonymous scope opened from a value (`value { ... }`, `value |> { ... }`) or a scoped verb clause (`values map { ... }`, `(values, 0) fold { |sum, value| ... }`) | `it`, or the binders in the header |
+| A `match` arm | the names bound by the arm's pattern |
+
+A received name:
+
+- may be used any number of times inside its block, including inside nested
+  blocks, `then`/`else` branches, nested `match` arms, and `while` conditions
+  and bodies within that block;
+- is not consumed by a use, whatever its type, and reading a field of a
+  received record does not consume the record;
+- is immutable: it cannot be assigned;
+- no longer exists when the block ends.
+
+To use a `val` or a parameter several times, open a scope from it. The value
+is used once, to open the scope, and the scope's binder is then a received
+name:
+
+```rust
+fun describe: (text: String) -> String = {
+    text {
+        ((it |> string_length) > 80) then { "long: " + it } else { it }
+    }
+}
+```
+
+**Exempt from the rule.** A value of a Copy type (the scalars `Int32`,
+`Int64`, `Float64`, `Boolean`, `Char`, `Unit`, and other Copy values such as
+payload-free enums) may be used any number of times through any name. A
+`mut val` binding may be read any number of times.
+
+**Captures are unchanged.** A scope or lambda that may execute more than once
+(`map`, `filter`, `fold` on a list, or a `while` body calling a stored
+callable) may capture only immutable Copy bindings (Section 5.9). This applies
+to received names too: a received `String` cannot be captured by a nested
+`map` scope. A stored lambda expression may capture a received name, and the
+capture does not consume it.
+
+Values are immutable, so several uses of one received name are several
+references to the same value. The design record is
+`docs/NAME_LIFETIME_DESIGN.md`.
 
 ## 8. Record Types
 

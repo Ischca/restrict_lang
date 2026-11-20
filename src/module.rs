@@ -1447,6 +1447,7 @@ fn rename_expr(
                     &lambda_bound,
                 )),
                 implicit_focus: lambda.implicit_focus,
+                block_form: lambda.block_form,
             }))
         }
         ExprKind::Await(expr) => Expr::new(ExprKind::Await(Box::new(rename_expr(

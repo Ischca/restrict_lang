@@ -36,7 +36,7 @@ longer available.
 
 ## Mutable Bindings
 
-Use `mut val` when a local binding needs repeated assignment or repeated use.
+Use `mut val` when a local binding needs repeated assignment.
 
 ```restrict
 fun main: () -> Int32 = {
@@ -49,6 +49,52 @@ fun main: () -> Int32 = {
 
 `mut val` is a local choice. It should not replace API designs that naturally
 move values through a pipeline.
+
+## Blocks Receive Their Names
+
+A name can be used once. A name that a block receives can be used any number
+of times inside that block. Two kinds of block receive names: a scope written
+`{ ... }` or `{ |name| ... }`, and a `match` arm.
+
+To read a value more than once, open a scope from it. The value is used once,
+to open the scope. Inside the scope, `it` is a received name:
+
+```restrict
+fun describe: (text: String) -> String = {
+    text {
+        ((it |> string_length) > 80) then { "long: " + it } else { it }
+    }
+}
+
+fun main: () -> Int32 = {
+    "ready" |> describe |> string_length
+}
+```
+
+The same holds for a scope given to a verb such as `map`, and for the names a
+`match` arm binds:
+
+```restrict
+record User { name: String, email: String }
+
+fun label: (found: Option<User>) -> String = {
+    found match {
+        Some(user) => { user.name + " <" + user.email + ">" }
+        None => { "" }
+    }
+}
+
+fun main: () -> Int32 = {
+    val names = ["ada", "grace"]
+    val doubled = names map { it + " / " + it }
+    doubled |> list_length
+}
+```
+
+When the block ends, the name is gone. A `val`, a function parameter, and a
+parameter of a lambda expression such as `|name| name + name` are still used
+once: a lambda expression is a function value, so its parameters follow the
+rule for function parameters.
 
 ## Functions Consume Arguments
 

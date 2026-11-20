@@ -1,6 +1,6 @@
 # Name Lifetime Design
 
-**Status**: Sections 2 and 3 are decided. Section 4 lists what is still open. Nothing in this document is implemented.
+**Status**: Sections 2 and 3 are decided. Section 4 lists what is still open. The rule of Section 3 is implemented in the type checker and specified in `LANGUAGE_SPECIFICATION.md` Section 7.4, except for opening one scope from several values. Nothing else in this document is implemented.
 **Discussion date**: 2026-11-20
 **Scope**: How long a name stays usable, how the same value is read more than once, shared and mutable data, and where copying is reduced
 
@@ -93,6 +93,11 @@ These points were decided by the language author during the discussion.
 7. **The "one statement" rule is dropped.** That rule allowed any number of
    reads inside a single statement.
 8. **The rule in Section 3 is adopted.**
+9. **Parameters of a lambda expression are used once.** A lambda written as
+   `|x| expression` is a function value, so its parameters follow the rule for
+   function parameters. Only the block form, `{ ... }` or `{ |x| ... }`,
+   receives its names. Extracting a lambda expression into a named function
+   therefore does not change what the checker accepts.
 
 Notation that was shown and rejected: a quote suffix for facts (`text'len`)
 and a ruled line between stages (`━━`). Notation that was set aside for now: a
@@ -181,9 +186,11 @@ fun handle: (pool: Pool, logger: Logger, request: Request) -> Response = {
 }
 ```
 
-Under the rule. The grammar is the current grammar, but the checker rejects it
-today because `it` is used twice. `@App` is the function-level context binding
-that the specification lists as future syntax.
+Under the rule. The grammar is the current grammar. The checker now accepts
+the repeated uses of `it`, but still rejects this handler, because `return`
+inside an opened scope leaves the scope and not the function (Section 4).
+`@App` is the function-level context binding that the specification lists as
+future syntax.
 
 ```rust
 @App
@@ -239,9 +246,16 @@ be called.
 
 ## 4. Open questions
 
-- **Lambda parameters.** A lambda written as `|x| expression` is a function
-  value, not a block given to a verb. Whether its parameters follow the rule
-  for function parameters or the rule for block binders was not discussed.
+- **Leaving a function from inside an opened scope.** `return` inside
+  `value { ... }` leaves the scope, not the enclosing function, because the
+  scope elaborates to a lambda. The handler in Section 3 returns a `Response`
+  from inside `headers { ... }` and is rejected today with a type mismatch
+  for that reason, independently of the name rule.
+- **Captures by repeated scopes.** A received name whose type is not Copy
+  cannot be captured by a nested `map`, `filter`, or `fold` scope, because a
+  scope that may run more than once may capture only immutable Copy bindings.
+  `text { |t| users map { |u| u.name + t } }` is rejected. The rule on received
+  names did not change this.
 - **The grammar for opening one scope from several values.** The form is
   decided (Section 3). The grammar change and its interaction with argument
   tuples are not written.

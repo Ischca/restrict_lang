@@ -254,8 +254,12 @@ fn test_pattern_binding_affine_types() {
     "#;
 
     let result = compile_and_test(source);
-    // Should fail due to affine type violation
-    assert!(result.is_err());
+    // A name bound by a `match` arm pattern is received by the arm, so it can
+    // be used any number of times inside the arm.
+    assert!(
+        result.is_ok(),
+        "a match arm name may be used several times: {result:?}"
+    );
 }
 
 #[test]

@@ -1061,6 +1061,7 @@ fn lambda_expr(input: &str) -> ParseResult<'_, Expr> {
                 params: Vec::new(),
                 body: Box::new(body),
                 implicit_focus: false,
+                block_form: false,
             })),
         ));
     }
@@ -1075,6 +1076,7 @@ fn lambda_expr(input: &str) -> ParseResult<'_, Expr> {
             params,
             body: Box::new(body),
             implicit_focus: false,
+            block_form: false,
         })),
     ))
 }
@@ -1144,6 +1146,7 @@ fn scoped_lambda_block_unspanned(input: &str) -> ParseResult<'_, Expr> {
             params,
             body: Box::new(body),
             implicit_focus,
+            block_form: true,
         })),
     ))
 }

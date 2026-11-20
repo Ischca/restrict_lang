@@ -103,9 +103,48 @@ val saved = "raw data"
 
 ## 複数回使いたい場合
 
+### 値からスコープを開く
+
+名前は1回だけ使えます。ブロックが受け取った名前は、そのブロックの中で何度でも使えます。名前を受け取るブロックは2種類あります。`{ ... }` または `{ |name| ... }` と書くスコープと、`match` の腕です。
+
+値を複数回読むときは、その値からスコープを開きます。値は、スコープを開くために1回使われます。スコープの中の `it` は、受け取った名前です。
+
+```restrict
+fun describe: (text: String) -> String = {
+    text {
+        ((it |> string_length) > 80) then { "long: " + it } else { it }
+    }
+}
+
+fun main: () -> Int32 = {
+    "ready" |> describe |> string_length
+}
+```
+
+`map` などの動詞に渡すスコープと、`match` の腕が束縛した名前も同じです。
+
+```restrict
+record User { name: String, email: String }
+
+fun label: (found: Option<User>) -> String = {
+    found match {
+        Some(user) => { user.name + " <" + user.email + ">" }
+        None => { "" }
+    }
+}
+
+fun main: () -> Int32 = {
+    val names = ["ada", "grace"]
+    val doubled = names map { it + " / " + it }
+    doubled |> list_length
+}
+```
+
+ブロックが終わると、その名前は無くなります。`val`、関数の引数、`|name| name + name` のようなラムダ式の引数は、従来どおり1回だけ使えます。ラムダ式は関数の値なので、引数は関数の引数と同じ規則に従います。
+
 ### `mut val` を使う
 
-単純に同じ束縛を複数回読む必要がある場合は、可変束縛にします。
+再代入が必要な束縛は、可変束縛にします。同じ束縛を複数回読むためだけに使うこともできますが、その場合は上のスコープを使う書き方を勧めます。
 
 ```restrict
 mut val label = "ready";

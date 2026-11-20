@@ -1197,6 +1197,14 @@ pub struct LambdaExpr {
     /// and an explicitly bound lambda such as `map { |value| value + 1 }`.
     /// Type checking uses it to reject ambiguous nested implicit focus scopes.
     pub implicit_focus: bool,
+    /// True when the lambda was written in block form: `{ ... }` or
+    /// `{ |a, b| ... }`.
+    ///
+    /// A block receives its parameters, so the type checker lets a received
+    /// name be read any number of times inside the block. A lambda written as
+    /// an expression (`|x| x + 1`) leaves this false and its parameters follow
+    /// the function-parameter rule.
+    pub block_form: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -788,6 +788,10 @@ struct Variable {
     mutable: bool,
     callable_parameter: bool,
     used: bool, // For affine type checking
+    /// A name that a block received: a parameter of a block-form lambda or a
+    /// name bound by a `match` arm pattern. It may be read any number of times
+    /// inside its block, so reading it never consumes it.
+    received: bool,
     pending_inference_uses: usize,
     deferred: Option<DeferredBinding>,
     deferred_alias_group_id: Option<u64>,
@@ -3419,6 +3423,11 @@ impl TypeChecker {
                 return Ok(var.ty.clone());
             }
 
+            // A received name is read any number of times inside its block.
+            if var.received {
+                return Ok(var.ty.clone());
+            }
+
             if Self::contains_inference_internal_type(&var.ty) {
                 self.mark_var_pending_inference_use(scope_idx, name)?;
                 return Ok(var.ty.clone());
@@ -4307,6 +4316,35 @@ impl TypeChecker {
         self.bind_var_with_deferred(name, ty, mutable, None, None)
     }
 
+    /// Bind a name that a block receives. The name is immutable and may be
+    /// read any number of times until its scope ends.
+    fn bind_received_var(&mut self, name: String, ty: TypedType) -> Result<(), TypeError> {
+        self.bind_var(name.clone(), ty, false)?;
+        let var = self
+            .var_env
+            .last_mut()
+            .and_then(|scope| scope.get_mut(&name))
+            .ok_or(TypeError::UndefinedVariable(name))?;
+        var.received = true;
+        Ok(())
+    }
+
+    /// Bind a lambda parameter. Parameters of a block-form lambda are received
+    /// names. Parameters of a lambda written as an expression follow the
+    /// function-parameter rule and stay affine.
+    fn bind_lambda_param(
+        &mut self,
+        lambda: &LambdaExpr,
+        name: String,
+        ty: TypedType,
+    ) -> Result<(), TypeError> {
+        if lambda.block_form {
+            self.bind_received_var(name, ty)
+        } else {
+            self.bind_var(name, ty, false)
+        }
+    }
+
     fn bind_parameter(&mut self, name: String, ty: TypedType) -> Result<(), TypeError> {
         self.bind_var(name.clone(), ty, false)?;
         for scope in self.var_env.iter_mut().rev() {
@@ -4346,6 +4384,7 @@ impl TypeChecker {
                 mutable,
                 callable_parameter: false,
                 used: false,
+                received: false,
                 pending_inference_uses: 0,
                 deferred,
                 deferred_alias_group_id,
@@ -5931,7 +5970,7 @@ impl TypeChecker {
                 expected_params.and_then(|params| params.get(index).cloned())
             };
             if let Some(param_type) = param_type {
-                let _ = self.bind_var(param.name.clone(), param_type, false);
+                let _ = self.bind_lambda_param(lambda, param.name.clone(), param_type);
             }
         }
         let deps = self.collect_unannotated_function_deps_in_expr(
@@ -7107,7 +7146,7 @@ impl TypeChecker {
             } else {
                 self.type_var_generator.fresh_var()
             };
-            self.bind_var(param.name.clone(), param_type, false)?;
+            self.bind_lambda_param(lambda, param.name.clone(), param_type)?;
         }
 
         let inferred_return_type = if Self::expr_requires_expected_type(&lambda.body) {
@@ -9432,7 +9471,7 @@ impl TypeChecker {
         self.insert_scope_sentinel("$return_type", return_type.as_ref().clone());
         for (param, param_type) in lambda.params.iter().zip(params.iter()) {
             let param_type = self.resolve_lambda_param_type(param, param_type, substitution)?;
-            self.bind_var(param.name.clone(), param_type, false)?;
+            self.bind_lambda_param(lambda, param.name.clone(), param_type)?;
         }
 
         let body_result = self.check_expr_with_expected(&lambda.body, Some(return_type.as_ref()));
@@ -9760,7 +9799,7 @@ impl TypeChecker {
                 cur_ty = self.record_field_type(&cur_ty, field_name)?;
             }
 
-            if var.mutable {
+            if var.mutable || var.received {
                 return Ok(cur_ty);
             }
 
@@ -11996,6 +12035,7 @@ impl TypeChecker {
                     ty,
                     mutable: false,
                     used: false,
+                    received: false,
                     deferred: None,
                     deferred_alias_group_id: None,
                     was_deferred_callable: false,
@@ -12532,7 +12572,7 @@ impl TypeChecker {
         match pattern {
             Pattern::Wildcard => Ok(()),
             Pattern::Ident(name) => {
-                self.bind_var(name.clone(), ty.clone(), false)?;
+                self.bind_received_var(name.clone(), ty.clone())?;
                 Ok(())
             }
             Pattern::Literal(_) => Ok(()),
@@ -12667,7 +12707,7 @@ impl TypeChecker {
                         if rest_name != "_" {
                             let rest_type =
                                 self.ensure_residual_record_type(type_name, fields, ty)?;
-                            self.bind_var(rest_name.clone(), rest_type, false)?;
+                            self.bind_received_var(rest_name.clone(), rest_type)?;
                         }
                     }
                 }
@@ -13311,7 +13351,7 @@ impl TypeChecker {
                 let param_type =
                     self.resolve_lambda_param_type(param, &params[i], &mut substitution)?;
                 param_types.push(param_type.clone());
-                self.bind_var(param.name.clone(), param_type, false)?;
+                self.bind_lambda_param(lambda, param.name.clone(), param_type)?;
             }
 
             Some(return_type.as_ref())
@@ -13327,7 +13367,7 @@ impl TypeChecker {
                 };
                 let param_type = self.convert_type(type_annotation)?;
                 annotated_param_types.push(param_type.clone());
-                self.bind_var(param.name.clone(), param_type, false)?;
+                self.bind_lambda_param(lambda, param.name.clone(), param_type)?;
             }
             param_types = annotated_param_types;
             None

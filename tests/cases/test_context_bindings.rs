@@ -1,3 +1,4 @@
+use restrict_lang::ir::builder::build_checked_ir;
 use restrict_lang::{parse_program, TypeChecker, WasmCodeGen, WasmTargetProfile};
 use wasmi::{Engine, Linker, Module, Store};
 
@@ -90,12 +91,14 @@ fun main: () -> Int32 = {
 fn run_context_program(source: &str, expected: i32) {
     let (remaining, program) = parse_program(source).expect("context program parses");
     assert!(remaining.trim().is_empty(), "remaining source: {remaining}");
-    TypeChecker::new()
+    let mut checker = TypeChecker::new();
+    checker
         .check_program(&program)
         .expect("context program typechecks");
+    let checked_ir = build_checked_ir(&program, &checker).expect("checked IR should build");
     let wat = WasmCodeGen::new()
         .with_target_profile(WasmTargetProfile::WasmCore)
-        .generate(&program)
+        .generate_checked(&program, &checked_ir)
         .expect("context program generates");
     let wasm = wat::parse_str(&wat).expect("context program is valid WAT");
     wasmparser::Validator::new()

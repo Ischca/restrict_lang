@@ -1,7 +1,8 @@
+use restrict_lang::ir::builder::build_checked_ir;
 use restrict_lang::{parse_program, TypeChecker, WasmCodeGen};
 use wasmi::{Caller, Engine, Instance, Linker, Module, Store};
 
-fn parse_and_check(source: &str) -> restrict_lang::ast::Program {
+fn parse_and_check(source: &str) -> (restrict_lang::ast::Program, TypeChecker) {
     let (remaining, ast) = parse_program(source).expect("source should parse");
     assert!(
         remaining.trim().is_empty(),
@@ -13,13 +14,16 @@ fn parse_and_check(source: &str) -> restrict_lang::ast::Program {
         .check_program(&ast)
         .expect("source should type check");
 
-    ast
+    (ast, type_checker)
 }
 
 fn compile_to_wat(source: &str) -> String {
-    let ast = parse_and_check(source);
+    let (ast, type_checker) = parse_and_check(source);
     let mut codegen = WasmCodeGen::new();
-    codegen.generate(&ast).expect("source should generate WAT")
+    let checked_ir = build_checked_ir(&ast, &type_checker).expect("checked IR should build");
+    codegen
+        .generate_checked(&ast, &checked_ir)
+        .expect("source should generate WAT")
 }
 
 fn instantiate(source: &str) -> Result<(Store<()>, Instance), Box<dyn std::error::Error>> {

@@ -1,5 +1,6 @@
 use quickcheck::{Arbitrary, Gen, QuickCheck};
-use restrict_lang::{parse_program, type_check, Program, WasmCodeGen};
+use restrict_lang::ir::builder::build_checked_ir;
+use restrict_lang::{parse_program, type_check, Program, TypeChecker, WasmCodeGen};
 
 #[derive(Clone, Debug)]
 struct ValidProgram(String);
@@ -76,12 +77,17 @@ fn prop_generated_programs_generate_wat(prog: ValidProgram) -> bool {
         Err(_) => return false,
     };
 
-    if type_check(&program).is_err() {
+    let mut checker = TypeChecker::new();
+    if checker.check_program(&program).is_err() {
         return false;
     }
 
+    let checked_ir = match build_checked_ir(&program, &checker) {
+        Ok(checked_ir) => checked_ir,
+        Err(_) => return false,
+    };
     let mut codegen = WasmCodeGen::new();
-    match codegen.generate(&program) {
+    match codegen.generate_checked(&program, &checked_ir) {
         Ok(wat) => wat.contains("(module") && wat.contains("(func"),
         Err(_) => false,
     }

@@ -1,3 +1,4 @@
+use restrict_lang::ir::builder::build_checked_ir;
 use restrict_lang::{parse_program, TypeChecker, WasmCodeGen};
 
 // Test helper to verify recursive function compilation
@@ -11,8 +12,9 @@ fn test_recursive_program(input: &str, expected_function: &str) {
         .expect("Should type check recursive program");
 
     let mut codegen = WasmCodeGen::new();
+    let checked_ir = build_checked_ir(&program, &checker).expect("checked IR should build");
     let wat_code = codegen
-        .generate(&program)
+        .generate_checked(&program, &checked_ir)
         .expect("Should generate WASM for recursive program");
 
     assert!(
@@ -70,7 +72,8 @@ fn test_fibonacci_recursive_function() {
     let mut checker = TypeChecker::new();
     checker.check_program(&program).unwrap();
     let mut codegen = WasmCodeGen::new();
-    let wat_code = codegen.generate(&program).unwrap();
+    let checked_ir = build_checked_ir(&program, &checker).expect("checked IR should build");
+    let wat_code = codegen.generate_checked(&program, &checked_ir).unwrap();
 
     let call_count = wat_code.matches("call $fibonacci").count();
     assert!(
@@ -115,8 +118,9 @@ fn test_mutually_recursive_functions() {
         .expect("Should type check mutual recursion");
 
     let mut codegen = WasmCodeGen::new();
+    let checked_ir = build_checked_ir(&program, &checker).expect("checked IR should build");
     let wat_code = codegen
-        .generate(&program)
+        .generate_checked(&program, &checked_ir)
         .expect("Should generate WASM for mutual recursion");
 
     // Check that both functions are defined and call each other
@@ -155,7 +159,8 @@ fn test_tail_recursive_function() {
     let mut checker = TypeChecker::new();
     checker.check_program(&program).unwrap();
     let mut codegen = WasmCodeGen::new();
-    let wat_code = codegen.generate(&program).unwrap();
+    let checked_ir = build_checked_ir(&program, &checker).expect("checked IR should build");
+    let wat_code = codegen.generate_checked(&program, &checked_ir).unwrap();
 
     assert!(wat_code.contains("(func $fact"));
     assert!(wat_code.contains("call $factorial_tail"));
@@ -211,7 +216,8 @@ fn test_deeply_nested_recursion() {
     let mut checker = TypeChecker::new();
     checker.check_program(&program).unwrap();
     let mut codegen = WasmCodeGen::new();
-    let wat_code = codegen.generate(&program).unwrap();
+    let checked_ir = build_checked_ir(&program, &checker).expect("checked IR should build");
+    let wat_code = codegen.generate_checked(&program, &checked_ir).unwrap();
 
     let call_count = wat_code.matches("call $ackermann").count();
     assert!(

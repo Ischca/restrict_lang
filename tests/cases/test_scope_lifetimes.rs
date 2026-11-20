@@ -1,3 +1,4 @@
+use restrict_lang::ir::builder::build_checked_ir;
 use restrict_lang::{
     parse_program, TypeChecker, WasmCodeGen, WasmOptimizationLevel, WasmTargetProfile,
 };
@@ -14,12 +15,14 @@ fn instantiate_with_options(
 ) -> (Store<()>, Instance) {
     let (rest, ast) = parse_program(source).expect("current syntax parses");
     assert!(rest.trim().is_empty(), "remaining source: {rest}");
-    TypeChecker::new().check_program(&ast).expect("typechecks");
+    let mut checker = TypeChecker::new();
+    checker.check_program(&ast).expect("typechecks");
+    let checked_ir = build_checked_ir(&ast, &checker).expect("checked IR should build");
     let wat = WasmCodeGen::new()
         .with_target_profile(WasmTargetProfile::WasmCore)
         .with_optimization_level(optimization)
         .with_memory_instrumentation(instrument_memory)
-        .generate(&ast)
+        .generate_checked(&ast, &checked_ir)
         .expect("generates");
     let wasm = wat::parse_str(&wat).unwrap_or_else(|e| panic!("{e}\n{wat}"));
     wasmparser::Validator::new()
@@ -419,11 +422,11 @@ export fun run: () -> Int32 = {
 "#;
     let (rest, ast) = parse_program(source).expect("current syntax parses");
     assert!(rest.trim().is_empty());
-    TypeChecker::new()
-        .check_program(&ast)
-        .expect("value checks succeed");
+    let mut checker = TypeChecker::new();
+    checker.check_program(&ast).expect("value checks succeed");
+    let checked_ir = build_checked_ir(&ast, &checker).expect("checked IR should build");
     let error = WasmCodeGen::new()
-        .generate(&ast)
+        .generate_checked(&ast, &checked_ir)
         .expect_err("unvalidated destructor storage must fail closed");
     assert!(error
         .to_string()
@@ -492,8 +495,12 @@ export fun run: (n: Int32) -> Int32 = {
     )
     .expect("current syntax parses");
     assert!(rest.trim().is_empty());
-    TypeChecker::new().check_program(&ast).expect("typechecks");
-    let wat = WasmCodeGen::new().generate(&ast).expect("generates");
+    let mut checker = TypeChecker::new();
+    checker.check_program(&ast).expect("typechecks");
+    let checked_ir = build_checked_ir(&ast, &checker).expect("checked IR should build");
+    let wat = WasmCodeGen::new()
+        .generate_checked(&ast, &checked_ir)
+        .expect("generates");
     let wasm = wat::parse_str(wat).unwrap();
     wasmparser::Validator::new().validate_all(&wasm).unwrap();
     let engine = Engine::default();

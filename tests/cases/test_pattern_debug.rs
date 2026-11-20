@@ -1,5 +1,6 @@
 #[test]
 fn test_debug_pattern() {
+    use restrict_lang::ir::builder::build_checked_ir;
     use restrict_lang::{parse_program, TypeChecker, WasmCodeGen};
 
     let source = r#"
@@ -27,8 +28,9 @@ fn test_debug_pattern() {
         .expect("current Option syntax should type-check");
 
     let mut codegen = WasmCodeGen::new();
+    let checked_ir = build_checked_ir(&ast, &type_checker).expect("checked IR should build");
     let wat = codegen
-        .generate(&ast)
+        .generate_checked(&ast, &checked_ir)
         .expect("current Option syntax should generate WAT");
     assert!(wat.contains("(func $test_option"));
 }

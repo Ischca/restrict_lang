@@ -9,6 +9,7 @@
 //! instrumentation on and off, and instrumented runs must end with an empty
 //! arena after every host call.
 
+use restrict_lang::ir::builder::build_checked_ir;
 use restrict_lang::module::resolve_program_imports_with_base_dir;
 use restrict_lang::{
     parse_program, TypeChecker, WasmCodeGen, WasmOptimizationLevel, WasmTargetProfile,
@@ -25,14 +26,16 @@ fn instantiate(
     let outside_repo = std::env::temp_dir();
     let ast = resolve_program_imports_with_base_dir(ast, Some(&outside_repo))
         .unwrap_or_else(|e| panic!("imports: {e}"));
-    TypeChecker::new()
+    let mut checker = TypeChecker::new();
+    checker
         .check_program(&ast)
         .unwrap_or_else(|e| panic!("typechecks: {e}\n{source}"));
+    let checked_ir = build_checked_ir(&ast, &checker).expect("checked IR should build");
     let wat = WasmCodeGen::new()
         .with_target_profile(WasmTargetProfile::WasmCore)
         .with_optimization_level(optimization)
         .with_memory_instrumentation(instrument_memory)
-        .generate(&ast)
+        .generate_checked(&ast, &checked_ir)
         .unwrap_or_else(|e| panic!("generates: {e}\n{source}"));
     let wasm = wat::parse_str(&wat).unwrap_or_else(|e| panic!("{e}\n{wat}"));
     wasmparser::Validator::new()
@@ -1183,10 +1186,12 @@ export fun run: (n: Int32) -> Int32 = {
 fn wat_of(source: &str) -> String {
     let (rest, ast) = parse_program(source).expect("parses");
     assert!(rest.trim().is_empty(), "remaining source: {rest}");
-    TypeChecker::new().check_program(&ast).expect("typechecks");
+    let mut checker = TypeChecker::new();
+    checker.check_program(&ast).expect("typechecks");
+    let checked_ir = build_checked_ir(&ast, &checker).expect("checked IR should build");
     WasmCodeGen::new()
         .with_target_profile(WasmTargetProfile::WasmCore)
-        .generate(&ast)
+        .generate_checked(&ast, &checked_ir)
         .expect("generates")
 }
 

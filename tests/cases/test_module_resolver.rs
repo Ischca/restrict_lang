@@ -1,6 +1,7 @@
 use restrict_lang::ast::{ExprKind, ImportItems, Pattern, PipeTarget, TopDecl, Type};
 #[cfg(not(target_arch = "wasm32"))]
 use restrict_lang::dev_tools::{DevTools, DiagnosticSeverity};
+use restrict_lang::ir::builder::build_checked_ir;
 use restrict_lang::module::{
     parse_module_source_key, resolve_program_imports_for_file,
     resolve_program_imports_with_module_source_map, ModuleResolver,
@@ -198,8 +199,9 @@ fun main: () -> Int32 = {
         .expect("source-level exported record should type check after import");
 
     let mut codegen = WasmCodeGen::new();
+    let checked_ir = build_checked_ir(&resolved, &checker).expect("checked IR should build");
     let wat = codegen
-        .generate(&resolved)
+        .generate_checked(&resolved, &checked_ir)
         .expect("resolved record import should generate WAT");
     assert!(
         !wat.contains("(export \"ReleaseSlice\""),
@@ -606,8 +608,9 @@ fun main: () -> Int32 = {
         .expect("resolved program should type check");
 
     let mut codegen = WasmCodeGen::new();
+    let checked_ir = build_checked_ir(&resolved, &checker).expect("checked IR should build");
     let wat = codegen
-        .generate(&resolved)
+        .generate_checked(&resolved, &checked_ir)
         .expect("resolved program should generate WAT");
     assert!(wat.contains("(func $public_score"));
     assert!(wat.contains("call $public_score"));
@@ -942,8 +945,9 @@ export fun score: (value: Int32) -> Int32 = {
         .expect("virtual-module-resolved program should type check");
 
     let mut codegen = WasmCodeGen::new();
+    let checked_ir = build_checked_ir(&resolved, &checker).expect("checked IR should build");
     let wat = codegen
-        .generate(&resolved)
+        .generate_checked(&resolved, &checked_ir)
         .expect("virtual-module-resolved program should generate WAT");
     let internal_score = internal_module_name(&["modules", "release_scores"], "score");
     assert!(wat.contains(&format!("(func ${internal_score}")));
@@ -984,8 +988,9 @@ export fun wrap: <T>(value: T) = {
         .expect("generic inferred export should type check across module boundary");
 
     let mut codegen = WasmCodeGen::new();
+    let checked_ir = build_checked_ir(&resolved, &checker).expect("checked IR should build");
     let wat = codegen
-        .generate(&resolved)
+        .generate_checked(&resolved, &checked_ir)
         .expect("generic inferred export should monomorphize after import");
 
     assert!(
@@ -1089,8 +1094,9 @@ export fun evaluate_release: (input: ReleaseInput) -> Int32 = {
         .expect("resolved source imports should type check");
 
     let mut codegen = WasmCodeGen::new();
+    let checked_ir = build_checked_ir(&resolved, &checker).expect("checked IR should build");
     let wat = codegen
-        .generate(&resolved)
+        .generate_checked(&resolved, &checked_ir)
         .expect("resolved source imports should generate WAT");
 
     assert!(
@@ -1179,8 +1185,9 @@ fun main: () -> Int32 = {
         .expect("resolved program should type check");
 
     let mut codegen = WasmCodeGen::new();
+    let checked_ir = build_checked_ir(&resolved, &checker).expect("checked IR should build");
     let wat = codegen
-        .generate(&resolved)
+        .generate_checked(&resolved, &checked_ir)
         .expect("resolved program should generate WAT");
     assert!(wat.contains(&format!("(func ${internal_name}")));
     assert!(wat.contains("(func $score"));
@@ -1242,8 +1249,9 @@ fun main: () -> Int32 = {
         .expect("resolved program should type check");
 
     let mut codegen = WasmCodeGen::new();
+    let checked_ir = build_checked_ir(&resolved, &checker).expect("checked IR should build");
     let wat = codegen
-        .generate(&resolved)
+        .generate_checked(&resolved, &checked_ir)
         .expect("resolved program should generate WAT");
     let internal_score = internal_module_name(&["score_util"], "score");
     assert!(wat.contains(&format!("(func ${internal_score}")));
@@ -1343,8 +1351,9 @@ fun main: () -> Int32 = {
         .expect("resolved program with private context should type check");
 
     let mut codegen = WasmCodeGen::new();
+    let checked_ir = build_checked_ir(&resolved, &checker).expect("checked IR should build");
     let wat = codegen
-        .generate(&resolved)
+        .generate_checked(&resolved, &checked_ir)
         .expect("resolved program with private context should generate WAT");
     assert!(wat.contains(&format!(";; With context: {internal_policy}")));
     assert!(wat.contains("call $public_score"));
@@ -1440,8 +1449,9 @@ fun main: () -> Int32 = {
         .expect("resolved program with private impl should type check");
 
     let mut codegen = WasmCodeGen::new();
+    let checked_ir = build_checked_ir(&resolved, &checker).expect("checked IR should build");
     let wat = codegen
-        .generate(&resolved)
+        .generate_checked(&resolved, &checked_ir)
         .expect("resolved program with private impl should generate WAT");
     let risk_score = impl_method_symbol(&internal_signal, "risk_score");
     let risk_bucket = impl_method_symbol(&internal_signal, "risk_bucket");
@@ -1780,8 +1790,9 @@ export fun make_slice: (base: Int32, bonus: Int32) -> ReleaseSlice = {
         .expect("the imported record and factory signature should share one nominal type");
 
     let mut codegen = WasmCodeGen::new();
+    let checked_ir = build_checked_ir(&resolved, &checker).expect("checked IR should build");
     let wat = codegen
-        .generate(&resolved)
+        .generate_checked(&resolved, &checked_ir)
         .expect("split named imports should generate WAT");
     let (mut store, instance) = instantiate_wat("split named record imports", &wat);
     let score = instance
@@ -1846,8 +1857,9 @@ export fun evaluate_slice: (slice: ReleaseSlice) -> Int32 = {
         .expect("direct and transitive references should share one nominal record type");
 
     let mut codegen = WasmCodeGen::new();
+    let checked_ir = build_checked_ir(&resolved, &checker).expect("checked IR should build");
     let wat = codegen
-        .generate(&resolved)
+        .generate_checked(&resolved, &checked_ir)
         .expect("direct and transitive imports should generate WAT");
     let (mut store, instance) = instantiate_wat("direct and transitive record imports", &wat);
     let score = instance
@@ -1928,8 +1940,9 @@ export fun right_score: () -> Int32 = {
         .expect("collision-proof internal module names should type check");
 
     let mut codegen = WasmCodeGen::new();
+    let checked_ir = build_checked_ir(&resolved, &checker).expect("checked IR should build");
     let wat = codegen
-        .generate(&resolved)
+        .generate_checked(&resolved, &checked_ir)
         .expect("collision-proof internal module names should generate WAT");
     let (mut store, instance) = instantiate_wat("collision-proof module names", &wat);
     let score = instance
@@ -1985,8 +1998,9 @@ export fun public_score: () -> Int32 = {
         .check_program(&resolved)
         .expect("source/internal namespace separation should type check");
     let mut codegen = WasmCodeGen::new();
+    let checked_ir = build_checked_ir(&resolved, &checker).expect("checked IR should build");
     let wat = codegen
-        .generate(&resolved)
+        .generate_checked(&resolved, &checked_ir)
         .expect("source/internal namespace separation should generate WAT");
     assert!(wat.contains("$__rl$mod_6_policy_5_score"));
     assert!(wat.contains("$__rl_mod_6_policy_5_score"));
@@ -2063,8 +2077,9 @@ pub fun module_score: () -> Int32 = {
         .check_program(&resolved)
         .expect("both nominal types should satisfy the imported form");
     let mut codegen = WasmCodeGen::new();
+    let checked_ir = build_checked_ir(&resolved, &checker).expect("checked IR should build");
     let wat = codegen
-        .generate(&resolved)
+        .generate_checked(&resolved, &checked_ir)
         .expect("both generic form specializations should generate WAT");
 
     assert_eq!(
@@ -2443,8 +2458,9 @@ export fun source_parent_score: () -> Int32 = {{
         .check_program(&resolved)
         .expect("source-parent precedence program should type check");
     let mut codegen = WasmCodeGen::new();
+    let checked_ir = build_checked_ir(&resolved, &checker).expect("checked IR should build");
     let wat = codegen
-        .generate(&resolved)
+        .generate_checked(&resolved, &checked_ir)
         .expect("source-parent precedence program should generate WAT");
     let (mut store, instance) = instantiate_wat("source-parent precedence", &wat);
     let score = instance
@@ -2520,8 +2536,9 @@ export fun right_score: () -> Int32 = {
         .expect("diamond imports should type check");
 
     let mut codegen = WasmCodeGen::new();
+    let checked_ir = build_checked_ir(&resolved, &checker).expect("checked IR should build");
     let wat = codegen
-        .generate(&resolved)
+        .generate_checked(&resolved, &checked_ir)
         .expect("diamond imports should generate WAT");
     let internal_base = internal_module_name(&["shared_score"], "base_score");
     assert_eq!(
@@ -2589,8 +2606,9 @@ pub fun package_root_score: () -> Int32 = {
         .check_program(&resolved)
         .expect("package root and submodule imports should type check");
     let mut codegen = WasmCodeGen::new();
+    let checked_ir = build_checked_ir(&resolved, &checker).expect("checked IR should build");
     let wat = codegen
-        .generate(&resolved)
+        .generate_checked(&resolved, &checked_ir)
         .expect("package root and submodule imports should generate WAT");
     let (mut store, instance) = instantiate_wat("package root and submodule", &wat);
     let score = instance
@@ -2666,8 +2684,9 @@ pub fun package_local_score: () -> Int32 = {
         .check_program(&resolved)
         .expect("package-local import should type check");
     let mut codegen = WasmCodeGen::new();
+    let checked_ir = build_checked_ir(&resolved, &checker).expect("checked IR should build");
     let wat = codegen
-        .generate(&resolved)
+        .generate_checked(&resolved, &checked_ir)
         .expect("package-local import should generate WAT");
     let canonical_bonus = internal_module_name(&["local_utils", "detail"], "package_bonus");
     assert_eq!(
@@ -2842,8 +2861,9 @@ pub fun combined_package_score: () -> Int32 = {
         .check_program(&resolved)
         .expect("separate package roots should type check");
     let mut codegen = WasmCodeGen::new();
+    let checked_ir = build_checked_ir(&resolved, &checker).expect("checked IR should build");
     let wat = codegen
-        .generate(&resolved)
+        .generate_checked(&resolved, &checked_ir)
         .expect("separate package roots should generate WAT");
     for namespace in ["alpha_pkg", "beta_pkg"] {
         let internal_shared = internal_module_name(&[namespace, "detail"], "shared_score");

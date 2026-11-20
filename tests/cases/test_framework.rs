@@ -6,6 +6,7 @@
 /// - Code generation accuracy
 /// - Runtime behavior
 /// - Performance characteristics
+use restrict_lang::ir::builder::build_checked_ir;
 use restrict_lang::{parse_program, TypeChecker, WasmCodeGen};
 use std::collections::HashMap;
 
@@ -297,7 +298,9 @@ impl TestRunner {
                 }
 
                 let mut codegen = WasmCodeGen::new();
-                match codegen.generate(&program) {
+                let checked_ir =
+                    build_checked_ir(&program, &checker).expect("checked IR should build");
+                match codegen.generate_checked(&program, &checked_ir) {
                     Ok(wat) => {
                         let mut missing = Vec::new();
                         for pattern in patterns {

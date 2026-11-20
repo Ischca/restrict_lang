@@ -1,5 +1,6 @@
 #![cfg(feature = "tat")]
 
+use restrict_lang::ir::builder::build_checked_ir;
 use restrict_lang::{parse_program, TypeChecker, WasmCodeGen};
 
 fn compile(input: &str) -> Result<String, String> {
@@ -31,8 +32,10 @@ fn compile(input: &str) -> Result<String, String> {
         .map_err(|e| format!("Type error: {:?}", e))?;
 
     let mut codegen = WasmCodeGen::new();
+    let checked_ir =
+        build_checked_ir(&program, &checker).map_err(|e| format!("Checked IR error: {e:?}"))?;
     codegen
-        .generate(&program)
+        .generate_checked(&program, &checked_ir)
         .map_err(|e| format!("Codegen error: {:?}", e))
 }
 

@@ -1,4 +1,5 @@
 use restrict_lang::ast::{BinaryOp, ExprKind, TopDecl, Type};
+use restrict_lang::ir::builder::build_checked_ir;
 use restrict_lang::{parse_program, TypeChecker, WasmCodeGen};
 
 fn parse_source(source: &str) -> restrict_lang::ast::Program {
@@ -26,8 +27,9 @@ fn compile_to_wat(source: &str) -> String {
         .expect("source should type-check");
 
     let mut codegen = WasmCodeGen::new();
+    let checked_ir = build_checked_ir(&program, &checker).expect("checked IR should build");
     codegen
-        .generate(&program)
+        .generate_checked(&program, &checked_ir)
         .expect("source should generate WAT")
 }
 

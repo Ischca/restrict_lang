@@ -10,6 +10,7 @@
 //! newer one, `array_set` on an array of heap values, and the bindings that the
 //! root narrowing keeps or drops.
 
+use restrict_lang::ir::builder::build_checked_ir;
 use restrict_lang::module::resolve_program_imports_with_base_dir;
 use restrict_lang::{
     parse_program, TypeChecker, WasmCodeGen, WasmOptimizationLevel, WasmTargetProfile,
@@ -29,7 +30,8 @@ fn build(
     let outside_repo = std::env::temp_dir();
     let ast = resolve_program_imports_with_base_dir(ast, Some(&outside_repo))
         .unwrap_or_else(|e| panic!("imports: {e}"));
-    TypeChecker::new()
+    let mut checker = TypeChecker::new();
+    checker
         .check_program(&ast)
         .unwrap_or_else(|e| panic!("typechecks: {e}\n{source}"));
     let mut codegen = WasmCodeGen::new()
@@ -39,8 +41,9 @@ fn build(
     if let Some(bytes) = arena {
         codegen = codegen.with_arena_size_bytes(bytes).unwrap();
     }
+    let checked_ir = build_checked_ir(&ast, &checker).expect("checked IR should build");
     let wat = codegen
-        .generate(&ast)
+        .generate_checked(&ast, &checked_ir)
         .unwrap_or_else(|e| panic!("generates: {e}\n{source}"));
     let wasm = wat::parse_str(&wat).unwrap_or_else(|e| panic!("{e}\n{wat}"));
     wasmparser::Validator::new()
@@ -559,10 +562,12 @@ export fun run: (n: Int32) -> Int32 = {
 "#;
     let (rest, ast) = parse_program(source).expect("parses");
     assert!(rest.trim().is_empty());
-    TypeChecker::new().check_program(&ast).expect("typechecks");
+    let mut checker = TypeChecker::new();
+    checker.check_program(&ast).expect("typechecks");
+    let checked_ir = build_checked_ir(&ast, &checker).expect("checked IR should build");
     let wat = WasmCodeGen::new()
         .with_target_profile(WasmTargetProfile::WasmCore)
-        .generate(&ast)
+        .generate_checked(&ast, &checked_ir)
         .expect("generates");
     let start = wat.find("(func $run ").expect("run is emitted");
     let end = wat[start + 1..]

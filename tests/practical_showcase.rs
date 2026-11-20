@@ -1,4 +1,5 @@
 use restrict_lang::formatter::format_source;
+use restrict_lang::ir::builder::build_checked_ir;
 use restrict_lang::module::resolve_program_imports_with_base_dir;
 use restrict_lang::{parse_program, TypeChecker, WasmCodeGen};
 use std::fs;
@@ -271,8 +272,9 @@ export fun run_scoped_std_combinators: () -> Int32 = {
         .check_program(&resolved)
         .expect("scoped std combinators should type check");
     let mut codegen = WasmCodeGen::new();
+    let checked_ir = build_checked_ir(&resolved, &checker).expect("checked IR should build");
     let wat = codegen
-        .generate(&resolved)
+        .generate_checked(&resolved, &checked_ir)
         .expect("scoped std combinators should compile");
 
     let (mut store, instance) = instantiate_wat("scoped_std_combinators", &wat);

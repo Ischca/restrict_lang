@@ -1,3 +1,4 @@
+use restrict_lang::ir::builder::build_checked_ir;
 use restrict_lang::{parse_program, TypeChecker, WasmCodeGen};
 use wasmi::{Caller, Engine, Instance, Linker, Memory, Module, Store};
 
@@ -19,8 +20,10 @@ fn compile_to_wasm(source: &str) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("Type error: {e}"))?;
 
     let mut codegen = WasmCodeGen::new();
+    let checked_ir =
+        build_checked_ir(&ast, &type_checker).map_err(|e| format!("Checked IR error: {e:?}"))?;
     let wat = codegen
-        .generate(&ast)
+        .generate_checked(&ast, &checked_ir)
         .map_err(|e| format!("Codegen error: {e}"))?;
 
     wat::parse_str(&wat).map_err(|e| format!("Invalid generated WAT: {e}\n\n{wat}"))

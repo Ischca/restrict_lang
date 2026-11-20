@@ -2,6 +2,7 @@
 //! `() Level::Info`. Each position below is run in Wasm in both spellings and
 //! the results must agree.
 
+use restrict_lang::ir::builder::build_checked_ir;
 use restrict_lang::{
     check_v001_release_surface, parse_program, TypeChecker, WasmCodeGen, WasmTargetProfile,
 };
@@ -37,8 +38,9 @@ fn compile_to_wasm(source: &str) -> Vec<u8> {
         .unwrap_or_else(|err| panic!("release surface failed: {err}\n{source}"));
 
     let mut codegen = WasmCodeGen::new().with_target_profile(WasmTargetProfile::WasiP1);
+    let checked_ir = build_checked_ir(&program, &checker).expect("checked IR should build");
     let wat = codegen
-        .generate(&program)
+        .generate_checked(&program, &checked_ir)
         .unwrap_or_else(|err| panic!("codegen failed: {err}\n{source}"));
 
     let wasm = wat::parse_str(&wat).unwrap_or_else(|err| panic!("WAT parse failed: {err}\n{wat}"));

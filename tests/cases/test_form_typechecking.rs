@@ -1,3 +1,4 @@
+use restrict_lang::ir::builder::build_checked_ir;
 use restrict_lang::parser::parse_program;
 use restrict_lang::type_checker::TypeChecker;
 use restrict_lang::WasmCodeGen;
@@ -17,11 +18,14 @@ fn compile(source: &str) -> Result<String, String> {
     if !remaining.trim().is_empty() {
         return Err(format!("unparsed input: {remaining:?}"));
     }
-    TypeChecker::new()
+    let mut checker = TypeChecker::new();
+    checker
         .check_program(&program)
         .map_err(|error| error.to_string())?;
+    let checked_ir =
+        build_checked_ir(&program, &checker).map_err(|e| format!("Checked IR error: {e:?}"))?;
     WasmCodeGen::new()
-        .generate(&program)
+        .generate_checked(&program, &checked_ir)
         .map_err(|error| error.to_string())
 }
 

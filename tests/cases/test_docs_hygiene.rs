@@ -1,3 +1,4 @@
+use restrict_lang::ir::builder::build_checked_ir;
 use restrict_lang::{parse_program, TypeChecker, WasmCodeGen};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1959,8 +1960,9 @@ fn compile_doc_example_to_wat(label: &str, source: &str) -> String {
         .unwrap_or_else(|err| panic!("{label} should type-check: {err}"));
 
     let mut codegen = WasmCodeGen::new();
+    let checked_ir = build_checked_ir(&program, &type_checker).expect("checked IR should build");
     codegen
-        .generate(&program)
+        .generate_checked(&program, &checked_ir)
         .unwrap_or_else(|err| panic!("{label} should generate WAT: {err}"))
 }
 

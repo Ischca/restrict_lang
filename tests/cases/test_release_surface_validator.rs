@@ -1,6 +1,7 @@
 use std::fs;
 use std::process::Command;
 
+use restrict_lang::ir::builder::build_checked_ir;
 use restrict_lang::{
     check_release_surface as validate_release_surface, check_v001_release_surface, parse_program,
     HostAbiProfile, TypeChecker,
@@ -111,8 +112,9 @@ fun main: () -> String = {
     let (program, checker) = checked_program(source).expect("form source should type-check");
     check_v001_release_surface(&program, &checker)
         .expect("public form metadata should pass release validation");
+    let checked_ir = build_checked_ir(&program, &checker).expect("checked IR should build");
     let wat = restrict_lang::WasmCodeGen::new()
-        .generate(&program)
+        .generate_checked(&program, &checked_ir)
         .expect("public form metadata should compile without a host export");
     wat::parse_str(&wat).expect("generated form program should be valid WAT");
     assert!(wat.contains("source export form Labelled has no direct Wasm export"));

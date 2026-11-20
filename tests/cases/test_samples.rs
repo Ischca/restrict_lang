@@ -3,6 +3,7 @@
 //! This ensures that documentation examples, the web playground,
 //! and the canonical sample files all stay in sync with the compiler.
 
+use restrict_lang::ir::builder::build_checked_ir;
 use restrict_lang::{parse_program, TypeChecker, WasmCodeGen};
 use std::fs;
 use std::path::Path;
@@ -20,8 +21,10 @@ fn compile_sample(path: &Path) -> Result<String, String> {
         .map_err(|e| format!("Type error in {}: {}", path.display(), e))?;
 
     let mut codegen = WasmCodeGen::new();
+    let checked_ir =
+        build_checked_ir(&program, &checker).map_err(|e| format!("Checked IR error: {e:?}"))?;
     let wat = codegen
-        .generate(&program)
+        .generate_checked(&program, &checked_ir)
         .map_err(|e| format!("Codegen error in {}: {}", path.display(), e))?;
 
     Ok(wat)

@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
+use restrict_lang::ir::builder::build_checked_ir;
 use restrict_lang::module::{
     resolve_program_imports_with_base_dir, resolve_program_imports_with_module_source_map,
     ModuleResolver,
@@ -57,8 +58,10 @@ fn compile_with_std_to_wasm_options(
     let mut codegen = WasmCodeGen::new()
         .with_target_profile(profile)
         .with_optimization_level(opt_level);
+    let checked_ir =
+        build_checked_ir(&resolved, &checker).map_err(|e| format!("Checked IR error: {e:?}"))?;
     let wat = codegen
-        .generate(&resolved)
+        .generate_checked(&resolved, &checked_ir)
         .map_err(|err| format!("Codegen error: {err}"))?;
 
     let wasm = wat::parse_str(&wat).map_err(|err| format!("WAT parse error: {err}\n\n{wat}"))?;

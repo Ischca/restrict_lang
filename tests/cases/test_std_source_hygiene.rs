@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::Path;
 
+use restrict_lang::ir::builder::build_checked_ir;
 use restrict_lang::module::ModuleResolver;
 use restrict_lang::{
     check_v001_release_surface, parse_program, TypeChecker, WasmCodeGen, WasmTargetProfile,
@@ -51,8 +52,9 @@ fn shipped_std_modules_compile_through_typecheck_release_surface_and_wasm_codege
             WasmTargetProfile::WasmCore
         };
         let mut codegen = WasmCodeGen::new().with_target_profile(profile);
+        let checked_ir = build_checked_ir(&resolved, &checker).expect("checked IR should build");
         let wat = codegen
-            .generate(&resolved)
+            .generate_checked(&resolved, &checked_ir)
             .unwrap_or_else(|err| panic!("std.{module_name} should generate WAT: {err}"));
 
         let wasm = wat::parse_str(&wat)

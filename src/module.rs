@@ -1439,7 +1439,16 @@ fn rename_expr(
                 lambda_bound.insert(param.name.clone());
             }
             Expr::new(ExprKind::Lambda(crate::ast::LambdaExpr {
-                params: lambda.params,
+                params: lambda
+                    .params
+                    .into_iter()
+                    .map(|mut param| {
+                        param.type_annotation = param
+                            .type_annotation
+                            .map(|ty| rename_type(ty, rename_map, type_params));
+                        param
+                    })
+                    .collect(),
                 body: Box::new(rename_expr(
                     *lambda.body,
                     rename_map,
@@ -1475,13 +1484,27 @@ fn rename_expr(
         )))),
         ExprKind::Cast(cast) => Expr::new(ExprKind::Cast(crate::ast::CastExpr {
             expr: Box::new(rename_expr(*cast.expr, rename_map, type_params, bound)),
-            target: cast.target,
+            target: rename_type(cast.target, rename_map, type_params),
         })),
         ExprKind::RangeLit(range) => Expr::new(ExprKind::RangeLit(crate::ast::RangeLit {
             start: Box::new(rename_expr(*range.start, rename_map, type_params, bound)),
             end: Box::new(rename_expr(*range.end, rename_map, type_params, bound)),
         })),
-        literal => Expr::new(literal),
+        ExprKind::Return(value) => {
+            Expr::new(ExprKind::Return(value.map(|value| {
+                Box::new(rename_expr(*value, rename_map, type_params, bound))
+            })))
+        }
+        // These carry no name, type, or sub-expression to rename. Every other
+        // kind has an arm above, so a new `ExprKind` must be decided here.
+        literal @ (ExprKind::IntLit(_)
+        | ExprKind::FloatLit(_)
+        | ExprKind::StringLit(_)
+        | ExprKind::CharLit(_)
+        | ExprKind::BoolLit(_)
+        | ExprKind::Unit
+        | ExprKind::Break
+        | ExprKind::Continue) => Expr::new(literal),
     }
 }
 

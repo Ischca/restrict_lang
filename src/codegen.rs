@@ -15034,6 +15034,192 @@ impl WasmCodeGen {
         }
     }
 
+    /// The block-form lambda of a scope opened from values: `value { ... }`,
+    /// `(a, b) { |x, y| ... }`, and their piped spellings. The scope runs
+    /// inline, as a block, instead of as a closure call.
+    fn block_scope_lambda(call: &CallExpr) -> Option<&LambdaExpr> {
+        match &call.function.kind {
+            ExprKind::Lambda(lambda)
+                if lambda.block_form
+                    && !lambda.params.is_empty()
+                    && lambda.params.len() == call.args.len() =>
+            {
+                Some(lambda)
+            }
+            _ => None,
+        }
+    }
+
+    /// Storage name of a scope binder. The prefix has a `$`-free unique id, so
+    /// a binder never shares storage with an outer local of the same name.
+    fn scope_binder_local_name(scope_id: usize, index: usize, source_name: &str) -> String {
+        format!("__scope_{}_{}_{}", scope_id, index, source_name)
+    }
+
+    /// Source and Wasm type of each binder: the annotation if written, else
+    /// the type of the value in the same position.
+    fn block_scope_binder_types(
+        &self,
+        call: &CallExpr,
+        lambda: &LambdaExpr,
+    ) -> Result<Vec<(Type, WasmType)>, CodeGenError> {
+        lambda
+            .params
+            .iter()
+            .zip(call.args.iter())
+            .map(|(param, arg)| {
+                let source_ty = match &param.type_annotation {
+                    Some(annotation) => annotation.clone(),
+                    None => self.infer_expr_source_type(arg).ok_or_else(|| {
+                        CodeGenError::CannotInferType(format!(
+                            "cannot determine the type of the value bound to scope binder '{}'",
+                            param.name
+                        ))
+                    })?,
+                };
+                let wasm_ty = self.convert_type(&source_ty)?;
+                Ok((source_ty, wasm_ty))
+            })
+            .collect()
+    }
+
+    /// Declare the binders of an inline scope in the current emission scope.
+    /// Returns the previous record-type entries of the binder names, which
+    /// `restore_scope_binder_record_types` puts back when the scope ends.
+    fn enter_block_scope_binders(
+        &mut self,
+        scope_id: usize,
+        lambda: &LambdaExpr,
+        types: &[(Type, WasmType)],
+    ) -> Vec<(String, Option<String>)> {
+        let mut saved = Vec::new();
+        for (index, (param, (source_ty, wasm_ty))) in
+            lambda.params.iter().zip(types.iter()).enumerate()
+        {
+            let local_name = Self::scope_binder_local_name(scope_id, index, &param.name);
+            self.set_local_alias(&param.name, local_name.clone());
+            self.set_local_type(&param.name, *wasm_ty);
+            self.set_local_type(&local_name, *wasm_ty);
+            self.set_local_source_type(&param.name, source_ty.clone());
+            self.set_local_source_type(&local_name, source_ty.clone());
+            saved.push((param.name.clone(), self.var_types.get(&param.name).cloned()));
+            self.var_types.remove(&param.name);
+            self.register_record_var_type(&param.name, source_ty);
+            self.activate_local_binding(&param.name);
+        }
+        saved
+    }
+
+    fn restore_scope_binder_record_types(&mut self, saved: Vec<(String, Option<String>)>) {
+        for (name, previous) in saved.into_iter().rev() {
+            match previous {
+                Some(type_name) => {
+                    self.var_types.insert(name, type_name);
+                }
+                None => {
+                    self.var_types.remove(&name);
+                }
+            }
+        }
+    }
+
+    /// Declare the locals of a scope opened from values: the binders' storage,
+    /// then whatever the body declares.
+    fn collect_block_scope_locals(
+        &mut self,
+        call: &CallExpr,
+        lambda: &LambdaExpr,
+        locals: &mut Vec<(String, WasmType)>,
+        expected_source: Option<&Type>,
+    ) -> Result<(), CodeGenError> {
+        for arg in &call.args {
+            self.collect_locals_from_expr(arg, locals)?;
+        }
+        let scope_id = self.alloc_node_id(Self::ast_node_key(call.function.id, 2));
+        let types = self.block_scope_binder_types(call, lambda)?;
+        self.push_scope();
+        for (index, (param, (_, wasm_ty))) in lambda.params.iter().zip(types.iter()).enumerate() {
+            locals.push((
+                Self::scope_binder_local_name(scope_id, index, &param.name),
+                *wasm_ty,
+            ));
+        }
+        let saved = self.enter_block_scope_binders(scope_id, lambda, &types);
+        let result =
+            self.collect_locals_from_expr_with_expected(&lambda.body, locals, expected_source);
+        self.restore_scope_binder_record_types(saved);
+        self.pop_scope();
+        result
+    }
+
+    /// Generate a scope opened from values inline, as a block.
+    ///
+    /// The values are evaluated once each, left to right, into storage that
+    /// belongs to the scope, before any binder is visible: a value expression
+    /// still sees an outer name that a binder will shadow. The body is then
+    /// generated by the same path as any block expression, so scope lifetimes
+    /// and early exits (`return`, `break`, `continue`) behave as they do in a
+    /// nested block.
+    fn generate_block_scope_call(
+        &mut self,
+        call: &CallExpr,
+        lambda: &LambdaExpr,
+        expected_source: Option<&Type>,
+    ) -> Result<(), CodeGenError> {
+        let scope_id = self.alloc_node_id(Self::ast_node_key(call.function.id, 2));
+        let types = self.block_scope_binder_types(call, lambda)?;
+        for (index, ((param, arg), (source_ty, _))) in lambda
+            .params
+            .iter()
+            .zip(call.args.iter())
+            .zip(types.iter())
+            .enumerate()
+        {
+            if Self::is_unit_source_type(source_ty) {
+                self.generate_expr(arg)?;
+                if !self.expr_leaves_value(arg) && !self.expr_synthesizes_unit_value(arg) {
+                    self.output.push_str("    i32.const 0\n");
+                }
+            } else {
+                self.generate_expr_with_expected_source(arg, source_ty)?;
+            }
+            self.output.push_str(&format!(
+                "    local.set ${}\n",
+                Self::scope_binder_local_name(scope_id, index, &param.name)
+            ));
+        }
+
+        self.push_scope();
+        let saved = self.enter_block_scope_binders(scope_id, lambda, &types);
+        // The body is a block, generated in expression mode so that it always
+        // leaves a value (a Unit block leaves a zero), as the closure call it
+        // replaces did.
+        let result = match expected_source
+            .cloned()
+            .or_else(|| self.infer_expr_source_type(&lambda.body))
+        {
+            Some(source) => self.generate_expr_with_expected_source(&lambda.body, &source),
+            None => Err(CodeGenError::CannotInferType(
+                "cannot determine the result type of a scope opened from values".to_string(),
+            )),
+        };
+        // Expression mode materializes a zero for a block whose last statement
+        // leaves nothing, but not for a block whose final expression leaves
+        // nothing (`{ item print }`): complete that case here.
+        if result.is_ok() {
+            if let ExprKind::Block(block) = &lambda.body.kind {
+                if block.expr.as_deref().is_some_and(|tail| {
+                    !self.expr_leaves_value(tail) && !Self::expr_diverges_codegen(tail)
+                }) {
+                    self.output.push_str("    i32.const 0\n");
+                }
+            }
+        }
+        self.restore_scope_binder_record_types(saved);
+        self.pop_scope();
+        result
+    }
+
     fn generate_call_expr(&mut self, call: &CallExpr) -> Result<(), CodeGenError> {
         if let Some(lowered) = self.lower_index_call(call, None)? {
             return self.generate_index_getter_call(&lowered, None);
@@ -15051,6 +15237,10 @@ impl WasmCodeGen {
                 }
             };
             return self.generate_enum_variant_constructor(path, argument, None);
+        }
+
+        if let Some(lambda) = Self::block_scope_lambda(call) {
+            return self.generate_block_scope_call(call, lambda, None);
         }
 
         if let ExprKind::Ident(func_name) = &call.function.kind {
@@ -15555,6 +15745,12 @@ impl WasmCodeGen {
         if let ExprKind::Call(call) = &expr.kind {
             if let Some(lowered) = self.lower_index_call(call, None)? {
                 return self.generate_index_getter_call(&lowered, Some(expected_source));
+            }
+        }
+
+        if let ExprKind::Call(call) = &expr.kind {
+            if let Some(lambda) = Self::block_scope_lambda(call) {
+                return self.generate_block_scope_call(call, lambda, Some(expected_source));
             }
         }
 
@@ -21685,7 +21881,13 @@ impl WasmCodeGen {
                     .map(|arg| Self::max_tmp_depth_in_expr(arg, count_lists))
                     .max()
                     .unwrap_or(0);
-                Self::max_tmp_depth_in_expr(&call.function, count_lists).max(arg_depth)
+                // A scope opened from values runs inline, so its body uses
+                // this function's temporaries (not a separate function's).
+                let function_depth = match Self::block_scope_lambda(call) {
+                    Some(lambda) => Self::max_tmp_depth_in_expr(&lambda.body, count_lists),
+                    None => Self::max_tmp_depth_in_expr(&call.function, count_lists),
+                };
+                function_depth.max(arg_depth)
             }
             ExprKind::Binary(binary) => Self::max_tmp_depth_in_expr(&binary.left, count_lists)
                 .max(Self::max_tmp_depth_in_expr(&binary.right, count_lists)),
@@ -22171,6 +22373,9 @@ impl WasmCodeGen {
                 // must not leak into the enclosing function's declaration list.
             }
             ExprKind::Call(call) => {
+                if let Some(lambda) = Self::block_scope_lambda(call) {
+                    return self.collect_block_scope_locals(call, lambda, locals, expected_source);
+                }
                 for arg in &call.args {
                     self.collect_locals_from_expr(arg, locals)?;
                 }

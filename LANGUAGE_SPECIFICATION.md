@@ -656,6 +656,30 @@ exits the enclosing function early (preserving type compatibility with the
 function's return type; bare `return` followed by a newline, `}`, or `;`
 returns `()` when the return type is `()`).
 
+The enclosing function of a `return` is the nearest enclosing `fun`, `impl`
+method, or lambda expression (`|x| ...`). Blocks do not stop it: `return`,
+`break`, and `continue` pass through `then`/`else` branches, `match` arms,
+plain blocks, and anonymous scopes opened from values (Section 5.9).
+
+```rust
+fun handle: (request: Request) -> Response = {
+    val Request { path, body } = request
+    val user_id = body {
+        ((it |> string_length) > 4096) then {
+            return Response { status: 413, body: "payload too large" }
+        }
+        it |> parse_user_id ?? return Response { status: 400, body: "bad request" }
+    }
+    Response { status: 200, body: path }
+}
+```
+
+A scoped verb clause (`values map { ... }`) is different: its scope is passed
+to the verb, which decides when and how often it runs. `return` inside such a
+scope is defined to leave the enclosing function as well, but that is not
+implemented, and until it is the compiler rejects it rather than give it
+another meaning. `break` and `continue` cannot leave such a scope.
+
 ### 5.5 Match Expressions
 ```rust
 value match {
@@ -825,17 +849,23 @@ positive match {
 ```
 
 An anonymous scope is the nameless, exact-once counterpart of a scoped verb
-clause. It elaborates to immediate application of a unary lambda:
+clause. It is a block that receives the object under a name:
 
 ```rust
 value { it * it }
-// elaborates as:
-value |> (|it| { it * it })
+// has the value of:
+{
+    val it = value     // except that `it` is a received name (Section 7.4)
+    it * it
+}
 
-value { |number| number * number }
-// elaborates as:
-value |> (|number| { number * number })
+value { |number| number * number }   // the same, with `number` as the name
 ```
+
+Unlike a lambda expression, the scope is not a function value. It runs in
+place, so `return`, `break`, and `continue` inside it act on the enclosing
+function and loop, an outer `mut val` can be assigned, and an outer `val` used
+inside it is consumed as in any block.
 
 Rules:
 
@@ -848,8 +878,10 @@ Rules:
   diagnostic in this position.
 - A parenthesized expression is a value like any other:
   `(a + b) { it * 2 }` opens a scope from the sum.
-- The scope is an ordinary lexical lambda scope. It does not extend a temporal,
+- The scope is an ordinary lexical scope. It does not extend a temporal,
   arena, resource, or host-capability lifetime.
+- The binder may shadow an outer name. The object is evaluated before the
+  binder exists, so `text { |text| ... }` opens a scope from the outer `text`.
 - The scope receives its binder, so the binder may be used any number of times
   inside the scope (Section 7.4). The object itself is used once, by opening
   the scope. This is how a value is read more than once:

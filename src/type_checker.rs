@@ -782,6 +782,10 @@ impl TypeSubstitution {
     }
 }
 
+/// Scope marker for the body of a block given to a verb. The verb name, when
+/// known, follows after a colon.
+const VERB_BLOCK_SENTINEL: &str = "$verb_block";
+
 #[derive(Debug, Clone)]
 struct Variable {
     ty: TypedType,
@@ -1102,6 +1106,10 @@ pub struct TypeChecker {
     // At most one implicit `it` focus may be active. Nested scoped clauses
     // must name at least one binder explicitly so affine uses stay legible.
     implicit_focus_depth: usize,
+    /// Names of the verbs that receive block-form lambdas as arguments, keyed
+    /// by the address of the lambda node. Filled for the duration of the call
+    /// check so that diagnostics can name the verb.
+    verb_block_names: HashMap<usize, String>,
 }
 
 impl Default for TypeChecker {
@@ -1165,6 +1173,7 @@ impl TypeChecker {
             form_environment: FormEnvironment::new(),
             form_bound_validation_ready: false,
             implicit_focus_depth: 0,
+            verb_block_names: HashMap::new(),
         };
 
         // Register built-in functions and traits
@@ -7139,6 +7148,7 @@ impl TypeChecker {
 
         self.push_scope();
         self.insert_scope_sentinel("$lambda_boundary", TypedType::Unit);
+        self.insert_verb_block_sentinel(lambda);
 
         for param in &lambda.params {
             let param_type = if let Some(type_annotation) = &param.type_annotation {
@@ -9402,6 +9412,19 @@ impl TypeChecker {
         expected: &TypedType,
         substitution: &mut ConstraintSubstitution,
     ) -> Result<TypedType, TypeError> {
+        self.check_generic_lambda_arg_in(lambda, expected, substitution, false)
+    }
+
+    /// `as_scope` is true for the immediate application of a block-form lambda
+    /// (`value { ... }`): the body is then checked as a block, with `return`,
+    /// `break`, and `continue` resolving to the enclosing function and loop.
+    fn check_generic_lambda_arg_in(
+        &mut self,
+        lambda: &LambdaExpr,
+        expected: &TypedType,
+        substitution: &mut ConstraintSubstitution,
+        as_scope: bool,
+    ) -> Result<TypedType, TypeError> {
         if lambda.implicit_focus && self.implicit_focus_depth > 0 {
             return Err(TypeError::UnsupportedFeature(
                 "nested implicit focus scopes are ambiguous; name at least one scope binder with `{ |value| ... }`"
@@ -9412,7 +9435,7 @@ impl TypeChecker {
         if lambda.implicit_focus {
             self.implicit_focus_depth += 1;
         }
-        let result = self.check_generic_lambda_arg_inner(lambda, expected, substitution);
+        let result = self.check_generic_lambda_arg_inner(lambda, expected, substitution, as_scope);
         if lambda.implicit_focus {
             self.implicit_focus_depth -= 1;
         }
@@ -9424,6 +9447,7 @@ impl TypeChecker {
         lambda: &LambdaExpr,
         expected: &TypedType,
         substitution: &mut ConstraintSubstitution,
+        as_scope: bool,
     ) -> Result<TypedType, TypeError> {
         let expected = substitution.apply(expected)?;
         let expected = if matches!(expected, TypedType::InferVar(_)) {
@@ -9467,15 +9491,24 @@ impl TypeChecker {
         }
 
         self.push_scope();
-        self.insert_scope_sentinel("$lambda_boundary", TypedType::Unit);
-        self.insert_scope_sentinel("$return_type", return_type.as_ref().clone());
+        if !as_scope {
+            self.insert_scope_sentinel("$lambda_boundary", TypedType::Unit);
+            self.insert_verb_block_sentinel(lambda);
+            self.insert_scope_sentinel("$return_type", return_type.as_ref().clone());
+        }
         for (param, param_type) in lambda.params.iter().zip(params.iter()) {
             let param_type = self.resolve_lambda_param_type(param, param_type, substitution)?;
             self.bind_lambda_param(lambda, param.name.clone(), param_type)?;
         }
 
         let body_result = self.check_expr_with_expected(&lambda.body, Some(return_type.as_ref()));
-        let tracked_return_after = self.peek_var_type("$return_type");
+        // A scope has no return type of its own: its `return` targets the
+        // enclosing function.
+        let tracked_return_after = if as_scope {
+            None
+        } else {
+            self.peek_var_type("$return_type")
+        };
         let observed_param_types = lambda
             .params
             .iter()
@@ -9569,7 +9602,12 @@ impl TypeChecker {
         };
 
         let mut substitution = ConstraintSubstitution::new();
-        self.check_generic_lambda_arg(lambda, &expected_func, &mut substitution)?;
+        self.check_generic_lambda_arg_in(
+            lambda,
+            &expected_func,
+            &mut substitution,
+            lambda.block_form,
+        )?;
         finalize_type(&return_type, &substitution)
     }
 
@@ -9592,7 +9630,12 @@ impl TypeChecker {
             return_type: Box::new(return_type.clone()),
         };
 
-        self.check_generic_lambda_arg(lambda, &expected_func, &mut substitution)?;
+        self.check_generic_lambda_arg_in(
+            lambda,
+            &expected_func,
+            &mut substitution,
+            lambda.block_form,
+        )?;
 
         for (arg, param_type) in args.iter().zip(param_types.iter()) {
             let expected_param = substitution.apply(param_type)?;
@@ -9860,6 +9903,37 @@ impl TypeChecker {
     }
 
     fn check_call_expr_with_expected_mode(
+        &mut self,
+        call: &CallExpr,
+        expected_return: Option<&TypedType>,
+        allow_receiver_methods: bool,
+    ) -> Result<TypedType, TypeError> {
+        // Remember the verb that receives each block argument, so that a
+        // `return` inside the block can name it.
+        let mut registered = Vec::new();
+        if let ExprKind::Ident(verb) = &call.function.kind {
+            for arg in &call.args {
+                if let ExprKind::Lambda(lambda) = &arg.kind {
+                    if lambda.block_form {
+                        let key = lambda as *const LambdaExpr as usize;
+                        self.verb_block_names.insert(key, verb.clone());
+                        registered.push(key);
+                    }
+                }
+            }
+        }
+        let result = self.check_call_expr_with_expected_mode_inner(
+            call,
+            expected_return,
+            allow_receiver_methods,
+        );
+        for key in registered {
+            self.verb_block_names.remove(&key);
+        }
+        result
+    }
+
+    fn check_call_expr_with_expected_mode_inner(
         &mut self,
         call: &CallExpr,
         expected_return: Option<&TypedType>,
@@ -12027,6 +12101,23 @@ impl TypeChecker {
         Ok(result_ty)
     }
 
+    /// Mark the current scope as the body of a block given to a verb. Only a
+    /// block-form lambda gets the marker; a lambda written as an expression is
+    /// a function value and keeps its own `return`.
+    fn insert_verb_block_sentinel(&mut self, lambda: &LambdaExpr) {
+        if !lambda.block_form {
+            return;
+        }
+        let key = match self
+            .verb_block_names
+            .get(&(lambda as *const LambdaExpr as usize))
+        {
+            Some(name) => format!("{VERB_BLOCK_SENTINEL}:{name}"),
+            None => VERB_BLOCK_SENTINEL.to_string(),
+        };
+        self.insert_scope_sentinel(&key, TypedType::Unit);
+    }
+
     fn insert_scope_sentinel(&mut self, name: &str, ty: TypedType) {
         if let Some(scope) = self.var_env.last_mut() {
             scope.insert(
@@ -12110,6 +12201,18 @@ impl TypeChecker {
     ) -> Result<TypedType, TypeError> {
         let mut expected_return = None;
         for scope in self.var_env.iter().rev() {
+            if let Some(key) = scope
+                .keys()
+                .find(|key| key.starts_with(VERB_BLOCK_SENTINEL))
+            {
+                let verb = key
+                    .strip_prefix(VERB_BLOCK_SENTINEL)
+                    .and_then(|rest| rest.strip_prefix(':'))
+                    .map_or_else(|| "a verb".to_string(), |name| format!("`{name}`"));
+                return Err(TypeError::UnsupportedFeature(format!(
+                    "`return` inside a block given to {verb} will leave the enclosing function, which is not implemented yet; produce the block's value with `then`/`else` or `match` instead"
+                )));
+            }
             if let Some(var) = scope.get("$return_type") {
                 expected_return = Some(var.ty.clone());
                 break;
@@ -13381,6 +13484,7 @@ impl TypeChecker {
         // Mark lambda boundary so outer `mut val` reassignment and outer loop
         // control flow are rejected across closures, and track lambda return type.
         self.insert_scope_sentinel("$lambda_boundary", TypedType::Unit);
+        self.insert_verb_block_sentinel(lambda);
         let tracked_lambda_return = expected_return_type
             .cloned()
             .unwrap_or_else(|| self.type_var_generator.fresh_var());

@@ -319,11 +319,11 @@ fn return_inside_a_callable_leaves_only_that_callable() {
     check(
         r#"
 fun apply_all: (items: List<Int32>) -> List<String> = {
-    items map { |x|
+    (items, |x: Int32| {
         val scratch = [x, x]
         (x > 2) then { return "big" + "!" }
         "small" + "?"
-    }
+    }) map
 }
 
 export fun run: (n: Int32) -> Int32 = {

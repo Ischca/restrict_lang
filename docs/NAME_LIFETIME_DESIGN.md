@@ -98,6 +98,18 @@ These points were decided by the language author during the discussion.
    function parameters. Only the block form, `{ ... }` or `{ |x| ... }`,
    receives its names. Extracting a lambda expression into a named function
    therefore does not change what the checker accepts.
+10. **`return` leaves the enclosing function from any block.** This holds in a
+    scope opened from values and in a block given to a verb. A lambda
+    expression is a function value and keeps its own `return`. Implemented for
+    scopes opened from values, which now run in place as blocks; `break` and
+    `continue` pass through them too. Not implemented for blocks given to
+    verbs, where it needs a way to unwind through the verb; until then the
+    compiler rejects a `return` there.
+11. **Leaving only a block is written with a labelled `return`, as in Kotlin.**
+    No keyword is added. `return@map value` leaves the block given to `map`
+    with that value, the label being the verb's name. `return@match value`
+    leaves a `match` arm. A scope can be given a label of its own,
+    `name@{ ... }`, and left with `return@name value`. Not implemented.
 
 Notation that was shown and rejected: a quote suffix for facts (`text'len`)
 and a ruled line between stages (`━━`). Notation that was set aside for now: a
@@ -187,11 +199,11 @@ fun handle: (pool: Pool, logger: Logger, request: Request) -> Response = {
 }
 ```
 
-Under the rule. The grammar is the current grammar. The checker now accepts
-the repeated uses of `it`, but still rejects this handler, because `return`
-inside an opened scope leaves the scope and not the function (Section 4).
-`@App` is the function-level context binding that the specification lists as
-future syntax.
+Under the rule. The grammar is the current grammar, and the early returns from
+inside the opened scopes are accepted: a scope opened from a value runs in
+place, so `return` leaves the function. What keeps this exact text from
+compiling is `@App`, the function-level context binding that the specification
+lists as future syntax.
 
 ```rust
 @App
@@ -247,11 +259,15 @@ be called.
 
 ## 4. Open questions
 
-- **Leaving a function from inside an opened scope.** `return` inside
-  `value { ... }` leaves the scope, not the enclosing function, because the
-  scope elaborates to a lambda. The handler in Section 3 returns a `Response`
-  from inside `headers { ... }` and is rejected today with a type mismatch
-  for that reason, independently of the name rule.
+- **Unwinding through a verb.** A `return` inside a block given to a verb is
+  decided to leave the enclosing function (Section 2, point 10). For a verb the
+  compiler expands in place this is a jump. For a function the program defines
+  and passes a block to, the call has to be unwound, and WebAssembly as used
+  here has no exception mechanism. The runtime protocol is not designed.
+- **Labelled `return`.** The form is decided (Section 2, point 11). Open
+  details: how a label is resolved when the same verb is nested, whether a
+  label may cross a lambda expression, and where an explicit label is written
+  in the piped spelling.
 - **Captures by repeated scopes.** A received name whose type is not Copy
   cannot be captured by a nested `map`, `filter`, or `fold` scope, because a
   scope that may run more than once may capture only immutable Copy bindings.

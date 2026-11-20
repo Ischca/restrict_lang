@@ -120,11 +120,23 @@ pipe_stage          = scope_block                              (* anonymous exac
 scope_block         = "{" [ "|" [ param_list ] "|" ] { statement } [ expression ] "}" ;
                       (* unheaded: binds the contextual focus `it` *)
 
-arg_tuple_pipe      = "(" expression "," expression { "," expression } ")"
-                      lexeme_gap pipe_op lexeme_gap postfix_expr
+arg_tuple           = "(" expression "," expression { "," expression } ")" ;
+                      (* two or more values; an argument tuple is not a value *)
+
+arg_tuple_pipe      = arg_tuple lexeme_gap pipe_op lexeme_gap postfix_expr
                       { inline_gap scope_block } ;
                       (* (a, b) |> verb == (a, b) verb; binds at call_expr precedence *)
-                      (* an argument tuple is not a value and cannot feed a scope_block *)
+
+multi_value_scope   = arg_tuple inline_gap scope_block
+                    | arg_tuple lexeme_gap pipe_op lexeme_gap scope_block ;
+                      (* one scope opened from several values: the scope_block must
+                         have a header with exactly one binder per value; `it` and
+                         `{ || ... }` are syntax errors here. Both spellings are the
+                         same expression. *)
+
+paren_value_scope   = "(" expression ")" inline_gap scope_block ;
+                      (* a parenthesized value opens the ordinary anonymous scope:
+                         unheaded (`it`) or exactly one binder *)
 
 logical_or_expr     = logical_and_expr { logical_or_op logical_and_expr } ;
 
@@ -139,6 +151,8 @@ additive_expr       = multiplicative_expr { additive_op multiplicative_expr } ;
 multiplicative_expr = call_expr { multiplicative_op call_expr } ;
 
 call_expr           = arg_tuple_pipe
+                    | multi_value_scope
+                    | paren_value_scope
                     | unary_expr [ inline_gap call_expr ] ;  (* right associative for OSV *)
                                                   (* line-bounded: does not cross newlines *)
                                                   (* a b c parses as a (b c) on one line *)

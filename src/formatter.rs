@@ -768,6 +768,28 @@ val seed=0
     }
 
     #[test]
+    fn formats_multi_value_scopes_in_both_spellings_idempotently() {
+        let input = r#"fun join:(left:String,right:String)->Int32={
+val same=(left,right){|l,r|(l+r)|>string_length}
+val piped=(same,"x")
+|>{|n,s|n+(s|>string_length)}
+(left,right,piped)|>{|a,b,c|c}
+}
+"#;
+        let expected = r#"fun join: (left: String, right: String) -> Int32 = {
+    val same = (left, right) { |l, r| (l + r) |> string_length }
+    val piped = (same, "x")
+    |> { |n, s| n + (s |> string_length) }
+    (left, right, piped) |> { |a, b, c| c }
+}
+"#;
+        let formatted = format_source(input).unwrap();
+        assert_eq!(formatted, expected);
+        assert_eq!(format_source(&formatted).unwrap(), formatted);
+        assert_eq!(lex_tokens(input).unwrap(), lex_tokens(&formatted).unwrap());
+    }
+
+    #[test]
     fn formats_fallback_operator_idempotently() {
         let input = r#"fun port:(raw:String)->Int32={
 val parsed=raw

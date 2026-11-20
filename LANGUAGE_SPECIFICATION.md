@@ -843,9 +843,11 @@ Rules:
 - The scope body is evaluated exactly once and its result is the result of the
   complete expression. This form is result-producing, not an implicit `tap`.
 - An unheaded anonymous scope binds the object as `it`. An explicit anonymous
-  scope must declare exactly one binder. `{ || ... }` and
+  scope opened from one value must declare exactly one binder. `{ || ... }` and
   `{ |left, right| ... }` are rejected with an anonymous-scope arity
   diagnostic in this position.
+- A parenthesized expression is a value like any other:
+  `(a + b) { it * 2 }` opens a scope from the sum.
 - The scope is an ordinary lexical lambda scope. It does not extend a temporal,
   arena, resource, or host-capability lifetime.
 - The scope receives its binder, so the binder may be used any number of times
@@ -863,6 +865,34 @@ Rules:
 - Application continuations associate left-to-right. For example,
   `values map { it + 1 } { |mapped| mapped print }` first completes `map`, then
   applies the anonymous scope to the mapped value.
+
+Several values can open one scope together. The values are written as an
+argument tuple, and the scope names one binder per value:
+
+```rust
+(text, pad) { |text, pad|
+    ((text |> string_length) < 8) then { pad + text } else { text }
+}
+
+(text, pad)
+    |> { |text, pad| pad + text + pad }
+```
+
+- It elaborates to the immediate application of a lambda with one parameter per
+  value. The values are evaluated once each, left to right, before the body.
+  The body is evaluated once and its result is the result of the expression.
+- The number of binders must equal the number of values. `it` is not available,
+  and an unheaded scope or `{ || ... }` is a syntax error reported at the `{`.
+- Each binder has the type of the value in the same position. A type annotation
+  on a binder must agree with it.
+- Each value is used once, to open the scope. The binders are received names
+  and may be used any number of times inside the scope (Section 7.4).
+- The argument tuple is still not a value: it cannot be bound, indexed, or
+  passed on. Opening a scope is, with supplying a verb, one of the two things
+  that can follow it.
+
+Rules that apply to every anonymous scope:
+
 - Direct OSV and anonymous `{ ... }` continuation are line-bounded: a newline
   after a completed expression or block starts a new statement on the following
   line. Use `|>` (or infix operators, `.field` / `.clone`, and control
@@ -930,12 +960,14 @@ Rules:
 - `value |> { ... }` is an anonymous exact-once scope and follows every rule of
   the same-line form above, including the single-binder requirement.
 - An argument tuple `(a, b, ...)` with two or more elements is not a value.
-  `|>` after it only supplies the tuple's verb, so the call binds as tightly as
-  `(a, b) verb`, and `(a, b) |> add |> double` pipes the result of `add`. An
-  argument tuple cannot open an anonymous scope; `(a, b) |> { ... }` is a
-  syntax error because an anonymous scope takes exactly one object.
+  `|>` after it supplies the tuple's verb, so the call binds as tightly as
+  `(a, b) verb`, and `(a, b) |> add |> double` pipes the result of `add`.
+- `(a, b) |> { |left, right| ... }` opens one scope from several values, exactly
+  as the same-line form `(a, b) { |left, right| ... }` does. The scope must
+  name one binder per value; `(a, b) |> { it }` is a syntax error.
 - A single parenthesized expression remains an ordinary value:
-  `(1 + 2) |> double` is a plain pipe.
+  `(1 + 2) |> double` is a plain pipe, and `(1 + 2) |> { it * 2 }` opens an
+  anonymous scope.
 - The nested implicit focus rule still applies. A scoped clause inside an
   unheaded scope stage must name its binder, or the scope stage must name its
   object: `|> { it map { |item| item + 1 } }` or
@@ -1317,7 +1349,7 @@ second use is an affine violation.
 
 | Block | Names it receives |
 |---|---|
-| A scope written `{ ... }` or `{ |a, b| ... }`: an anonymous scope opened from a value (`value { ... }`, `value |> { ... }`) or a scoped verb clause (`values map { ... }`, `(values, 0) fold { |sum, value| ... }`) | `it`, or the binders in the header |
+| A scope written `{ ... }` or `{ |a, b| ... }`: an anonymous scope opened from one value (`value { ... }`, `value |> { ... }`) or from several (`(a, b) { |left, right| ... }`), or a scoped verb clause (`values map { ... }`, `(values, 0) fold { |sum, value| ... }`) | `it`, or the binders in the header |
 | A `match` arm | the names bound by the arm's pattern |
 
 A received name:
@@ -1332,7 +1364,8 @@ A received name:
 
 To use a `val` or a parameter several times, open a scope from it. The value
 is used once, to open the scope, and the scope's binder is then a received
-name:
+name. Several values open one scope together as
+`(a, b) { |left, right| ... }` (Section 5.9):
 
 ```rust
 fun describe: (text: String) -> String = {

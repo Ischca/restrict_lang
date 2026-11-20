@@ -288,8 +288,9 @@ val range_bonus = (([0..entry_count], |i| i + 1) map, 0, |acc, x| acc + x) fold
    line as the verb.
 3. `value |> { ... }` is an anonymous exact-once scope with exactly one binder.
 4. `(a, b, ...) |> verb` supplies the verb of an argument tuple. The tuple is
-   not a value, so the call binds at grouped-call precedence and the tuple
-   cannot open an anonymous scope.
+   not a value, so the call binds at grouped-call precedence. *(The original
+   rule also said that the tuple cannot open an anonymous scope. Decision 7
+   revises that part.)*
 5. Nested implicit focus scopes stay rejected. Inside an unheaded scope stage,
    an inner scoped clause names its binder, or the stage names its object.
 
@@ -548,3 +549,64 @@ target, and a variant without a payload has no object to put before it.
 - Because constructors are not values, a bare variant never collides with
   another meaning of the same text.
 - The formatter keeps both spellings as written.
+
+---
+
+## Decision 7: Several Values Open One Scope
+
+**Decision date**: 2026-11-20
+
+### Problem Statement
+
+The name rule (`LANGUAGE_SPECIFICATION.md` Section 7.4,
+`docs/NAME_LIFETIME_DESIGN.md`) lets a block use the names it receives any
+number of times, and a `val` or a parameter is read several times by opening a
+scope from it. A function that reads two or three values repeatedly at the same
+time would have to nest one scope per value, because Decision 3 let an
+anonymous scope take exactly one object and made `(a, b) |> { ... }` a syntax
+error. Of the 31 functions in `std/` and `examples/` that re-bind a value as
+`mut val` only to read it again, 18 read two or three values this way.
+
+### Considered Alternatives
+
+- **Option A (Chosen): an argument tuple opens one scope with one binder per
+  value**
+  - `(a, b) { |left, right| ... }`, and `(a, b) |> { |left, right| ... }` as its
+    multi-line spelling. The same-line form is the base form, as for a scope
+    opened from one value; the specification already defines the piped form as
+    the same call.
+  - No new syntax: it is the immediate application of a block with several
+    binders, which the checker and code generator already supported.
+- **Option B (Not chosen): nest one scope per value**
+  - Works with no change, but the nesting depth grows with the number of
+    values and the body moves to the right.
+- **Option C (Not chosen): a focus name for tuples (`it.0`, `it.1`)**
+  - Would make the argument tuple a value with positional fields, which
+    Decision 3 and Decision 5 deliberately avoid.
+
+### Normative Rules
+
+1. `(v1, ..., vN) { |b1, ..., bN| ... }` with two or more values opens one
+   scope. `(v1, ..., vN) |> { |b1, ..., bN| ... }` is the same expression.
+2. The scope names exactly one binder per value. `it` is not available, and an
+   unheaded scope or `{ || ... }` is a syntax error at the `{`.
+3. The values are evaluated once each, left to right, before the body. Each
+   binder has the type of its value.
+4. The argument tuple is still not a value. Supplying a verb and opening a
+   scope are the only things that can follow it.
+5. A single parenthesized value followed by `{` on the same line opens the
+   ordinary anonymous scope, as `value { ... }` does. Before this decision that
+   position applied the argument to a brace block that had to evaluate to a
+   function (`(x) { f }` meaning `f(x)`); that reading is removed. No program
+   in the repository used it.
+
+### Design Consequences
+
+- Decision 3 rule 4 is revised: an argument tuple can open an anonymous scope
+  when the scope names one binder per value.
+- The parser change is local to the argument-tuple form. The type checker and
+  code generator needed no change.
+- The binders are received names under the name rule, so each can be used any
+  number of times inside the scope.
+- `() { ... }` (no values) is unchanged: the brace block there still has to
+  evaluate to a function that is called with no arguments.

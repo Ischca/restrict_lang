@@ -1312,11 +1312,15 @@ fun make_quote: () -> Quote = {
         // The single parenthesized value on line 2 is a valid scope object and
         // must not be reported; only the two-element tuple on line 3 is.
         let source = "fun main: () -> Int32 = {\n    val one = (1 + 2) |> { it }\n    (one, 2) |> { it }\n}\n";
-        let err = parse_program(source).expect_err("an argument tuple cannot open a scope");
+        let err = parse_program(source).expect_err("a scope over two values must name its binders");
         let message = format_parse_error(source, err);
 
         assert!(
-            message.contains("pipe it to a verb such as `(a, b) |> add`"),
+            message.contains("a scope opened from several values must name one binder per value"),
+            "{message}"
+        );
+        assert!(
+            message.contains("`it` is only available when a scope is opened from one value"),
             "{message}"
         );
         assert!(message.contains("at line 3, column 17"), "{message}");

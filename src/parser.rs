@@ -181,8 +181,12 @@ const STALE_FUNCTION_DECL_ERROR: &str =
     "stale function declaration syntax is not valid Restrict; write `fun name: (param: Type, ...) = { ... }` and use `()` for no parameters";
 const ANONYMOUS_SCOPE_ARITY_ERROR: &str =
     "anonymous exact-once scopes require exactly one value binder; use `{ it ... }` or `{ |value| ... }`";
-const ARGUMENT_TUPLE_SCOPE_ERROR: &str =
-    "an argument tuple such as `(a, b)` is not a value and cannot open an anonymous scope; pipe it to a verb such as `(a, b) |> add` or `(values, 0) |> fold { |sum, value| ... }`";
+const MULTI_VALUE_SCOPE_COUNT_ERROR: &str =
+    "a scope opened from several values needs one binder per value, as in `(a, b) { |left, right| ... }`; the number of binders must match the number of values";
+const MULTI_VALUE_SCOPE_IMPLICIT_ERROR: &str =
+    "a scope opened from several values must name one binder per value, as in `(a, b) { |left, right| ... }`; `it` is only available when a scope is opened from one value";
+const MULTI_VALUE_SCOPE_EMPTY_ERROR: &str =
+    "a scope opened from several values must name one binder per value, as in `(a, b) { |left, right| ... }`; `{ || ... }` has no binders";
 
 const ARGUMENT_TUPLE_INDEX_ERROR: &str =
     "an argument tuple such as `(a, b)` is not a value and cannot be indexed; pipe it to a verb such as `(a, b) |> make_list` and index the result, or write a space before `[` to start a separate list literal";
@@ -1874,6 +1878,41 @@ fn anonymous_scope_application<'a>(
     Ok((input, grown_from(applied, first, input)))
 }
 
+/// Apply an anonymous scope to several values at once.
+///
+/// `(a, b) { |x, y| ... }` and `(a, b) |> { |x, y| ... }` elaborate to the
+/// immediate application of a block-form lambda with one binder per value, to
+/// the values in order. The scope must name its binders: there is no `it` for
+/// several values, and the number of binders must equal the number of values.
+///
+/// `input` starts at the `{`. `tuple_start` is where the `(` of the value list
+/// begins, which is where the application's own range starts.
+fn multi_value_scope_application<'a>(
+    input: &'a str,
+    values: Vec<Expr>,
+    tuple_start: &'a str,
+) -> ParseResult<'a, Expr> {
+    let scope_start = input;
+    let (after_scope, scope) = scoped_lambda_block(input)?;
+    let ExprKind::Lambda(lambda) = &scope.kind else {
+        unreachable!("scoped lambda parser must produce a lambda expression")
+    };
+    if lambda.implicit_focus {
+        return user_syntax_failure(scope_start, MULTI_VALUE_SCOPE_IMPLICIT_ERROR);
+    }
+    if lambda.params.is_empty() {
+        return user_syntax_failure(scope_start, MULTI_VALUE_SCOPE_EMPTY_ERROR);
+    }
+    if lambda.params.len() != values.len() {
+        return user_syntax_failure(scope_start, MULTI_VALUE_SCOPE_COUNT_ERROR);
+    }
+    let applied = Expr::new(ExprKind::Call(CallExpr {
+        function: Box::new(scope),
+        args: values.into_iter().map(Box::new).collect(),
+    }));
+    Ok((after_scope, spanned(applied, tuple_start, after_scope)))
+}
+
 fn pipe_target(input: &str) -> ParseResult<'_, PipeTarget> {
     alt((
         map(variant_ref_expr, |expr| PipeTarget::Expr(Box::new(expr))),
@@ -1984,7 +2023,7 @@ fn call_expr(input: &str) -> ParseResult<'_, Expr> {
             if args.len() >= 2 {
                 if let Ok((after_op, PipeOp::Pipe)) = pipe_op(input) {
                     if matches!(lex_token(after_op), Ok((_, Token::LBrace))) {
-                        return user_syntax_failure(after_op, ARGUMENT_TUPLE_SCOPE_ERROR);
+                        return multi_value_scope_application(after_op, args, tuple_start);
                     }
                     let (after_verb, func) = simple_expr(after_op)?;
                     return scoped_clause_suffixes(
@@ -2003,6 +2042,21 @@ fn call_expr(input: &str) -> ParseResult<'_, Expr> {
 
             if has_newline_before_next_token(input) {
                 return Err(nom::Err::Error(ParseFailure::new(input, ErrorKind::Tag)));
+            }
+
+            // A brace on the same line as the `)` opens a scope from the
+            // parenthesized values: one scope from several values, or the
+            // ordinary anonymous scope from one.
+            if matches!(lex_token(input), Ok((_, Token::LBrace))) {
+                if args.len() >= 2 {
+                    return multi_value_scope_application(input, args, tuple_start);
+                }
+                // One parenthesized value is a value: `(a + b) { ... }` opens
+                // the same anonymous scope as `value { ... }`.
+                if let [_] = args.as_slice() {
+                    let value = args.into_iter().next().expect("one value");
+                    return anonymous_scope_application(input, value, begins_at(tuple_start));
+                }
             }
 
             if let Ok((_, tok)) = lex_token(input) {
@@ -3274,10 +3328,204 @@ mod tests {
 
     #[test]
     fn test_argument_tuple_cannot_open_anonymous_scope() {
-        let Err(nom::Err::Failure(error)) = expression("(left, right) |> { it }") else {
-            panic!("expected an argument-tuple scope failure");
+        // An argument tuple opens a scope only when the scope names one
+        // binder per value. The implicit `it` is rejected.
+        for source in ["(left, right) |> { it }", "(left, right) { it }"] {
+            let Err(nom::Err::Failure(error)) = expression(source) else {
+                panic!("expected a multi-value scope failure for `{source}`");
+            };
+            assert_eq!(error.message, Some(MULTI_VALUE_SCOPE_IMPLICIT_ERROR));
+        }
+    }
+
+    fn multi_value_scope_parts(source: &str) -> (Vec<String>, usize) {
+        let expr = parse_complete_expression(source);
+        let ExprKind::Call(call) = &expr.kind else {
+            panic!("`{source}` should elaborate to a call, got {:?}", expr.kind);
         };
-        assert_eq!(error.message, Some(ARGUMENT_TUPLE_SCOPE_ERROR));
+        let ExprKind::Lambda(lambda) = &call.function.kind else {
+            panic!("`{source}` should apply a lambda");
+        };
+        assert!(lambda.block_form, "the scope is a block-form lambda");
+        assert!(!lambda.implicit_focus);
+        (
+            lambda.params.iter().map(|p| p.name.clone()).collect(),
+            call.args.len(),
+        )
+    }
+
+    #[test]
+    fn test_several_values_open_one_scope_in_both_spellings() {
+        for source in [
+            "(left, right) { |x, y| x }",
+            "(left, right) |> { |x, y| x }",
+            "(left, right)\n    |> { |x, y| x }",
+        ] {
+            assert_eq!(
+                multi_value_scope_parts(source),
+                (vec!["x".to_string(), "y".to_string()], 2),
+                "{source}"
+            );
+        }
+        assert_eq!(multi_value_scope_parts("(a, b, c) { |x, y, z| x }").1, 3);
+        assert_eq!(multi_value_scope_parts("(a, b, c) |> { |x, y, z| x }").1, 3);
+    }
+
+    #[test]
+    fn test_multi_value_scope_elaborates_to_the_same_call_in_both_spellings() {
+        let strip = |expr: Expr| {
+            let ExprKind::Call(call) = expr.kind else {
+                panic!("expected a call");
+            };
+            (
+                call.function.kind,
+                call.args.into_iter().map(|a| a.kind).collect::<Vec<_>>(),
+            )
+        };
+        let same_line = strip(parse_complete_expression("(a, b) { |x, y| x }"));
+        let piped = strip(parse_complete_expression("(a, b) |> { |x, y| x }"));
+        assert_eq!(same_line, piped);
+    }
+
+    #[test]
+    fn test_multi_value_scope_rejects_wrong_headers() {
+        let cases = [
+            ("(a, b) { |x| x }", MULTI_VALUE_SCOPE_COUNT_ERROR),
+            ("(a, b) { |x, y, z| x }", MULTI_VALUE_SCOPE_COUNT_ERROR),
+            ("(a, b) |> { |x| x }", MULTI_VALUE_SCOPE_COUNT_ERROR),
+            ("(a, b, c) |> { |x, y| x }", MULTI_VALUE_SCOPE_COUNT_ERROR),
+            ("(a, b) { it }", MULTI_VALUE_SCOPE_IMPLICIT_ERROR),
+            ("(a, b) |> { it }", MULTI_VALUE_SCOPE_IMPLICIT_ERROR),
+            ("(a, b) { 1 }", MULTI_VALUE_SCOPE_IMPLICIT_ERROR),
+            ("(a, b) { || 1 }", MULTI_VALUE_SCOPE_EMPTY_ERROR),
+            ("(a, b) |> { || 1 }", MULTI_VALUE_SCOPE_EMPTY_ERROR),
+        ];
+        for (source, message) in cases {
+            let Err(nom::Err::Failure(error)) = expression(source) else {
+                panic!("expected a multi-value scope failure for `{source}`");
+            };
+            assert_eq!(error.message, Some(message), "{source}");
+        }
+    }
+
+    #[test]
+    fn test_multi_value_scope_error_is_located_at_the_scope() {
+        let source = "(a, b) { |x| x }";
+        let Err(nom::Err::Failure(error)) = expression(source) else {
+            panic!("expected a failure");
+        };
+        assert_eq!(error.input, &source[7..]);
+    }
+
+    #[test]
+    fn test_one_parenthesized_value_opens_the_same_scope_in_both_spellings() {
+        let strip = |expr: Expr| {
+            let ExprKind::Call(call) = expr.kind else {
+                panic!("expected a call");
+            };
+            (
+                call.function.kind,
+                call.args.into_iter().map(|a| a.kind).collect::<Vec<_>>(),
+            )
+        };
+        let same_line = strip(parse_complete_expression("(a + b) { it }"));
+        let piped = strip(parse_complete_expression("(a + b) |> { it }"));
+        assert_eq!(same_line, piped);
+        let ExprKind::Lambda(lambda) = &same_line.0 else {
+            panic!("expected a lambda scope");
+        };
+        assert!(lambda.implicit_focus && lambda.block_form);
+        assert_eq!(same_line.1.len(), 1);
+
+        // The same shape as a scope opened from a plain name.
+        let plain = strip(parse_complete_expression("value { it }"));
+        assert_eq!(plain.0, same_line.0);
+    }
+
+    #[test]
+    fn test_one_parenthesized_value_takes_one_named_binder() {
+        let expr = parse_complete_expression("(a) { |x| x }");
+        let ExprKind::Call(call) = &expr.kind else {
+            panic!("expected a call");
+        };
+        let ExprKind::Lambda(lambda) = &call.function.kind else {
+            panic!("expected a lambda scope");
+        };
+        assert_eq!(lambda.params.len(), 1);
+        assert!(!lambda.implicit_focus && lambda.block_form);
+        let piped = parse_complete_expression("(a) |> { |x| x }");
+        let ExprKind::Call(piped_call) = &piped.kind else {
+            panic!("expected a call");
+        };
+        assert_eq!(piped_call.function.kind, call.function.kind);
+    }
+
+    #[test]
+    fn test_one_parenthesized_value_rejects_other_headers() {
+        for source in [
+            "(a + b) { |x, y| x }",
+            "(a + b) |> { |x, y| x }",
+            "(a + b) { || 1 }",
+        ] {
+            let Err(nom::Err::Failure(error)) = expression(source) else {
+                panic!("expected an anonymous-scope arity failure for `{source}`");
+            };
+            assert_eq!(error.message, Some(ANONYMOUS_SCOPE_ARITY_ERROR), "{source}");
+        }
+    }
+
+    #[test]
+    fn test_brace_after_one_parenthesized_value_on_the_next_line_is_a_new_statement() {
+        let (remaining, expr) = expression("(a + b)\n{ it }").unwrap();
+        assert!(!matches!(expr.kind, ExprKind::Call(_)));
+        assert!(remaining.trim_start().starts_with('{'));
+    }
+
+    #[test]
+    fn test_argument_tuple_verbs_are_unchanged() {
+        let expr = parse_complete_expression("(values, 0) fold { |sum, value| sum + value }");
+        let ExprKind::Call(call) = &expr.kind else {
+            panic!("expected a call");
+        };
+        assert!(matches!(&call.function.kind, ExprKind::Ident(name) if name == "fold"));
+        assert_eq!(call.args.len(), 3);
+        let piped = parse_complete_expression("(values, 0) |> fold { |sum, value| sum + value }");
+        let ExprKind::Call(call) = &piped.kind else {
+            panic!("expected a call");
+        };
+        assert!(matches!(&call.function.kind, ExprKind::Ident(name) if name == "fold"));
+        assert_eq!(call.args.len(), 3);
+    }
+
+    #[test]
+    fn test_multi_value_scope_result_continues_left_to_right() {
+        // Into a pipe stage.
+        let piped = parse_complete_expression("(a, b) { |x, y| x } |> show");
+        assert!(matches!(piped.kind, ExprKind::Pipe(_)));
+        // Into a scoped verb clause.
+        let clause = parse_complete_expression("(a, b) { |x, y| [x, y] } map { it }");
+        let ExprKind::Call(call) = &clause.kind else {
+            panic!("expected a call");
+        };
+        assert!(matches!(&call.function.kind, ExprKind::Ident(name) if name == "map"));
+        assert!(matches!(&call.args[0].kind, ExprKind::Call(_)));
+        // Into another scope.
+        let chained = parse_complete_expression("(a, b) { |x, y| x } { |r| r }");
+        let ExprKind::Call(outer) = &chained.kind else {
+            panic!("expected a call");
+        };
+        assert!(matches!(&outer.function.kind, ExprKind::Lambda(_)));
+        assert!(matches!(&outer.args[0].kind, ExprKind::Call(_)));
+    }
+
+    #[test]
+    fn test_argument_tuple_is_still_not_a_value() {
+        // A brace on the next line starts a new statement; it is not a scope.
+        let result = expression("(a, b)\n{ |x, y| x }");
+        assert!(
+            !matches!(&result, Ok((_, expr)) if matches!(expr.kind, ExprKind::Call(_))),
+            "an argument tuple followed by a brace on the next line must not form a call: {result:?}"
+        );
     }
 
     #[test]

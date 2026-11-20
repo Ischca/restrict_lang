@@ -1,6 +1,6 @@
 # Name Lifetime Design
 
-**Status**: Sections 2 and 3 are decided. Section 4 lists what is still open. The rule of Section 3 is implemented in the type checker and specified in `LANGUAGE_SPECIFICATION.md` Section 7.4, except for opening one scope from several values. Nothing else in this document is implemented.
+**Status**: Sections 2 and 3 are decided. Section 4 lists what is still open. The rule of Section 3 is implemented and specified in `LANGUAGE_SPECIFICATION.md` Sections 5.9 and 7.4, including opening one scope from several values. Nothing else in this document is implemented.
 **Discussion date**: 2026-11-20
 **Scope**: How long a name stays usable, how the same value is read more than once, shared and mutable data, and where copying is reduced
 
@@ -139,9 +139,10 @@ Several values can open one scope together:
     |> { |text, pad| ... }
 ```
 
-Neither spelling is accepted today (Section 1). Allowing them revises Decision
-3 in `NAMING_AND_SYNTAX_DECISIONS.md`. The number of binders must match the
-number of values, and `it` is not available in this form.
+Neither spelling was accepted when Section 1 was measured. Both are accepted
+now; Decision 7 in `NAMING_AND_SYNTAX_DECISIONS.md` records the grammar and
+revises Decision 3. The number of binders must match the number of values, and
+`it` is not available in this form.
 
 Because values are immutable (Section 2, point 5), there is no restriction on
 how a received name is used inside its block. It can be passed to any function,
@@ -256,9 +257,6 @@ be called.
   scope that may run more than once may capture only immutable Copy bindings.
   `text { |t| users map { |u| u.name + t } }` is rejected. The rule on received
   names did not change this.
-- **The grammar for opening one scope from several values.** The form is
-  decided (Section 3). The grammar change and its interaction with argument
-  tuples are not written.
 - **`mut val`.** Whether it is limited to scalars, and whether a `mut val` that
   is never reassigned becomes an error.
 - **Arrays.** Whether arrays become immutable values or a separate type that

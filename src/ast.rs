@@ -713,6 +713,8 @@ pub enum ExprKind {
     Continue,
     /// Return early from enclosing function
     Return(Option<Box<Expr>>),
+    /// Leave one labelled block with a value (`return@label value`)
+    LabelledReturn(LabelledReturnExpr),
     /// Pattern matching
     Match(MatchExpr),
 
@@ -1205,6 +1207,27 @@ pub struct LambdaExpr {
     /// an expression (`|x| x + 1`) leaves this false and its parameters follow
     /// the function-parameter rule.
     pub block_form: bool,
+    /// The explicit label written directly before the brace: `name@{ ... }`.
+    ///
+    /// Only a block-form lambda can carry one. `return@name` leaves that block.
+    pub label: Option<String>,
+    /// The implicit label of a block given to a verb: the name of the verb.
+    ///
+    /// The parser sets it when it builds a scoped verb clause, for a verb
+    /// written as a name (`xs map { ... }`) or a field (`obj.method { ... }`,
+    /// which uses the field name). A scope opened from values has none. A block
+    /// with an explicit label keeps its implicit one as well.
+    pub verb_label: Option<String>,
+}
+
+/// `return@label` with an optional value.
+///
+/// Leaves the nearest enclosing block that carries `label`, with the value as
+/// the block's result. Without a value it carries `()`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LabelledReturnExpr {
+    pub label: String,
+    pub value: Option<Box<Expr>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1492,6 +1515,9 @@ fn visit_expr_subtree_mut(expr: &mut Expr, is_callee: bool, f: &mut impl FnMut(&
             visit_expr_subtree_mut(inner, false, f)
         }
         ExprKind::Return(Some(inner)) => visit_expr_subtree_mut(inner, false, f),
+        ExprKind::LabelledReturn(LabelledReturnExpr {
+            value: Some(inner), ..
+        }) => visit_expr_subtree_mut(inner, false, f),
         ExprKind::Lambda(lambda) => visit_expr_subtree_mut(&mut lambda.body, false, f),
         ExprKind::IntLit(_)
         | ExprKind::FloatLit(_)
@@ -1502,6 +1528,7 @@ fn visit_expr_subtree_mut(expr: &mut Expr, is_callee: bool, f: &mut impl FnMut(&
         | ExprKind::Break
         | ExprKind::Continue
         | ExprKind::Return(None)
+        | ExprKind::LabelledReturn(LabelledReturnExpr { value: None, .. })
         | ExprKind::Ident(_)
         | ExprKind::VariantRef(_) => {}
     }
@@ -1571,6 +1598,7 @@ pub fn try_map_block_types_mut<E>(
             | ExprKind::Break
             | ExprKind::Continue
             | ExprKind::Return(_)
+            | ExprKind::LabelledReturn(_)
             | ExprKind::Call(_)
             | ExprKind::Binary(_)
             | ExprKind::Unary(_)
@@ -1733,6 +1761,9 @@ fn collect_expr_ids(expr: &Expr, ids: &mut Vec<NodeId>) {
             collect_expr_ids(inner, ids)
         }
         ExprKind::Return(Some(inner)) => collect_expr_ids(inner, ids),
+        ExprKind::LabelledReturn(LabelledReturnExpr {
+            value: Some(inner), ..
+        }) => collect_expr_ids(inner, ids),
         ExprKind::Lambda(lambda) => collect_expr_ids(&lambda.body, ids),
         ExprKind::IntLit(_)
         | ExprKind::FloatLit(_)
@@ -1743,6 +1774,7 @@ fn collect_expr_ids(expr: &Expr, ids: &mut Vec<NodeId>) {
         | ExprKind::Break
         | ExprKind::Continue
         | ExprKind::Return(None)
+        | ExprKind::LabelledReturn(LabelledReturnExpr { value: None, .. })
         | ExprKind::Ident(_)
         | ExprKind::VariantRef(_) => {}
     }

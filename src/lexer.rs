@@ -32,6 +32,49 @@ use nom::{
 };
 use std::fmt;
 
+/// How a label was written wrongly (see [`Token::BadLabel`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LabelError {
+    /// `return@` with no label name directly after the `@`
+    ReturnLabelMissing,
+    /// `return@` followed by a keyword other than `match`
+    ReturnLabelKeyword,
+    /// A keyword written as a block label: `then@{ ... }`
+    BlockLabelKeyword,
+    /// `label@` not followed directly by `{`
+    BlockLabelNeedsBrace,
+}
+
+impl LabelError {
+    /// The user-facing message of this error.
+    pub fn message(self) -> &'static str {
+        match self {
+            LabelError::ReturnLabelMissing => {
+                "`return@` must be followed directly by a label name, as in `return@map value`"
+            }
+            LabelError::ReturnLabelKeyword => {
+                "a label is an identifier, so `return@` cannot be followed by a keyword; the one keyword accepted is `match`, in `return@match value`"
+            }
+            LabelError::BlockLabelKeyword => {
+                "a block label must be an identifier, not a keyword, as in `name@{ ... }`"
+            }
+            LabelError::BlockLabelNeedsBrace => {
+                "a block label is written `label@{ ... }`: the `@` must be followed directly by `{`, with no space"
+            }
+        }
+    }
+}
+
+/// Message for an `@` that is not part of a well-formed label. `space_around`
+/// is true when whitespace separates it from the text before or after it.
+pub fn stray_at_message(space_around: bool) -> &'static str {
+    if space_around {
+        "`@` must be written with no space before or after it, as in `return@label value` or `label@{ ... }`"
+    } else {
+        "`@` is only valid as part of `return@label` or `label@{ ... }`"
+    }
+}
+
 /// Token types in Restrict Language.
 ///
 /// Each token represents a lexical unit in the source code.
@@ -124,6 +167,14 @@ pub enum Token {
     StringLit(String),
     /// Character literal
     CharLit(char),
+    /// `return@label`, written with no space: leaves the block named `label`
+    ReturnLabel(String),
+    /// `label@` written directly before a `{`: names the block that follows.
+    /// The `{` is a separate token.
+    BlockLabel(String),
+    /// A label written wrongly. Only the parser's `lex_token` turns it into a
+    /// located syntax error; no grammar rule accepts it.
+    BadLabel(LabelError),
 
     // Operators
     /// Pipe operator `|>` for OSV syntax
@@ -197,6 +248,9 @@ impl fmt::Display for Token {
             Token::Match => write!(f, "match"),
             Token::Async => write!(f, "async"),
             Token::Return => write!(f, "return"),
+            Token::ReturnLabel(label) => write!(f, "return@{label}"),
+            Token::BlockLabel(label) => write!(f, "{label}@"),
+            Token::BadLabel(_) => write!(f, "@"),
             Token::True => write!(f, "true"),
             Token::False => write!(f, "false"),
             Token::Unit => write!(f, "()"),
@@ -579,9 +633,46 @@ fn delimiter(input: &str) -> IResult<&str, Token> {
     ))(input)
 }
 
+/// `return@label` and `label@{`: an identifier directly followed by `@`.
+///
+/// This is the only place an `@` is accepted. An `@` anywhere else is left
+/// unlexed, so no other token can contain or follow it. The label, the `@`, and
+/// the value or brace are written with no space between them; a space makes the
+/// `@` stray.
+fn label_token(input: &str) -> IResult<&str, Token> {
+    let (after_word, word) = identifier(input)?;
+    let Some(after_at) = after_word.strip_prefix('@') else {
+        return Err(lexer_error(input, nom::error::ErrorKind::Tag));
+    };
+    let is_keyword = |name: &str| !matches!(keyword(name), Ok((_, Token::Ident(_))));
+    if word == "return" {
+        return Ok(match identifier(after_at) {
+            Ok((rest, label)) if label == "match" || !is_keyword(label) => {
+                (rest, Token::ReturnLabel(label.to_string()))
+            }
+            Ok((rest, _)) => (rest, Token::BadLabel(LabelError::ReturnLabelKeyword)),
+            Err(_) => (after_at, Token::BadLabel(LabelError::ReturnLabelMissing)),
+        });
+    }
+    Ok(if !after_at.starts_with('{') {
+        (after_at, Token::BadLabel(LabelError::BlockLabelNeedsBrace))
+    } else if is_keyword(word) {
+        (after_at, Token::BadLabel(LabelError::BlockLabelKeyword))
+    } else {
+        (after_at, Token::BlockLabel(word.to_string()))
+    })
+}
+
 fn token(input: &str) -> IResult<&str, Token> {
     alt((
-        float, integer, keyword, string_lit, char_lit, operator, delimiter,
+        float,
+        integer,
+        label_token,
+        keyword,
+        string_lit,
+        char_lit,
+        operator,
+        delimiter,
     ))(input)
 }
 
@@ -627,6 +718,11 @@ pub fn lex_tokens(input: &str) -> Result<Vec<Token>, String> {
                     nom::error::ErrorKind::Tag,
                 ));
                 Err(format_lex_error(input, error))
+            } else if let Some(Token::BadLabel(kind)) = tokens
+                .iter()
+                .find(|token| matches!(token, Token::BadLabel(_)))
+            {
+                Err(format!("Lexing error: {}", kind.message()))
             } else {
                 Ok(tokens)
             }
@@ -827,6 +923,90 @@ mod tests {
         assert!(message.contains("Lexing error at line 1, column 9"));
         assert!(message.contains("unexpected input near `|>>`"));
         assert_no_raw_nom_debug(&message);
+    }
+
+    #[test]
+    fn test_labels_lex_only_as_return_label_and_block_label() {
+        assert_eq!(
+            lex("return@map").unwrap().1,
+            vec![Token::ReturnLabel("map".to_string())]
+        );
+        assert_eq!(
+            lex("return@match").unwrap().1,
+            vec![Token::ReturnLabel("match".to_string())]
+        );
+        assert_eq!(lex("return").unwrap().1, vec![Token::Return]);
+        assert_eq!(
+            lex("sized@{").unwrap().1,
+            vec![Token::BlockLabel("sized".to_string()), Token::LBrace]
+        );
+        assert_eq!(
+            lex("xs map outer@{ it }").unwrap().1,
+            vec![
+                Token::Ident("xs".to_string()),
+                Token::Ident("map".to_string()),
+                Token::BlockLabel("outer".to_string()),
+                Token::LBrace,
+                Token::Ident("it".to_string()),
+                Token::RBrace,
+            ]
+        );
+        assert_eq!(
+            lex("return@map 1").unwrap().1,
+            vec![Token::ReturnLabel("map".to_string()), Token::IntLit(1)]
+        );
+    }
+
+    #[test]
+    fn test_a_label_written_with_a_space_leaves_the_at_unlexed() {
+        // `return @map`: the `@` is not part of any token.
+        assert_eq!(lex("return @map").unwrap().1, vec![Token::Return]);
+        assert_eq!(
+            lex("name @{").unwrap().1,
+            vec![Token::Ident("name".to_string())]
+        );
+        assert!(lex_tokens("return @map").is_err());
+        assert!(lex_tokens("@").is_err());
+    }
+
+    #[test]
+    fn test_malformed_labels_are_bad_label_tokens() {
+        assert_eq!(
+            lex("return@then").unwrap().1,
+            vec![Token::BadLabel(LabelError::ReturnLabelKeyword)]
+        );
+        assert_eq!(
+            lex("return@ x").unwrap().1,
+            vec![
+                Token::BadLabel(LabelError::ReturnLabelMissing),
+                Token::Ident("x".to_string())
+            ]
+        );
+        assert_eq!(
+            lex("then@{").unwrap().1,
+            vec![
+                Token::BadLabel(LabelError::BlockLabelKeyword),
+                Token::LBrace
+            ]
+        );
+        assert_eq!(
+            lex("name@ {").unwrap().1,
+            vec![
+                Token::BadLabel(LabelError::BlockLabelNeedsBrace),
+                Token::LBrace
+            ]
+        );
+        assert_eq!(
+            lex("name@other").unwrap().1,
+            vec![
+                Token::BadLabel(LabelError::BlockLabelNeedsBrace),
+                Token::Ident("other".to_string())
+            ]
+        );
+        for source in ["return@then", "return@", "then@{", "name@ {", "name@x"] {
+            let message = lex_tokens(source).expect_err("a malformed label is a lexing error");
+            assert!(message.contains("`"), "{source}: {message}");
+        }
     }
 
     fn assert_no_raw_nom_debug(message: &str) {

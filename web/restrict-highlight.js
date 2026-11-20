@@ -122,6 +122,20 @@
             if (isIdentifierStart(char)) {
                 const end = readWhile(source, index, isIdentifierContinue);
                 const word = source.slice(index, end);
+                // `return@label` and `label@{`: the label and its `@` are one unit.
+                if (source[end] === '@') {
+                    if (word === 'return' && isIdentifierStart(source[end + 1] || '')) {
+                        const labelEnd = readWhile(source, end + 1, isIdentifierContinue);
+                        output += span('hljs-keyword', word) + span('hljs-title', source.slice(end, labelEnd));
+                        index = labelEnd;
+                        continue;
+                    }
+                    if (word !== 'return' && source[end + 1] === '{') {
+                        output += span('hljs-title', source.slice(index, end + 1));
+                        index = end + 1;
+                        continue;
+                    }
+                }
                 if (expectTitle) {
                     output += span('hljs-title', word);
                     expectTitle = false;

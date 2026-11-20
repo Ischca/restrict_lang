@@ -336,9 +336,10 @@ fn should_insert_space(
 
     // Space before `{`.
     if matches!(curr, Token::LBrace) {
+        // A block label (`name@{`) is written directly before its brace.
         return !matches!(
             prev,
-            Token::Dot | Token::LParen | Token::LBracket | Token::LBrace
+            Token::Dot | Token::LParen | Token::LBracket | Token::LBrace | Token::BlockLabel(_)
         );
     }
 
@@ -421,6 +422,7 @@ fn is_unary_minus_at(items: &[Item<'_>], minus_idx: usize) -> bool {
             | Token::Else
             | Token::While
             | Token::Return
+            | Token::ReturnLabel(_)
             | Token::Match
     )
 }
@@ -950,5 +952,82 @@ a
         let formatted = format_source(input).unwrap();
         assert_eq!(formatted, expected);
         assert_eq!(format_source(&formatted).unwrap(), formatted);
+    }
+
+    #[test]
+    fn formats_labelled_returns_and_block_labels_exactly_and_idempotently() {
+        let input = r#"fun f:(xs:List<Int32>,body:String)->Int32={
+val ys=xs map{
+(it<0) then{return@map 0}
+it*2
+}
+val zs=xs map outer@{|x|
+(x<0) then{return@outer -1}
+x
+}
+val ws=xs|>map inner@{|x|x}
+val size=body sized@{
+(it|>string_length)==0 then{return@sized 0}
+it|>string_length
+}
+val piped=body|>sized@{it|>string_length}
+val both=(size,size) pair@{|a,b|
+(a>b)then{return@pair a}
+b
+}
+val m=body match{
+"a"=>{return@match 1}
+_=>{
+val v=ws|>list_length ?? return@match 2
+v
+}
+}
+return@match
+}
+"#;
+        let expected = r#"fun f: (xs: List<Int32>, body: String) -> Int32 = {
+    val ys = xs map {
+        (it < 0) then { return@map 0 }
+        it * 2
+    }
+    val zs = xs map outer@{ |x|
+        (x < 0) then { return@outer -1 }
+        x
+    }
+    val ws = xs |> map inner@{ |x| x }
+    val size = body sized@{
+        (it |> string_length) == 0 then { return@sized 0 }
+        it |> string_length
+    }
+    val piped = body |> sized@{ it |> string_length }
+    val both = (size, size) pair@{ |a, b|
+        (a > b) then { return@pair a }
+        b
+    }
+    val m = body match {
+        "a" => { return@match 1 }
+        _ => {
+            val v = ws |> list_length ?? return@match 2
+            v
+        }
+    }
+    return@match
+}
+"#;
+        let formatted = format_source(input).unwrap();
+        assert_eq!(formatted, expected);
+        assert_eq!(format_source(&formatted).unwrap(), formatted);
+        assert_eq!(lex_tokens(input).unwrap(), lex_tokens(&formatted).unwrap());
+    }
+
+    #[test]
+    fn the_formatter_refuses_a_misspelled_label_instead_of_repairing_it() {
+        for source in [
+            "fun f: () -> Int32 = { return @map 1 }\n",
+            "fun f: () -> Int32 = { 1 sized @{ it } }\n",
+            "fun f: () -> Int32 = { 1 sized@ { it } }\n",
+        ] {
+            assert!(format_source(source).is_err(), "{source}");
+        }
     }
 }

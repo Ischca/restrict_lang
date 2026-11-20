@@ -1448,6 +1448,17 @@ fn rename_expr(
                 )),
                 implicit_focus: lambda.implicit_focus,
                 block_form: lambda.block_form,
+                // Labels are not program names and are never renamed.
+                label: lambda.label,
+                verb_label: lambda.verb_label,
+            }))
+        }
+        ExprKind::LabelledReturn(labelled) => {
+            Expr::new(ExprKind::LabelledReturn(crate::ast::LabelledReturnExpr {
+                label: labelled.label,
+                value: labelled
+                    .value
+                    .map(|value| Box::new(rename_expr(*value, rename_map, type_params, bound))),
             }))
         }
         ExprKind::Await(expr) => Expr::new(ExprKind::Await(Box::new(rename_expr(

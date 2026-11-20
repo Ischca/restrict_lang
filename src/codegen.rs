@@ -473,6 +473,8 @@ pub struct WasmCodeGen {
     /// holds the checkpoint taken when that scope began, so an early exit can
     /// reclaim storage just as a normal exit would.
     exit_scopes: Vec<scope_lifetime::ExitScope>,
+    /// Numbers the Wasm blocks that labelled returns branch to.
+    labelled_block_counter: usize,
     /// Names bound with `mut val` in the function being generated. Immutable
     /// bindings of types that cannot reach updatable objects are not roots.
     mutable_bindings: HashSet<String>,
@@ -650,6 +652,7 @@ impl WasmCodeGen {
             scope_helper_code: String::new(),
             scope_closures: Vec::new(),
             exit_scopes: Vec::new(),
+            labelled_block_counter: 0,
             mutable_bindings: HashSet::new(),
             pending_function_exit: None,
             lambda_abi_stack: Vec::new(),
@@ -2079,6 +2082,11 @@ impl WasmCodeGen {
                 scopes.pop();
             }
             ExprKind::Return(Some(inner)) => {
+                self.scan_wasi_builtins_in_expr(inner, scopes, first_wasi_only_in_core);
+            }
+            ExprKind::LabelledReturn(LabelledReturnExpr {
+                value: Some(inner), ..
+            }) => {
                 self.scan_wasi_builtins_in_expr(inner, scopes, first_wasi_only_in_core);
             }
             _ => {}
@@ -9159,6 +9167,11 @@ impl WasmCodeGen {
             ExprKind::Return(Some(inner)) => {
                 self.collect_strings_from_expr(inner)?;
             }
+            ExprKind::LabelledReturn(LabelledReturnExpr {
+                value: Some(inner), ..
+            }) => {
+                self.collect_strings_from_expr(inner)?;
+            }
             _ => {}
         }
         Ok(())
@@ -9576,6 +9589,9 @@ impl WasmCodeGen {
         match &expr.kind {
             ExprKind::Return(Some(inner)) => self.infer_expr_source_type_for_signature(inner),
             ExprKind::Return(None) => Some(Type::Named("Unit".to_string())),
+            // A labelled return leaves a block, not the function, so it says
+            // nothing about the function's return type.
+            ExprKind::LabelledReturn(_) => None,
             ExprKind::Block(block) => {
                 self.push_signature_source_scope(HashMap::new());
                 let ty = self.infer_return_source_type_in_block_for_signature(block);
@@ -11530,6 +11546,9 @@ impl WasmCodeGen {
                 result,
                 body: None,
                 live_end: None,
+                labels: Vec::new(),
+                wasm_label: None,
+                label_used: false,
             });
         }
         let inferred = expected_source
@@ -12306,10 +12325,12 @@ impl WasmCodeGen {
             | ExprKind::VariantRef(_)
             | ExprKind::Break
             | ExprKind::Continue
-            | ExprKind::Return(None) => None,
-            ExprKind::Return(Some(inner)) => {
-                self.infer_ident_source_type_from_expr_usage(name, inner)
-            }
+            | ExprKind::Return(None)
+            | ExprKind::LabelledReturn(LabelledReturnExpr { value: None, .. }) => None,
+            ExprKind::Return(Some(inner))
+            | ExprKind::LabelledReturn(LabelledReturnExpr {
+                value: Some(inner), ..
+            }) => self.infer_ident_source_type_from_expr_usage(name, inner),
         }
     }
 
@@ -13558,6 +13579,9 @@ impl WasmCodeGen {
             ExprKind::Return(value) => {
                 self.generate_return_expr(value.as_deref())?;
             }
+            ExprKind::LabelledReturn(labelled) => {
+                self.generate_labelled_return(labelled)?;
+            }
             ExprKind::With(with_expr) => {
                 self.generate_with_expr(with_expr)?;
             }
@@ -13597,7 +13621,10 @@ impl WasmCodeGen {
 
     fn expr_diverges_codegen(expr: &Expr) -> bool {
         match &expr.kind {
-            ExprKind::Break | ExprKind::Continue | ExprKind::Return(_) => true,
+            ExprKind::Break
+            | ExprKind::Continue
+            | ExprKind::Return(_)
+            | ExprKind::LabelledReturn(_) => true,
             ExprKind::Block(block) => Self::block_diverges_codegen(block),
             ExprKind::Then(then) => Self::then_all_branches_diverge_codegen(then),
             ExprKind::Match(match_expr) => {
@@ -13646,6 +13673,120 @@ impl WasmCodeGen {
                 .iter()
                 .all(|(_, block)| Self::block_diverges_codegen(block))
             && Self::block_diverges_codegen(else_block)
+    }
+
+    /// `return@label value`: leave the block that the label names.
+    ///
+    /// The checker resolved the label and rejected every target that lies
+    /// outside the current Wasm function, so the target is found among the
+    /// scopes registered for this function. A label found nowhere is a compiler
+    /// bug and is reported, never replaced by another target.
+    fn generate_labelled_return(
+        &mut self,
+        labelled: &LabelledReturnExpr,
+    ) -> Result<(), CodeGenError> {
+        let label = labelled.label.as_str();
+        let Some(index) = self
+            .exit_scopes
+            .iter()
+            .rposition(|scope| scope.labels.iter().any(|name| name == label))
+        else {
+            return Err(CodeGenError::UnsupportedFeature(format!(
+                "`return@{label}` has no enclosing block labelled `{label}` in this function body; the type checker should have rejected it"
+            )));
+        };
+        let value = labelled.value.as_deref();
+        match self.exit_scopes[index].kind {
+            // The label names the closure being generated: leave it as `return`
+            // leaves a lambda expression, scope exits included.
+            scope_lifetime::ExitKind::Function => self.generate_return_expr(value),
+            scope_lifetime::ExitKind::Labelled => {
+                let wasm_label = self.exit_scopes[index]
+                    .wasm_label
+                    .clone()
+                    .expect("a labelled scope has a Wasm block name");
+                let Some(source) = self.exit_scopes[index].result.clone() else {
+                    return Err(CodeGenError::CannotInferType(format!(
+                        "cannot determine the result type of the block labelled `{label}`, so `return@{label}` cannot carry its value"
+                    )));
+                };
+                let wasm_ty = self.convert_type(&source)?;
+                match value {
+                    Some(expr) if Self::is_unit_source_type(&source) => {
+                        self.generate_expr(expr)?;
+                        if !self.expr_leaves_value(expr) && !self.expr_synthesizes_unit_value(expr)
+                        {
+                            self.output.push_str("    i32.const 0\n");
+                        }
+                    }
+                    Some(expr) => self.generate_expr_with_expected_source(expr, &source)?,
+                    None => self.emit_zero_value(wasm_ty, "labelled return without a value"),
+                }
+                self.exit_scopes[index].label_used = true;
+                self.output.push_str(&format!("    br ${wasm_label}\n"));
+                Ok(())
+            }
+            scope_lifetime::ExitKind::Loop => Err(CodeGenError::UnsupportedFeature(format!(
+                "`return@{label}` resolved to a loop, which has no label"
+            ))),
+        }
+    }
+
+    /// Allocate a registered `Labelled` scope for a block that runs inline.
+    fn push_labelled_exit_scope(
+        &mut self,
+        labels: Vec<String>,
+        checkpoint: scope_lifetime::ScopeCheckpoint,
+        result: Option<Type>,
+    ) {
+        let wasm_label = format!("labelled_{}", self.labelled_block_counter);
+        self.labelled_block_counter += 1;
+        self.exit_scopes.push(scope_lifetime::ExitScope {
+            kind: scope_lifetime::ExitKind::Labelled,
+            checkpoint,
+            result,
+            body: None,
+            live_end: None,
+            labels,
+            wasm_label: Some(wasm_label),
+            label_used: false,
+        });
+    }
+
+    /// Close a `Labelled` scope pushed by [`Self::push_labelled_exit_scope`].
+    /// If a labelled return targeted it, the code generated since `start` is
+    /// wrapped in the Wasm block that return branches to; the block carries the
+    /// value of the construct, so it ends where the construct would have.
+    fn pop_labelled_exit_scope(
+        &mut self,
+        start: usize,
+        wasm_ty: Option<WasmType>,
+    ) -> Result<bool, CodeGenError> {
+        let scope = self
+            .exit_scopes
+            .pop()
+            .expect("a labelled scope was pushed before its body");
+        if !scope.label_used {
+            return Ok(false);
+        }
+        let wasm_ty = wasm_ty.ok_or_else(|| {
+            CodeGenError::CannotInferType(
+                "cannot determine the result type of a block that `return@label` leaves"
+                    .to_string(),
+            )
+        })?;
+        let wasm_label = scope
+            .wasm_label
+            .expect("a labelled scope has a Wasm block name");
+        self.output.insert_str(
+            start,
+            &format!(
+                "    (block ${wasm_label} (result {})\n",
+                self.wasm_type_str(wasm_ty)
+            ),
+        );
+        self.output.push_str("    )\n");
+        Ok(true)
     }
 
     fn generate_return_expr(&mut self, value: Option<&Expr>) -> Result<(), CodeGenError> {
@@ -13970,12 +14111,27 @@ impl WasmCodeGen {
         // so complete the closure ABI explicitly in that case.
         let outer_exit_scopes = std::mem::take(&mut self.exit_scopes);
         let lifetime = self.begin_scope_lifetime_if(self.expr_may_allocate(&lambda.body));
+        // A block given to a verb is left with `return@label` like a lambda
+        // expression is left with `return`: the labels name this closure.
+        let block_labels = if lambda.block_form {
+            lambda
+                .verb_label
+                .iter()
+                .chain(lambda.label.iter())
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.exit_scopes.push(scope_lifetime::ExitScope {
             kind: scope_lifetime::ExitKind::Function,
             checkpoint: lifetime.clone(),
             result: Some(abi.source_result.clone()),
             body: None,
             live_end: None,
+            labels: block_labels,
+            wasm_label: None,
+            label_used: false,
         });
         let mut body_result =
             self.generate_expr_with_expected_source(&lambda.body, &abi.source_result);
@@ -14328,7 +14484,10 @@ impl WasmCodeGen {
                     free_vars,
                 )?;
             }
-            ExprKind::Return(Some(inner)) => {
+            ExprKind::Return(Some(inner))
+            | ExprKind::LabelledReturn(LabelledReturnExpr {
+                value: Some(inner), ..
+            }) => {
                 self.collect_free_variables_for_codegen(inner, bound, seen, free_vars)?;
             }
             ExprKind::IntLit(_)
@@ -14340,6 +14499,7 @@ impl WasmCodeGen {
             | ExprKind::Break
             | ExprKind::Continue
             | ExprKind::Return(None)
+            | ExprKind::LabelledReturn(LabelledReturnExpr { value: None, .. })
             | ExprKind::VariantRef(_) => {}
         }
 
@@ -15189,16 +15349,31 @@ impl WasmCodeGen {
             ));
         }
 
+        let scope_source = expected_source
+            .cloned()
+            .or_else(|| self.infer_expr_source_type(&lambda.body));
+        // An explicit label makes the scope something `return@label` leaves:
+        // the scope gets a checkpoint of its own and a Wasm block to branch to.
+        // The checkpoint is taken before the binders are visible, since they do
+        // not outlive the scope.
+        let labelled = lambda.label.is_some();
+        let labelled_lifetime =
+            labelled.then(|| self.begin_scope_lifetime_if(self.expr_may_allocate(&lambda.body)));
+        let block_start = self.output.len();
+        if let (Some(label), Some(lifetime)) = (&lambda.label, &labelled_lifetime) {
+            self.push_labelled_exit_scope(
+                vec![label.clone()],
+                lifetime.clone(),
+                scope_source.clone(),
+            );
+        }
         self.push_scope();
         let saved = self.enter_block_scope_binders(scope_id, lambda, &types);
         // The body is a block, generated in expression mode so that it always
         // leaves a value (a Unit block leaves a zero), as the closure call it
         // replaces did.
-        let result = match expected_source
-            .cloned()
-            .or_else(|| self.infer_expr_source_type(&lambda.body))
-        {
-            Some(source) => self.generate_expr_with_expected_source(&lambda.body, &source),
+        let result = match scope_source.as_ref() {
+            Some(source) => self.generate_expr_with_expected_source(&lambda.body, source),
             None => Err(CodeGenError::CannotInferType(
                 "cannot determine the result type of a scope opened from values".to_string(),
             )),
@@ -15217,6 +15392,21 @@ impl WasmCodeGen {
         }
         self.restore_scope_binder_record_types(saved);
         self.pop_scope();
+        if let Some(lifetime) = labelled_lifetime {
+            let wasm_ty = scope_source
+                .as_ref()
+                .and_then(|source| self.convert_type(source).ok());
+            let wrapped = self.pop_labelled_exit_scope(block_start, wasm_ty);
+            result?;
+            // The labelled block ends before the scope's own exit, which
+            // reclaims what the skipped inner scopes allocated and promotes the
+            // carried value. Without a labelled return the body's own exit has
+            // already done that.
+            if wrapped? {
+                self.end_scope_lifetime(&lifetime, scope_source.as_ref())?;
+            }
+            return Ok(());
+        }
         result
     }
 
@@ -18402,7 +18592,8 @@ impl WasmCodeGen {
             | ExprKind::While(_)
             | ExprKind::Break
             | ExprKind::Continue
-            | ExprKind::Return(_) => Ok(WasmType::I32),
+            | ExprKind::Return(_)
+            | ExprKind::LabelledReturn(_) => Ok(WasmType::I32),
         }
     }
 
@@ -21330,7 +21521,10 @@ impl WasmCodeGen {
             | ExprKind::Await(inner)
             | ExprKind::Spawn(inner)
             | ExprKind::FieldAccess(inner, _)
-            | ExprKind::Return(Some(inner)) => {
+            | ExprKind::Return(Some(inner))
+            | ExprKind::LabelledReturn(LabelledReturnExpr {
+                value: Some(inner), ..
+            }) => {
                 Self::merge_array_use(
                     &mut found_array_use,
                     &mut elem_ty,
@@ -21368,7 +21562,8 @@ impl WasmCodeGen {
             | ExprKind::VariantRef(_)
             | ExprKind::Break
             | ExprKind::Continue
-            | ExprKind::Return(None) => {}
+            | ExprKind::Return(None)
+            | ExprKind::LabelledReturn(LabelledReturnExpr { value: None, .. }) => {}
         }
 
         (found_array_use, elem_ty)
@@ -21686,7 +21881,10 @@ impl WasmCodeGen {
                     }
                 }
             }
-            ExprKind::Break | ExprKind::Continue | ExprKind::Return(_) => false,
+            ExprKind::Break
+            | ExprKind::Continue
+            | ExprKind::Return(_)
+            | ExprKind::LabelledReturn(_) => false,
             // Most other expressions leave values
             _ => true,
         }
@@ -21833,7 +22031,10 @@ impl WasmCodeGen {
             ExprKind::Freeze(inner)
             | ExprKind::Await(inner)
             | ExprKind::Spawn(inner)
-            | ExprKind::Return(Some(inner)) => Self::max_tmp_depth_in_expr(inner, count_lists),
+            | ExprKind::Return(Some(inner))
+            | ExprKind::LabelledReturn(LabelledReturnExpr {
+                value: Some(inner), ..
+            }) => Self::max_tmp_depth_in_expr(inner, count_lists),
             ExprKind::Then(then) => {
                 let else_if_depth = then
                     .else_ifs
@@ -21956,7 +22157,8 @@ impl WasmCodeGen {
             | ExprKind::VariantRef(_)
             | ExprKind::Break
             | ExprKind::Continue
-            | ExprKind::Return(None) => 0,
+            | ExprKind::Return(None)
+            | ExprKind::LabelledReturn(LabelledReturnExpr { value: None, .. }) => 0,
         }
     }
 
@@ -22527,6 +22729,11 @@ impl WasmCodeGen {
             ExprKind::Return(Some(inner)) => {
                 self.collect_locals_from_expr(inner, locals)?;
             }
+            ExprKind::LabelledReturn(LabelledReturnExpr {
+                value: Some(inner), ..
+            }) => {
+                self.collect_locals_from_expr(inner, locals)?;
+            }
             _ => {}
         }
         Ok(())
@@ -23027,7 +23234,35 @@ impl WasmCodeGen {
                     }))
                 .then(|| Type::Named("Unit".into()))
             });
-        self.generate_match_contents_with_expected_source(expr_id, match_expr, expected_source)?;
+        // `return@match` leaves an arm with the value of the whole match. Only a
+        // match written as `match` carries the label, not the expansion of `??`.
+        let labelled = match_expr.origin == MatchOrigin::Source;
+        let block_start = self.output.len();
+        let labelled_wasm_ty = if labelled {
+            match expected_source {
+                Some(source) => self.convert_type(source).ok(),
+                None => self.infer_match_result_type(match_expr).ok(),
+            }
+        } else {
+            None
+        };
+        if labelled {
+            self.push_labelled_exit_scope(
+                vec!["match".to_string()],
+                lifetime.clone(),
+                result.clone(),
+            );
+        }
+        let contents =
+            self.generate_match_contents_with_expected_source(expr_id, match_expr, expected_source);
+        if labelled {
+            // The branch target ends before the match's own scope exit below.
+            let wrapped = self.pop_labelled_exit_scope(block_start, labelled_wasm_ty);
+            contents?;
+            wrapped?;
+        } else {
+            contents?;
+        }
         match result {
             Some(result) => self.end_scope_lifetime(&lifetime, Some(&result)),
             // Nothing runs after a match whose arms all leave early.
@@ -23887,6 +24122,9 @@ impl WasmCodeGen {
             result: None,
             body: None,
             live_end,
+            labels: Vec::new(),
+            wasm_label: None,
+            label_used: false,
         });
         self.output.push_str("    (block $while_break\n");
         self.output.push_str("      (loop $while_loop\n");

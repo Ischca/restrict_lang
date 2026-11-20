@@ -653,7 +653,7 @@ fn assert_return_in_verb_block(result: Result<(), TypeError>, verb: &str) {
     match result {
         Err(TypeError::UnsupportedFeature(message)) => {
             let expected = format!(
-                "`return` inside a block given to `{verb}` will leave the enclosing function, which is not implemented yet; produce the block's value with `then`/`else` or `match` instead"
+                "`return` inside a block given to `{verb}` will leave the enclosing function, which is not implemented yet; use `return@{verb} value` to leave only the block, or produce the block's value with `then`/`else` or `match` instead"
             );
             assert_eq!(message, expected);
         }

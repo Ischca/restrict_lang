@@ -109,7 +109,11 @@ These points were decided by the language author during the discussion.
     No keyword is added. `return@map value` leaves the block given to `map`
     with that value, the label being the verb's name. `return@match value`
     leaves a `match` arm. A scope can be given a label of its own,
-    `name@{ ... }`, and left with `return@name value`. Not implemented.
+    `name@{ ... }`, and left with `return@name value`. Implemented, except for
+    leaving a block from inside a verb's scope that lies in between, which
+    needs the same unwinding as point 10. The rules are in
+    `LANGUAGE_SPECIFICATION.md` Section 5.4 and in Decision 8 of
+    `NAMING_AND_SYNTAX_DECISIONS.md`.
 
 Notation that was shown and rejected: a quote suffix for facts (`text'len`)
 and a ruled line between stages (`━━`). Notation that was set aside for now: a
@@ -264,10 +268,6 @@ be called.
   compiler expands in place this is a jump. For a function the program defines
   and passes a block to, the call has to be unwound, and WebAssembly as used
   here has no exception mechanism. The runtime protocol is not designed.
-- **Labelled `return`.** The form is decided (Section 2, point 11). Open
-  details: how a label is resolved when the same verb is nested, whether a
-  label may cross a lambda expression, and where an explicit label is written
-  in the piped spelling.
 - **Captures by repeated scopes.** A received name whose type is not Copy
   cannot be captured by a nested `map`, `filter`, or `fold` scope, because a
   scope that may run more than once may capture only immutable Copy bindings.

@@ -104,7 +104,7 @@ fallback_stage      = "??" lexeme_gap fallback_rhs ;
                       (* same level as |>, left associative with it: a |> f ?? 0 |> g
                          is ((a |> f) ?? 0) |> g; the left side must be Option<T> *)
 
-fallback_rhs        = ( logical_or_expr | "return" [ inline_gap expression ] | "break" | "continue" )
+fallback_rhs        = ( logical_or_expr | ( "return" | return_label ) [ inline_gap expression ] | "break" | "continue" )
                       [ lexeme_gap fallback_stage_chain ] ;
 fallback_stage_chain = "??" lexeme_gap fallback_rhs ;
                       (* a directly following ?? nests to the right: a ?? b ?? 0 is a ?? (b ?? 0);
@@ -117,8 +117,13 @@ pipe_stage          = scope_block                              (* anonymous exac
                                                                (* scoped verb clause(s) *)
                     | logical_or_expr ;                        (* plain verb *)
 
-scope_block         = "{" [ "|" [ param_list ] "|" ] { statement } [ expression ] "}" ;
+scope_block         = [ block_label ] "{" [ "|" [ param_list ] "|" ] { statement } [ expression ] "}" ;
                       (* unheaded: binds the contextual focus `it` *)
+block_label         = identifier "@" ;
+                      (* one token, directly followed by "{": `name@{ ... }`. The
+                         identifier is not a keyword. Because `name@` is a single
+                         token, `value name@{ ... }` is never the application of a
+                         function `name` to `value`. *)
 
 arg_tuple           = "(" expression "," expression { "," expression } ")" ;
                       (* two or more values; an argument tuple is not a value *)
@@ -230,8 +235,11 @@ then_else_expr      = expression lexeme_gap "then" lexeme_gap block_expr
 while_expr          = expression lexeme_gap "while" lexeme_gap block_expr ;
 break_expr          = "break" ;
 continue_expr       = "continue" ;
-return_expr         = "return" [ inline_gap expression ] ;
+return_expr         = ( "return" | return_label ) [ inline_gap expression ] ;
                       (* bare return followed by newline, "}", ";", or EOF returns () *)
+return_label        = "return" "@" ( identifier | "match" ) ;
+                      (* one token: no space around "@". Ends the innermost enclosing
+                         block with that label and gives it the value. *)
 
 (* Match Expression *)
 match_expr          = expression "match" "{" match_arm { match_arm } "}" ;

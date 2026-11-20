@@ -65,6 +65,15 @@ pub(super) enum ExitKind {
     Function,
     /// One `while` loop; `continue` leaves the current iteration.
     Loop,
+    /// A block that runs in the current Wasm function and that
+    /// `return@label value` leaves with a value: a `match`, or a scope opened
+    /// from values that carries an explicit label. The Wasm `block` that the
+    /// return branches to ends just before the block's own scope exit, so that
+    /// one exit reclaims whatever the skipped inner scopes allocated and
+    /// promotes the carried value, exactly as it does for a value that reaches
+    /// the end normally. A labelled return therefore emits no exit code of its
+    /// own.
+    Labelled,
 }
 
 /// A scope that an early exit (`return`, `break`, `continue`) can leave.
@@ -80,6 +89,16 @@ pub(super) struct ExitScope {
     /// For a loop that defers compaction: the frame local that holds the
     /// cursor after the loop's last compaction.
     pub(super) live_end: Option<String>,
+    /// The labels that `return@label` can use to leave this scope. A callable
+    /// body lists the labels of a block-form lambda (`return@map` leaves the
+    /// closure like `return`); a `Labelled` scope lists its own.
+    pub(super) labels: Vec<String>,
+    /// For a `Labelled` scope: the name of the Wasm `block` that a labelled
+    /// return branches to.
+    pub(super) wasm_label: Option<String>,
+    /// For a `Labelled` scope: set once a labelled return targets it, which is
+    /// when its Wasm `block` is emitted.
+    pub(super) label_used: bool,
 }
 
 impl ScopeCheckpoint {
@@ -431,7 +450,8 @@ impl WasmCodeGen {
             | ExprKind::Unit
             | ExprKind::Break
             | ExprKind::Continue
-            | ExprKind::Return(None) => false,
+            | ExprKind::Return(None)
+            | ExprKind::LabelledReturn(LabelledReturnExpr { value: None, .. }) => false,
             ExprKind::Ident(name) => {
                 !(bound.contains_key(name) || self.has_active_local_binding(name))
             }
@@ -444,7 +464,10 @@ impl WasmCodeGen {
                     && !self.expr_may_allocate_in(&binary.left, bound)
                     && !self.expr_may_allocate_in(&binary.right, bound))
             }
-            ExprKind::Return(Some(inner)) => self.expr_may_allocate_in(inner, bound),
+            ExprKind::Return(Some(inner))
+            | ExprKind::LabelledReturn(LabelledReturnExpr {
+                value: Some(inner), ..
+            }) => self.expr_may_allocate_in(inner, bound),
             ExprKind::FieldAccess(object, _) => self.expr_may_allocate_in(object, bound),
             // A program function with a scalar result leaves nothing in the
             // arena: the callee reclaims its own scope, and no heap value

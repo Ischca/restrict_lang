@@ -610,3 +610,71 @@ error. Of the 31 functions in `std/` and `examples/` that re-bind a value as
   number of times inside the scope.
 - `() { ... }` (no values) is unchanged: the brace block there still has to
   evaluate to a function that is called with no arguments.
+
+---
+
+## Decision 8: `return` Leaves the Function; a Label Leaves One Block
+
+**Decision date**: 2026-11-21
+
+### Problem Statement
+
+Every scope written `{ ... }` used to be a lambda, so `return` inside one left
+only that scope. The handler style that the name rule is meant for opens a
+scope from a value, checks it, and leaves the function early; that could not
+be written. Making `return` leave the function from a scope raises the
+opposite question: how to end only the scope early, which is what `return`
+inside a `map` scope used to do.
+
+### Considered Alternatives
+
+- **Option A (Chosen): `return` always leaves the enclosing function, and a
+  labelled `return` leaves one block, as in Kotlin**
+  - `return@map value`, `return@match value`, and `return@name value` for a
+    scope labelled `name@{ ... }`.
+  - No keyword is added. The label says which block ends, so nested blocks
+    need no rule about "the nearest scope of the right kind".
+- **Option B (Not chosen): a new keyword for leaving a scope (`give`, `yield`,
+  `leave`)**
+  - Considered and set aside by the language author in favor of adding no
+    keyword. `yield` also carries the generator meaning from other languages.
+- **Option C (Not chosen): `return` leaves a verb's scope but leaves the
+  function from a scope opened from a value**
+  - The same `{ ... }` would give `return` two meanings.
+- **Option D (Not chosen): no `return` inside a verb's scope at all**
+  - Leaves `then`/`else` nesting as the only way to end a long scope early.
+
+### Normative Rules
+
+1. `return` leaves the nearest enclosing `fun`, `impl` method, or lambda
+   expression. `then`/`else`, `match` arms, plain blocks, and scopes opened
+   from values do not stop it. Nor do `break` and `continue` stop at them.
+2. A scope opened from values is a block that runs in place, not a function
+   value.
+3. `return@label value` ends the innermost enclosing block with that label and
+   gives it `value`. Labels: the verb's name for the scope of a scoped verb
+   clause, `match` for a `match` arm, and an explicit `name@{ ... }` on any
+   scope written in block form.
+4. `@` appears only in `return@label` and `label@{`, with no spaces. A label
+   does not cross a `fun`, method, or lambda expression.
+5. A lambda expression `|x| ...` is a function value: `return` inside it
+   leaves the lambda.
+
+### Not Implemented
+
+- `return` inside the scope of a scoped verb clause is defined by rule 1 to
+  leave the enclosing function. The verb has to be unwound, and WebAssembly as
+  used here has no exception mechanism, so the runtime protocol is still to be
+  designed. The compiler rejects such a `return` until then, so that no code
+  is written against a different meaning.
+- For the same reason a labelled `return` cannot leave a block from inside a
+  verb's scope that lies between it and the target.
+
+### Design Consequences
+
+- A scope opened from values allocates no closure. `return@label` to such a
+  scope or to a `match` arm is a branch inside the function; to a verb's scope
+  it is a return from that scope's own function.
+- The one existing use of `return` inside a verb's scope in the repository was
+  a test, which was rewritten.
+

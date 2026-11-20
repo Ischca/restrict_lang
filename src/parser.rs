@@ -138,8 +138,31 @@ fn lift_error(error: nom::Err<nom::error::Error<&str>>) -> nom::Err<ParseFailure
 }
 
 /// The lexer's `lex_token`, with its error converted to [`ParseFailure`].
+///
+/// A malformed label (`return@` with no name, `then@{`) and an `@` that is not
+/// part of a label are syntax errors here, located at the `@`'s token. Every
+/// grammar rule reads tokens through this function, so no rule can accept them.
 fn lex_token(input: &str) -> ParseResult<'_, Token> {
-    crate::lexer::lex_token(input).map_err(lift_error)
+    match crate::lexer::lex_token(input) {
+        Ok((_, Token::BadLabel(kind))) => user_syntax_failure(input, kind.message()),
+        Ok(lexed) => Ok(lexed),
+        Err(error) => {
+            let at = skip(input).map_or(input, |(rest, ())| rest);
+            if let Some(after_at) = at.strip_prefix('@') {
+                // A space on exactly one side is the misspelling of a label
+                // (`return @map`, `name @{`); a lone `@` is just stray.
+                let space_before = at.len() != input.len();
+                let next = after_at.chars().next();
+                let space_after = next.is_some_and(char::is_whitespace);
+                let attached_after =
+                    next.is_some_and(|ch| ch == '{' || ch == '_' || ch.is_alphabetic());
+                let space_around =
+                    (space_before && attached_after) || (!space_before && space_after);
+                return user_syntax_failure(at, crate::lexer::stray_at_message(space_around));
+            }
+            Err(lift_error(error))
+        }
+    }
 }
 
 /// The lexer's `skip`, with its error converted to [`ParseFailure`].
@@ -214,6 +237,15 @@ fn expect_token<'a>(expected: Token) -> impl Fn(&'a str) -> ParseResult<'a, ()> 
             )))
         }
     }
+}
+
+/// Whether the next token opens a scope written in block form: a `{`, or a
+/// block label directly before one (`name@{`).
+fn opens_scope(input: &str) -> bool {
+    matches!(
+        lex_token(input),
+        Ok((_, Token::LBrace | Token::BlockLabel(_)))
+    )
 }
 
 fn has_newline_before_next_token(input: &str) -> bool {
@@ -1066,6 +1098,8 @@ fn lambda_expr(input: &str) -> ParseResult<'_, Expr> {
                 body: Box::new(body),
                 implicit_focus: false,
                 block_form: false,
+                label: None,
+                verb_label: None,
             })),
         ));
     }
@@ -1081,6 +1115,8 @@ fn lambda_expr(input: &str) -> ParseResult<'_, Expr> {
             body: Box::new(body),
             implicit_focus: false,
             block_form: false,
+            label: None,
+            verb_label: None,
         })),
     ))
 }
@@ -1120,6 +1156,10 @@ fn scoped_lambda_block(input: &str) -> ParseResult<'_, Expr> {
 
 fn scoped_lambda_block_unspanned(input: &str) -> ParseResult<'_, Expr> {
     let scope_start = input;
+    let (input, label) = match lex_token(input)? {
+        (after_label, Token::BlockLabel(label)) => (after_label, Some(label)),
+        _ => (input, None),
+    };
     let (input, _) = expect_token(Token::LBrace)(input)?;
 
     let (input, params, implicit_focus) =
@@ -1151,6 +1191,8 @@ fn scoped_lambda_block_unspanned(input: &str) -> ParseResult<'_, Expr> {
             body: Box::new(body),
             implicit_focus,
             block_form: true,
+            label,
+            verb_label: None,
         })),
     ))
 }
@@ -1750,7 +1792,7 @@ const FALLBACK_BINDER: &str = "fallback$payload";
 fn fallback_rhs<'a>(op: &'a str, input: &'a str) -> ParseResult<'a, Expr> {
     let rhs_start = input;
     let (input, rhs) = match lex_token(input) {
-        Ok((_, Token::Return)) => match return_expr(input) {
+        Ok((_, Token::Return | Token::ReturnLabel(_))) => match return_expr(input) {
             Ok(parsed) => parsed,
             Err(nom::Err::Error(_)) => return user_syntax_failure(op, FALLBACK_MISSING_RHS_ERROR),
             Err(err) => return Err(err),
@@ -1796,14 +1838,14 @@ fn pipe_stage<'a>(
 ) -> ParseResult<'a, Expr> {
     let stage_first = Some(span_between(op_start, op_start));
     if matches!(op, PipeOp::Pipe) {
-        if matches!(lex_token(input), Ok((_, Token::LBrace))) {
+        if opens_scope(input) {
             return anonymous_scope_application(input, object.clone(), stage_first);
         }
 
         if let Ok((after_verb, verb)) = simple_expr(input) {
             if is_scoped_verb_target(&verb)
                 && !has_newline_before_next_token(after_verb)
-                && matches!(lex_token(after_verb), Ok((_, Token::LBrace)))
+                && opens_scope(after_verb)
             {
                 return scoped_clause_suffixes(
                     after_verb,
@@ -1921,6 +1963,25 @@ fn pipe_target(input: &str) -> ParseResult<'_, PipeTarget> {
     ))(input)
 }
 
+/// The implicit label of a block given to `verb`: the verb's name, or the field
+/// name of `obj.method`. A verb that is neither (a parenthesized value, say) has
+/// none.
+fn verb_label_of(verb: &Expr) -> Option<String> {
+    match &verb.kind {
+        ExprKind::Ident(name) => Some(name.clone()),
+        ExprKind::FieldAccess(_, field) => Some(field.clone()),
+        _ => None,
+    }
+}
+
+/// Record on a block given to `verb` the implicit label that `return@verb` uses.
+fn with_verb_label(mut scope: Expr, verb: &Expr) -> Expr {
+    if let ExprKind::Lambda(lambda) = &mut scope.kind {
+        lambda.verb_label = verb_label_of(verb);
+    }
+    scope
+}
+
 fn is_scoped_verb_target(expr: &Expr) -> bool {
     matches!(&expr.kind, ExprKind::Ident(_) | ExprKind::FieldAccess(_, _))
 }
@@ -1953,7 +2014,7 @@ fn can_be_direct_osv_verb(expr: &Expr) -> bool {
 fn scoped_clause_suffixes<'a>(mut input: &'a str, mut expr: Expr) -> ParseResult<'a, Expr> {
     if !matches!(&expr.kind, ExprKind::Call(_))
         || has_newline_before_next_token(input)
-        || !matches!(lex_token(input), Ok((_, Token::LBrace)))
+        || !opens_scope(input)
     {
         return Ok((input, expr));
     }
@@ -1963,7 +2024,8 @@ fn scoped_clause_suffixes<'a>(mut input: &'a str, mut expr: Expr) -> ParseResult
     let ExprKind::Call(mut call) = expr.kind else {
         unreachable!("scoped clause suffix requires a completed call")
     };
-    call.args.push(Box::new(scope));
+    call.args
+        .push(Box::new(with_verb_label(scope, &call.function)));
     expr = grown_from(Expr::new(ExprKind::Call(call)), first, after_scope);
     input = after_scope;
 
@@ -1973,13 +2035,14 @@ fn scoped_clause_suffixes<'a>(mut input: &'a str, mut expr: Expr) -> ParseResult
         };
         if !is_scoped_verb_target(&target)
             || has_newline_before_next_token(after_target)
-            || !matches!(lex_token(after_target), Ok((_, Token::LBrace)))
+            || !opens_scope(after_target)
         {
             break;
         }
 
         let (after_scope, scope) = scoped_lambda_block(after_target)?;
         let first = expr.span;
+        let scope = with_verb_label(scope, &target);
         expr = grown_from(
             Expr::new(ExprKind::Call(CallExpr {
                 function: Box::new(target),
@@ -2022,7 +2085,7 @@ fn call_expr(input: &str) -> ParseResult<'_, Expr> {
             // and is piped by `pipe_expr`.
             if args.len() >= 2 {
                 if let Ok((after_op, PipeOp::Pipe)) = pipe_op(input) {
-                    if matches!(lex_token(after_op), Ok((_, Token::LBrace))) {
+                    if opens_scope(after_op) {
                         return multi_value_scope_application(after_op, args, tuple_start);
                     }
                     let (after_verb, func) = simple_expr(after_op)?;
@@ -2047,7 +2110,7 @@ fn call_expr(input: &str) -> ParseResult<'_, Expr> {
             // A brace on the same line as the `)` opens a scope from the
             // parenthesized values: one scope from several values, or the
             // ordinary anonymous scope from one.
-            if matches!(lex_token(input), Ok((_, Token::LBrace))) {
+            if opens_scope(input) {
                 if args.len() >= 2 {
                     return multi_value_scope_application(input, args, tuple_start);
                 }
@@ -2115,7 +2178,9 @@ fn call_expr(input: &str) -> ParseResult<'_, Expr> {
                 // Peek at the next token
                 if let Ok((_, tok)) = lex_token(input) {
                     // Don't parse if it starts with an infix operator.
-                    if starts_infix_or_pipe(&tok) || matches!(tok, Token::LBrace) {
+                    if starts_infix_or_pipe(&tok)
+                        || matches!(tok, Token::LBrace | Token::BlockLabel(_))
+                    {
                         return Err(nom::Err::Error(ParseFailure::new(input, ErrorKind::Tag)));
                     }
                 }
@@ -2300,22 +2365,45 @@ fn return_expr(input: &str) -> ParseResult<'_, Expr> {
     with_source_span(input, return_expr_unspanned)
 }
 
+/// Whether the next token starts a `return` or a `return@label`.
+fn starts_return(input: &str) -> bool {
+    matches!(
+        lex_token(input),
+        Ok((_, Token::Return | Token::ReturnLabel(_)))
+    )
+}
+
+/// `return value`, `return@label value`, and the same without a value.
+///
+/// A value is optional exactly as for `return`: a newline, `}`, or `;` after the
+/// keyword (or the label) means the return carries `()`.
 fn return_expr_unspanned(input: &str) -> ParseResult<'_, Expr> {
-    let (input, _) = expect_token(Token::Return)(input)?;
-    if has_newline_before_next_token(input)
+    let (input, label) = match lex_token(input)? {
+        (after, Token::Return) => (after, None),
+        (after, Token::ReturnLabel(label)) => (after, Some(label)),
+        _ => {
+            return Err(nom::Err::Error(ParseFailure::new(input, ErrorKind::Tag)));
+        }
+    };
+    let (input, value) = if has_newline_before_next_token(input)
         || matches!(
             lex_token(input),
             Ok((_, Token::RBrace | Token::Semicolon | Token::Eof))
-        )
-    {
-        return Ok((input, Expr::new(ExprKind::Return(None))));
-    }
-    let (input, value) = expression(input)?;
-    Ok((input, Expr::new(ExprKind::Return(Some(Box::new(value))))))
+        ) {
+        (input, None)
+    } else {
+        let (input, value) = expression(input)?;
+        (input, Some(Box::new(value)))
+    };
+    let kind = match label {
+        None => ExprKind::Return(value),
+        Some(label) => ExprKind::LabelledReturn(LabelledReturnExpr { label, value }),
+    };
+    Ok((input, Expr::new(kind)))
 }
 
 fn expression(input: &str) -> ParseResult<'_, Expr> {
-    if matches!(lex_token(input), Ok((_, Token::Return))) {
+    if starts_return(input) {
         return return_expr(input);
     }
     let start = input;
@@ -2357,7 +2445,7 @@ fn application_suffixes<'a>(
             break;
         }
 
-        if matches!(lex_token(input), Ok((_, Token::LBrace))) {
+        if opens_scope(input) {
             let first = begins_at(start);
             let (after_scope, applied) = anonymous_scope_application(input, expr, first)?;
             expr = applied;
@@ -2676,6 +2764,7 @@ pub fn parse_program(input: &str) -> ParseResult<'_, Program> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lexer::LabelError;
 
     #[test]
     fn test_record_decl() {
@@ -4110,6 +4199,208 @@ mod tests {
             assert!(error.located);
             // The failure is at the `[`.
             assert_eq!(error.input, &source[6..], "`{source}`");
+        }
+    }
+
+    // -- labelled return and block labels ------------------------------------
+
+    fn lambda_of(expr: &Expr) -> &LambdaExpr {
+        match &expr.kind {
+            ExprKind::Lambda(lambda) => lambda,
+            ExprKind::Call(call) => match &call.function.kind {
+                ExprKind::Lambda(lambda) => lambda,
+                _ => match call.args.last().map(|arg| &arg.kind) {
+                    Some(ExprKind::Lambda(lambda)) => lambda,
+                    other => panic!("no scope in call: {other:?}"),
+                },
+            },
+            ExprKind::Pipe(_) => panic!("a pipe stage is not a scope"),
+            other => panic!("not a scope: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_labelled_return_parses_with_and_without_a_value() {
+        let expr = parse_complete_expression("return@map 1 + 2");
+        let ExprKind::LabelledReturn(labelled) = &expr.kind else {
+            panic!("expected a labelled return, got {:?}", expr.kind);
+        };
+        assert_eq!(labelled.label, "map");
+        assert!(matches!(
+            labelled.value.as_deref().map(|value| &value.kind),
+            Some(ExprKind::Binary(_))
+        ));
+
+        let (rest, block) = block_expr("{ return@match\n}").unwrap();
+        assert!(rest.trim().is_empty());
+        let Some(Stmt::Expr(statement)) = block.statements.first().or(None) else {
+            // `return@match` may also be the tail expression of the block.
+            let tail = block.expr.as_deref().expect("tail expression");
+            assert!(matches!(
+                &tail.kind,
+                ExprKind::LabelledReturn(LabelledReturnExpr { label, value: None }) if label == "match"
+            ));
+            return;
+        };
+        assert!(matches!(
+            &statement.kind,
+            ExprKind::LabelledReturn(LabelledReturnExpr { label, value: None }) if label == "match"
+        ));
+    }
+
+    #[test]
+    fn test_labelled_return_is_a_fallback_right_side() {
+        let expr = parse_complete_expression("value ?? return@map 7");
+        let ExprKind::Match(match_expr) = &expr.kind else {
+            panic!("expected the expansion of `??`, got {:?}", expr.kind);
+        };
+        assert_eq!(match_expr.origin, MatchOrigin::Fallback);
+        let tail = match_expr.arms[1]
+            .body
+            .expr
+            .as_deref()
+            .expect("fallback arm value");
+        assert!(matches!(
+            &tail.kind,
+            ExprKind::LabelledReturn(LabelledReturnExpr { label, value: Some(_) }) if label == "map"
+        ));
+    }
+
+    #[test]
+    fn test_a_verb_block_records_the_label_of_its_verb() {
+        for (source, verb) in [
+            ("xs map { it }", "map"),
+            ("xs |> map { it }", "map"),
+            ("(xs, 0) fold { |a, x| a }", "fold"),
+            ("(xs, 0) |> fold { |a, x| a }", "fold"),
+            ("xs map { it } filter { it }", "filter"),
+            ("xs.items map { it }", "map"),
+            ("xs obj.method { it }", "method"),
+        ] {
+            let expr = parse_complete_expression(source);
+            let lambda = lambda_of(&expr);
+            assert_eq!(lambda.verb_label.as_deref(), Some(verb), "`{source}`");
+            assert_eq!(lambda.label, None, "`{source}`");
+        }
+    }
+
+    #[test]
+    fn test_a_scope_opened_from_values_has_no_implicit_label() {
+        for source in [
+            "value { it }",
+            "value |> { it }",
+            "(a, b) { |x, y| x }",
+            "(a, b) |> { |x, y| x }",
+            "(a + b) { it }",
+        ] {
+            let expr = parse_complete_expression(source);
+            let lambda = lambda_of(&expr);
+            assert_eq!(lambda.verb_label, None, "`{source}`");
+            assert!(lambda.block_form);
+        }
+    }
+
+    #[test]
+    fn test_an_explicit_label_is_recorded_on_every_block_form() {
+        for (source, label, verb) in [
+            ("body sized@{ it }", "sized", None),
+            ("body |> sized@{ it }", "sized", None),
+            ("(a, b) both@{ |x, y| x }", "both", None),
+            ("(a, b) |> both@{ |x, y| x }", "both", None),
+            ("(a) one@{ |x| x }", "one", None),
+            ("xs map outer@{ it }", "outer", Some("map")),
+            ("xs |> map outer@{ it }", "outer", Some("map")),
+            ("(xs, 0) fold acc@{ |s, x| s }", "acc", Some("fold")),
+            ("xs map a@{ it } filter b@{ it }", "b", Some("filter")),
+        ] {
+            let expr = parse_complete_expression(source);
+            let lambda = lambda_of(&expr);
+            assert_eq!(lambda.label.as_deref(), Some(label), "`{source}`");
+            assert_eq!(lambda.verb_label.as_deref(), verb, "`{source}`");
+            assert!(lambda.block_form);
+        }
+    }
+
+    #[test]
+    fn test_a_labelled_block_is_not_direct_application_of_the_label() {
+        // `body sized@{ ... }` opens a scope from `body`; it never applies a
+        // function named `sized` to `body`.
+        let expr = parse_complete_expression("body sized@{ it }");
+        let ExprKind::Call(call) = &expr.kind else {
+            panic!("expected the scope application, got {:?}", expr.kind);
+        };
+        assert!(matches!(&call.function.kind, ExprKind::Lambda(_)));
+        assert!(matches!(&call.args[0].kind, ExprKind::Ident(name) if name == "body"));
+    }
+
+    #[test]
+    fn test_label_errors_are_located_syntax_errors() {
+        let space_message = crate::lexer::stray_at_message(true);
+        let stray_message = crate::lexer::stray_at_message(false);
+        for (source, message, at) in [
+            ("return @map 1", space_message, 7),
+            ("body sized @{ it }", space_message, 11),
+            (
+                "body sized@ { it }",
+                LabelError::BlockLabelNeedsBrace.message(),
+                5,
+            ),
+            (
+                "body sized@it",
+                LabelError::BlockLabelNeedsBrace.message(),
+                5,
+            ),
+            (
+                "body then@{ it }",
+                LabelError::BlockLabelKeyword.message(),
+                5,
+            ),
+            (
+                "body match@{ it }",
+                LabelError::BlockLabelKeyword.message(),
+                5,
+            ),
+            ("return@then 1", LabelError::ReturnLabelKeyword.message(), 0),
+            ("return@ 1", LabelError::ReturnLabelMissing.message(), 0),
+            ("return@", LabelError::ReturnLabelMissing.message(), 0),
+            ("value @ other", stray_message, 6),
+            ("value @other", space_message, 6),
+            ("1@2", stray_message, 1),
+        ] {
+            let Err(nom::Err::Failure(error)) = expression(source) else {
+                panic!("expected a located syntax failure for `{source}`");
+            };
+            assert_eq!(error.message, Some(message), "`{source}`");
+            assert!(error.located, "`{source}`");
+            assert_eq!(
+                source.len() - error.input.len(),
+                at,
+                "position of `{source}`"
+            );
+        }
+    }
+
+    #[test]
+    fn test_return_at_match_is_the_only_keyword_label() {
+        let expr = parse_complete_expression("return@match 1");
+        assert!(matches!(
+            &expr.kind,
+            ExprKind::LabelledReturn(LabelledReturnExpr { label, .. }) if label == "match"
+        ));
+    }
+
+    #[test]
+    fn test_a_stray_at_is_rejected_by_the_whole_program_parser() {
+        for source in [
+            "fun f: () -> Int32 = { @ }",
+            "fun f: () -> Int32 = { 1 @ 2 }",
+            "fun f: () -> Int32 = { val @x = 1 }",
+            "@App\nfun f: () -> Int32 = { 1 }",
+        ] {
+            let Err(nom::Err::Failure(error)) = parse_program(source) else {
+                panic!("expected `{source}` to be a syntax failure");
+            };
+            assert!(error.message.is_some(), "`{source}`: {error:?}");
         }
     }
 }

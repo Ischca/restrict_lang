@@ -2412,6 +2412,11 @@ fn collect_bindings_from_expr<'a>(
             collect_bindings_from_expr(inner, bindings)
         }
         ExprKind::Return(Some(inner)) => collect_bindings_from_expr(inner, bindings),
+        ExprKind::LabelledReturn(labelled) => {
+            if let Some(inner) = &labelled.value {
+                collect_bindings_from_expr(inner, bindings);
+            }
+        }
         ExprKind::IntLit(_)
         | ExprKind::FloatLit(_)
         | ExprKind::StringLit(_)
@@ -2570,6 +2575,11 @@ fn collect_lambdas_from_expr<'a>(
             collect_lambdas_from_expr(inner, lambdas)
         }
         ExprKind::Return(Some(inner)) => collect_lambdas_from_expr(inner, lambdas),
+        ExprKind::LabelledReturn(labelled) => {
+            if let Some(inner) = &labelled.value {
+                collect_lambdas_from_expr(inner, lambdas);
+            }
+        }
         ExprKind::Lambda(lambda) => collect_lambdas_from_expr(&lambda.body, lambdas),
         ExprKind::IntLit(_)
         | ExprKind::FloatLit(_)

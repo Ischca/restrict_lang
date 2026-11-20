@@ -925,6 +925,10 @@ fn borrow_receiver_expr_is_safe(expr: &Expr, receiver: &str, field_base: bool) -
         // a borrow method are rejected conservatively: an immediate-looking
         // lambda can still be returned through a branch or alias.
         ExprKind::Return(Some(inner)) => borrow_receiver_expr_is_safe(inner, receiver, false),
+        ExprKind::LabelledReturn(labelled) => labelled
+            .value
+            .as_deref()
+            .is_none_or(|inner| borrow_receiver_expr_is_safe(inner, receiver, false)),
         ExprKind::Lambda(_) => false,
         ExprKind::IntLit(_)
         | ExprKind::FloatLit(_)

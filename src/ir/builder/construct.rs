@@ -436,6 +436,11 @@ impl<'a> CheckedIrBuilder<'a> {
             ExprKind::Return(Some(inner)) => {
                 self.push_typed_exprs_from_expr(inner, exprs, sites, bindings)?;
             }
+            ExprKind::LabelledReturn(labelled) => {
+                if let Some(inner) = &labelled.value {
+                    self.push_typed_exprs_from_expr(inner, exprs, sites, bindings)?;
+                }
+            }
             ExprKind::VariantRef(_) => {}
             ExprKind::IntLit(_)
             | ExprKind::FloatLit(_)

@@ -908,6 +908,9 @@ fn reject_tat_expr(expr: &Expr) -> Result<(), ReleaseSurfaceError> {
             TAT_RELEASE_GATE_MESSAGE
         ))),
         ExprKind::Return(Some(inner)) => reject_tat_expr(inner),
+        ExprKind::LabelledReturn(labelled) => {
+            labelled.value.as_deref().map_or(Ok(()), reject_tat_expr)
+        }
         ExprKind::IntLit(_)
         | ExprKind::FloatLit(_)
         | ExprKind::StringLit(_)

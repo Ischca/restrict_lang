@@ -300,7 +300,12 @@ implemented and passes the v0.1.0 Component ABI gate.
 , ;     // Separators
 : .     // Type annotation, field access
 ::      // Type/variant namespace separator
+@       // Labels only: `return@label` and `label@{ ... }` (Section 5.4)
 ```
+
+`@` is not an operator. It appears only inside the two label forms, written
+with no space on either side: `return@map`, `sized@{`. Any other `@` is a
+syntax error.
 
 ### 1.4 Literals
 - **Integers**: `42`, `0xFF`, `1_000_000`
@@ -678,7 +683,69 @@ A scoped verb clause (`values map { ... }`) is different: its scope is passed
 to the verb, which decides when and how often it runs. `return` inside such a
 scope is defined to leave the enclosing function as well, but that is not
 implemented, and until it is the compiler rejects it rather than give it
-another meaning. `break` and `continue` cannot leave such a scope.
+another meaning. `break` and `continue` cannot leave such a scope. To leave
+only the scope, use a labelled `return`.
+
+#### Labelled `return`
+
+`return@label value` ends one block and makes `value` the result of that
+block. No keyword is involved beyond `return`; the label names the block.
+
+```rust
+values map {
+    (it < 0) then { return@map 0 }       // this element maps to 0
+    (it > 100) then { return@map 100 }
+    it * 2
+}
+
+val doubled = found match {
+    Some(v) => {
+        (v < 0) then { return@match 0 }  // the match has the value 0
+        v * 2
+    }
+    None => { 0 }
+}
+
+val size = body sized@{
+    (it |> string_is_empty) then { return@sized 0 }
+    it |> string_length
+}
+```
+
+Blocks that have a label:
+
+| Block | Label |
+|---|---|
+| The scope of a scoped verb clause | the verb's name (`map`, `fold`, a function's name; for `object.method { ... }`, `method`) |
+| A `match` arm | `match` |
+| Any scope written `{ ... }` or `{ \|a, b\| ... }` | an explicit label written directly before the brace: `name@{ ... }` |
+
+An explicit label can be given to an anonymous scope
+(`value name@{ ... }`, `value |> name@{ ... }`,
+`(a, b) name@{ |left, right| ... }`) and to the scope of a scoped verb clause
+(`values map outer@{ ... }`), which then has both labels. An anonymous scope
+has no label unless one is written. `then`/`else` branches, plain blocks, and
+`while` have no label and are never the target.
+
+Rules:
+
+- `return`, `@`, and the label are written without spaces, and so are the
+  label, `@`, and `{` of `name@{`. A label is an identifier that is not a
+  keyword; `match` in `return@match` is the one exception.
+- The target is the innermost enclosing block with that label. The search
+  stops at the enclosing `fun`, `impl` method, or lambda expression: a label
+  outside it is not visible. If no block has the label, the error lists the
+  labels that are visible.
+- The value's type must agree with the block's result type, in the way a
+  `return` value agrees with the function's return type. Without a value,
+  `return@label` gives the block the result `()`.
+- `return@label value` is valid wherever `return` is, including as the right
+  side of `??`. Like `return`, it does not produce a value where it is written.
+- Leaving a block from inside the scope of a scoped verb clause that lies
+  between the `return@label` and its target is not implemented and is rejected:
+  in `values map { others filter { return@map 0 } }` the `filter` scope is
+  still running when `map`'s scope would end. The same holds for a `match` arm
+  targeted from inside a verb's scope.
 
 ### 5.5 Match Expressions
 ```rust
@@ -696,7 +763,9 @@ x match {
 ```
 
 The names bound by an arm's pattern are received by that arm: inside the arm
-they may be used any number of times (Section 7.4).
+they may be used any number of times (Section 7.4). An arm can end early with
+`return@match value`, which makes `value` the result of the `match`
+(Section 5.4).
 
 ```rust
 found match {

@@ -758,6 +758,10 @@ fn check_expr_for_wasm_core(expr: &Expr, scopes: &mut Vec<HashSet<String>>) -> R
             check_expr_for_wasm_core(&range.end, scopes)
         }
         ExprKind::Return(Some(inner)) => check_expr_for_wasm_core(inner, scopes),
+        ExprKind::LabelledReturn(labelled) => labelled
+            .value
+            .as_deref()
+            .map_or(Ok(()), |inner| check_expr_for_wasm_core(inner, scopes)),
         ExprKind::IntLit(_)
         | ExprKind::FloatLit(_)
         | ExprKind::StringLit(_)

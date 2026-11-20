@@ -785,6 +785,8 @@ impl TypeSubstitution {
 /// Scope marker for the body of a block given to a verb. The verb name, when
 /// known, follows after a colon.
 const VERB_BLOCK_SENTINEL: &str = "$verb_block";
+/// Prefix of the scope sentinels that make a block label visible.
+const LABEL_SENTINEL: &str = "$label:";
 
 #[derive(Debug, Clone)]
 struct Variable {
@@ -1106,10 +1108,6 @@ pub struct TypeChecker {
     // At most one implicit `it` focus may be active. Nested scoped clauses
     // must name at least one binder explicitly so affine uses stay legible.
     implicit_focus_depth: usize,
-    /// Names of the verbs that receive block-form lambdas as arguments, keyed
-    /// by the address of the lambda node. Filled for the duration of the call
-    /// check so that diagnostics can name the verb.
-    verb_block_names: HashMap<usize, String>,
 }
 
 impl Default for TypeChecker {
@@ -1173,7 +1171,6 @@ impl TypeChecker {
             form_environment: FormEnvironment::new(),
             form_bound_validation_ready: false,
             implicit_focus_depth: 0,
-            verb_block_names: HashMap::new(),
         };
 
         // Register built-in functions and traits
@@ -5891,7 +5888,19 @@ impl TypeChecker {
                     unannotated_names,
                 ));
             }
-            ExprKind::Break | ExprKind::Continue | ExprKind::Return(None) => {}
+            ExprKind::LabelledReturn(LabelledReturnExpr {
+                value: Some(inner), ..
+            }) => {
+                deps.extend(self.collect_unannotated_function_deps_in_expr(
+                    inner,
+                    bound_vars,
+                    unannotated_names,
+                ));
+            }
+            ExprKind::Break
+            | ExprKind::Continue
+            | ExprKind::Return(None)
+            | ExprKind::LabelledReturn(LabelledReturnExpr { value: None, .. }) => {}
             ExprKind::Block(block) => {
                 deps.extend(self.collect_unannotated_function_deps_in_block(
                     block,
@@ -7148,7 +7157,6 @@ impl TypeChecker {
 
         self.push_scope();
         self.insert_scope_sentinel("$lambda_boundary", TypedType::Unit);
-        self.insert_verb_block_sentinel(lambda);
 
         for param in &lambda.params {
             let param_type = if let Some(type_annotation) = &param.type_annotation {
@@ -7167,9 +7175,11 @@ impl TypeChecker {
         let tracked_lambda_return = inferred_return_type
             .clone()
             .unwrap_or_else(|| self.type_var_generator.fresh_var());
+        self.insert_lambda_block_labels(lambda, &tracked_lambda_return, true);
         self.insert_scope_sentinel("$return_type", tracked_lambda_return);
         let body_result =
             self.check_expr_with_expected(&lambda.body, inferred_return_type.as_ref());
+        let block_label_types = self.lambda_block_label_types(lambda);
         let param_types = lambda
             .params
             .iter()
@@ -7191,6 +7201,14 @@ impl TypeChecker {
             }
             Err(err) => return Err(err),
         };
+        // A labelled return gave the block a result type of its own; the
+        // body's value must agree with it.
+        let mut label_substitution = ConstraintSubstitution::new();
+        for label_type in &block_label_types {
+            if !Self::contains_inference_internal_type(label_type) {
+                unify_constraint(label_type, &body_type, &mut label_substitution)?;
+            }
+        }
         let func_type = TypedType::Function {
             params: param_types,
             return_type: Box::new(body_type),
@@ -8360,6 +8378,9 @@ impl TypeChecker {
                 ExprKind::Break => self.check_loop_control("break", expected),
                 ExprKind::Continue => self.check_loop_control("continue", expected),
                 ExprKind::Return(value) => self.check_return_expr(value.as_deref(), expected),
+                ExprKind::LabelledReturn(labelled) => {
+                    self.check_labelled_return(labelled, expected)
+                }
                 ExprKind::Match(match_expr) => {
                     self.check_match_expr_with_expected(match_expr, expected)
                 }
@@ -9493,7 +9514,11 @@ impl TypeChecker {
         self.push_scope();
         if !as_scope {
             self.insert_scope_sentinel("$lambda_boundary", TypedType::Unit);
-            self.insert_verb_block_sentinel(lambda);
+        }
+        // A block given to a verb has the verb's label; either kind of block
+        // may carry an explicit one.
+        self.insert_lambda_block_labels(lambda, return_type.as_ref(), !as_scope);
+        if !as_scope {
             self.insert_scope_sentinel("$return_type", return_type.as_ref().clone());
         }
         for (param, param_type) in lambda.params.iter().zip(params.iter()) {
@@ -9509,6 +9534,7 @@ impl TypeChecker {
         } else {
             self.peek_var_type("$return_type")
         };
+        let block_label_types = self.lambda_block_label_types(lambda);
         let observed_param_types = lambda
             .params
             .iter()
@@ -9518,6 +9544,12 @@ impl TypeChecker {
         self.pop_scope();
 
         let body_type = body_result?;
+        for label_type in block_label_types
+            .iter()
+            .filter(|ty| !Self::contains_inference_internal_type(ty))
+        {
+            unify_constraint(return_type, label_type, substitution)?;
+        }
         for (param_type, observed_type) in params.iter().zip(observed_param_types.iter()) {
             unify_constraint(param_type, observed_type, substitution)?;
         }
@@ -9903,37 +9935,6 @@ impl TypeChecker {
     }
 
     fn check_call_expr_with_expected_mode(
-        &mut self,
-        call: &CallExpr,
-        expected_return: Option<&TypedType>,
-        allow_receiver_methods: bool,
-    ) -> Result<TypedType, TypeError> {
-        // Remember the verb that receives each block argument, so that a
-        // `return` inside the block can name it.
-        let mut registered = Vec::new();
-        if let ExprKind::Ident(verb) = &call.function.kind {
-            for arg in &call.args {
-                if let ExprKind::Lambda(lambda) = &arg.kind {
-                    if lambda.block_form {
-                        let key = lambda as *const LambdaExpr as usize;
-                        self.verb_block_names.insert(key, verb.clone());
-                        registered.push(key);
-                    }
-                }
-            }
-        }
-        let result = self.check_call_expr_with_expected_mode_inner(
-            call,
-            expected_return,
-            allow_receiver_methods,
-        );
-        for key in registered {
-            self.verb_block_names.remove(&key);
-        }
-        result
-    }
-
-    fn check_call_expr_with_expected_mode_inner(
         &mut self,
         call: &CallExpr,
         expected_return: Option<&TypedType>,
@@ -12101,21 +12102,56 @@ impl TypeChecker {
         Ok(result_ty)
     }
 
-    /// Mark the current scope as the body of a block given to a verb. Only a
-    /// block-form lambda gets the marker; a lambda written as an expression is
-    /// a function value and keeps its own `return`.
-    fn insert_verb_block_sentinel(&mut self, lambda: &LambdaExpr) {
+    /// Key of the scope sentinel that makes `label` visible to `return@label`.
+    /// The sentinel's type is the result type of the block that carries it.
+    fn label_sentinel_key(label: &str) -> String {
+        format!("{LABEL_SENTINEL}{label}")
+    }
+
+    /// Make the labels of a block-form lambda visible: the implicit label of
+    /// the verb it is given to, and the explicit `name@{` label. `result` is the
+    /// result type that `return@label value` is checked against.
+    ///
+    /// A block-form lambda that is not applied in place is a block given to a
+    /// verb; it is also marked, so that a bare `return` in it can be rejected
+    /// and a labelled return can tell that a closure lies in between.
+    fn insert_lambda_block_labels(
+        &mut self,
+        lambda: &LambdaExpr,
+        result: &TypedType,
+        given_to_verb: bool,
+    ) {
         if !lambda.block_form {
             return;
         }
-        let key = match self
-            .verb_block_names
-            .get(&(lambda as *const LambdaExpr as usize))
-        {
-            Some(name) => format!("{VERB_BLOCK_SENTINEL}:{name}"),
-            None => VERB_BLOCK_SENTINEL.to_string(),
-        };
-        self.insert_scope_sentinel(&key, TypedType::Unit);
+        if given_to_verb {
+            let key = match &lambda.verb_label {
+                Some(name) => format!("{VERB_BLOCK_SENTINEL}:{name}"),
+                None => VERB_BLOCK_SENTINEL.to_string(),
+            };
+            self.insert_scope_sentinel(&key, TypedType::Unit);
+            if let Some(verb) = &lambda.verb_label {
+                self.insert_scope_sentinel(&Self::label_sentinel_key(verb), result.clone());
+            }
+        }
+        if let Some(label) = &lambda.label {
+            self.insert_scope_sentinel(&Self::label_sentinel_key(label), result.clone());
+        }
+    }
+
+    /// The result types that the labels of a block-form lambda ended up with,
+    /// after its body was checked (a labelled return refines them).
+    fn lambda_block_label_types(&self, lambda: &LambdaExpr) -> Vec<TypedType> {
+        let mut types = Vec::new();
+        if !lambda.block_form {
+            return types;
+        }
+        for label in lambda.verb_label.iter().chain(lambda.label.iter()) {
+            if let Some(ty) = self.peek_var_type(&Self::label_sentinel_key(label)) {
+                types.push(ty);
+            }
+        }
+        types
     }
 
     fn insert_scope_sentinel(&mut self, name: &str, ty: TypedType) {
@@ -12141,7 +12177,10 @@ impl TypeChecker {
 
     fn expr_diverges(expr: &Expr) -> bool {
         match &expr.kind {
-            ExprKind::Break | ExprKind::Continue | ExprKind::Return(_) => true,
+            ExprKind::Break
+            | ExprKind::Continue
+            | ExprKind::Return(_)
+            | ExprKind::LabelledReturn(_) => true,
             ExprKind::Block(block) => Self::block_diverges(block),
             ExprKind::Then(then) => Self::then_all_branches_diverge(then),
             ExprKind::Match(match_expr) => {
@@ -12205,13 +12244,16 @@ impl TypeChecker {
                 .keys()
                 .find(|key| key.starts_with(VERB_BLOCK_SENTINEL))
             {
-                let verb = key
+                let message = match key
                     .strip_prefix(VERB_BLOCK_SENTINEL)
                     .and_then(|rest| rest.strip_prefix(':'))
-                    .map_or_else(|| "a verb".to_string(), |name| format!("`{name}`"));
-                return Err(TypeError::UnsupportedFeature(format!(
-                    "`return` inside a block given to {verb} will leave the enclosing function, which is not implemented yet; produce the block's value with `then`/`else` or `match` instead"
-                )));
+                {
+                    Some(name) => format!(
+                        "`return` inside a block given to `{name}` will leave the enclosing function, which is not implemented yet; use `return@{name} value` to leave only the block, or produce the block's value with `then`/`else` or `match` instead"
+                    ),
+                    None => "`return` inside a block given to a verb will leave the enclosing function, which is not implemented yet; give the block a label as `name@{ ... }` and use `return@name value` to leave only the block, or produce the block's value with `then`/`else` or `match` instead".to_string(),
+                };
+                return Err(TypeError::UnsupportedFeature(message));
             }
             if let Some(var) = scope.get("$return_type") {
                 expected_return = Some(var.ty.clone());
@@ -12245,6 +12287,114 @@ impl TypeChecker {
             self.apply_substitution_to_var_env(&substitution)?;
         } else if !self.type_matches_expected(&expected_return, &actual_return) {
             return Err(typed_type_mismatch(&expected_return, &actual_return));
+        }
+
+        Ok(expected.cloned().unwrap_or(TypedType::Unit))
+    }
+
+    /// `return@label value`: leave the nearest enclosing block labelled `label`.
+    ///
+    /// Blocks are searched from the innermost outward and the search stops at the
+    /// nearest enclosing function, method, or lambda expression. A block given to
+    /// a verb is a closure that the verb runs, so a label outside it can only be
+    /// reached by unwinding through the verb; that is rejected here, and code
+    /// generation never sees it.
+    fn check_labelled_return(
+        &mut self,
+        labelled: &LabelledReturnExpr,
+        expected: Option<&TypedType>,
+    ) -> Result<TypedType, TypeError> {
+        let label = labelled.label.as_str();
+        let key = Self::label_sentinel_key(label);
+        let mut visible = Vec::<String>::new();
+        let mut crossed_verb: Option<Option<String>> = None;
+        let mut target = None;
+        for scope in self.var_env.iter().rev() {
+            if let Some(var) = scope.get(&key) {
+                target = Some(var.ty.clone());
+                break;
+            }
+            if crossed_verb.is_none() {
+                let mut here = scope
+                    .keys()
+                    .filter_map(|name| name.strip_prefix(LABEL_SENTINEL))
+                    .map(str::to_string)
+                    .collect::<Vec<_>>();
+                here.sort();
+                visible.extend(here);
+            }
+            if scope.contains_key("$lambda_boundary") {
+                let verb_block = scope
+                    .keys()
+                    .find(|name| name.starts_with(VERB_BLOCK_SENTINEL));
+                match verb_block {
+                    Some(name) => {
+                        if crossed_verb.is_none() {
+                            crossed_verb = Some(
+                                name.strip_prefix(VERB_BLOCK_SENTINEL)
+                                    .and_then(|rest| rest.strip_prefix(':'))
+                                    .map(str::to_string),
+                            );
+                        }
+                    }
+                    None => break,
+                }
+            } else if scope.contains_key("$return_type") {
+                break;
+            }
+        }
+        let outside = self.var_env.iter().any(|scope| scope.contains_key(&key));
+        let Some(target_type) = target else {
+            let listing = if visible.is_empty() {
+                "no block label is visible here".to_string()
+            } else {
+                format!(
+                    "the labels visible here are {}",
+                    visible
+                        .iter()
+                        .map(|name| format!("`{name}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
+            let reach = if outside {
+                format!(
+                    "; a block labelled `{label}` exists, but it lies outside the enclosing function or lambda expression, and `return@{label}` cannot leave it from inside"
+                )
+            } else {
+                String::new()
+            };
+            return Err(TypeError::UnsupportedFeature(format!(
+                "`return@{label}` does not name a block that encloses it; {listing}{reach}"
+            )));
+        };
+        if let Some(verb) = crossed_verb {
+            let inner = match verb {
+                Some(name) => format!("the block given to `{name}`"),
+                None => "a block given to a verb".to_string(),
+            };
+            return Err(TypeError::UnsupportedFeature(format!(
+                "leaving `{label}` from inside {inner} is not implemented yet; `return@{label}` can only leave a block that runs in the same function body as the `return`"
+            )));
+        }
+
+        let actual = match labelled.value.as_deref() {
+            Some(value) => {
+                let hint = if Self::contains_inference_internal_type(&target_type) {
+                    None
+                } else {
+                    Some(&target_type)
+                };
+                self.check_expr_with_expected(value, hint)?
+            }
+            None => TypedType::Unit,
+        };
+        if Self::contains_inference_internal_type(&target_type) {
+            let mut substitution = ConstraintSubstitution::new();
+            unify_constraint(&target_type, &actual, &mut substitution)?;
+            self.apply_substitution_to_var_env(&substitution)?;
+        } else if !self.type_matches_expected(&target_type, &actual) {
+            return Err(typed_type_mismatch(&target_type, &actual));
         }
 
         Ok(expected.cloned().unwrap_or(TypedType::Unit))
@@ -12382,15 +12532,33 @@ impl TypeChecker {
                 })
         };
 
+        // `return@match value` leaves an arm with that value as the result of the
+        // match. A match written as `??` is not written as `match`, so it does
+        // not carry the label.
+        let match_label_type = (match_expr.origin == MatchOrigin::Source)
+            .then(|| branch_expected.cloned())
+            .flatten();
+        let match_label_key = Self::label_sentinel_key("match");
+        let mut label_result_types = Vec::new();
+
         for (arm_index, arm) in match_expr.arms.iter().enumerate() {
             // Check pattern compatibility with scrutinee
             self.check_pattern(&arm.pattern, &scrutinee_type)?;
 
             let checked = self.check_branch_from_env(&branch_base, |checker| {
                 checker.push_scope();
+                if let Some(label_type) = &match_label_type {
+                    checker.insert_scope_sentinel(&match_label_key, label_type.clone());
+                }
                 checker.bind_pattern_vars(&arm.pattern, &scrutinee_type)?;
 
                 let result = checker.check_block_expr_with_expected(&arm.body, branch_expected);
+                // A labelled return refines the result type of the match.
+                if match_label_type.is_some() {
+                    if let Some(refined) = checker.peek_var_type(&match_label_key) {
+                        label_result_types.push(refined);
+                    }
+                }
 
                 checker.pop_scope();
                 result
@@ -12447,6 +12615,13 @@ impl TypeChecker {
                     expected: "exhaustive patterns".to_string(),
                     found: "non-exhaustive patterns".to_string(),
                 });
+            }
+        }
+
+        // The value of a `return@match` is a result of the match like any arm's.
+        for refined in label_result_types {
+            if !Self::contains_inference_internal_type(&refined) {
+                branch_types.push(refined);
             }
         }
 
@@ -13484,15 +13659,16 @@ impl TypeChecker {
         // Mark lambda boundary so outer `mut val` reassignment and outer loop
         // control flow are rejected across closures, and track lambda return type.
         self.insert_scope_sentinel("$lambda_boundary", TypedType::Unit);
-        self.insert_verb_block_sentinel(lambda);
         let tracked_lambda_return = expected_return_type
             .cloned()
             .unwrap_or_else(|| self.type_var_generator.fresh_var());
+        self.insert_lambda_block_labels(lambda, &tracked_lambda_return, true);
         self.insert_scope_sentinel("$return_type", tracked_lambda_return);
 
         // Type check the body with inferred parameter types
         let body_result = self.check_expr_with_expected(&lambda.body, expected_return_type);
         let tracked_return_after = self.peek_var_type("$return_type");
+        let block_label_types = self.lambda_block_label_types(lambda);
         let observed_param_types = lambda
             .params
             .iter()
@@ -13504,6 +13680,12 @@ impl TypeChecker {
         self.pop_scope();
 
         let body_type = body_result?;
+        for label_type in block_label_types
+            .iter()
+            .filter(|ty| !Self::contains_inference_internal_type(ty))
+        {
+            unify_constraint(label_type, &body_type, &mut substitution)?;
+        }
         for (param_type, observed_type) in param_types.iter().zip(observed_param_types.iter()) {
             unify_constraint(param_type, observed_type, &mut substitution)?;
         }
@@ -14737,10 +14919,16 @@ impl TypeChecker {
             ExprKind::Return(Some(expr)) => {
                 free_vars.extend(self.collect_free_variables(expr, bound_vars));
             }
+            ExprKind::LabelledReturn(LabelledReturnExpr {
+                value: Some(expr), ..
+            }) => {
+                free_vars.extend(self.collect_free_variables(expr, bound_vars));
+            }
             ExprKind::VariantRef(_)
             | ExprKind::Break
             | ExprKind::Continue
-            | ExprKind::Return(None) => {}
+            | ExprKind::Return(None)
+            | ExprKind::LabelledReturn(LabelledReturnExpr { value: None, .. }) => {}
             // Literals have no free variables
             ExprKind::IntLit(_)
             | ExprKind::FloatLit(_)

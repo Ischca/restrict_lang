@@ -577,3 +577,358 @@ export fun run: (n: Int32) -> Int32 = {
         "an allocation-free reducer needs no iteration exit:\n{loop_body}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Building a collection one element at a time
+//
+// The loop below replaces an outer binding on every pass with a value that
+// contains the previous one. Copying it at every pass makes the build cost
+// quadratic with a large constant; compaction is deferred until half of the
+// free arena has been used. Instruction counts are in wasmi fuel.
+// ---------------------------------------------------------------------------
+
+fn build_fuel(source: &str, n: i32) -> u64 {
+    fuel_of(source, n, 0).0
+}
+
+fn int_list_source() -> String {
+    template(
+        "",
+        "    mut val numbers = [0]",
+        "numbers = (numbers, i) list_append",
+        "numbers |> list_length",
+    )
+}
+
+#[test]
+fn building_a_list_of_strings_costs_a_small_multiple_of_building_a_list_of_ints() {
+    let strings = template(
+        "",
+        r#"    mut val names = ["seed"]"#,
+        r#"names = (names, "name") list_append"#,
+        "names |> list_length",
+    );
+    let ints = int_list_source();
+    let (strings_400, strings_1600) = (build_fuel(&strings, 400), build_fuel(&strings, 1600));
+    let (ints_400, ints_1600) = (build_fuel(&ints, 400), build_fuel(&ints, 1600));
+    assert!(
+        strings_1600 <= ints_1600 * 3,
+        "List<String> build costs {strings_1600} instructions, List<Int32> {ints_1600}"
+    );
+    assert!(
+        strings_1600 * ints_400 <= ints_1600 * strings_400 * 2,
+        "List<String> grows from {strings_400} to {strings_1600}, List<Int32> from {ints_400} to {ints_1600}"
+    );
+}
+
+#[test]
+fn building_lists_of_records_and_options_stays_within_a_small_multiple_of_ints() {
+    let ints_1600 = build_fuel(&int_list_source(), 1600);
+    let records = template(
+        "record Item { name: String, weight: Int32 }",
+        r#"    mut val items = [Item { name: "seed", weight: 0 }]"#,
+        r#"items = (items, Item { name: "name", weight: i }) list_append"#,
+        "items |> list_length",
+    );
+    let options = template(
+        "",
+        r#"    mut val items: List<Option<String>> = [("seed") Option::Some]"#,
+        r#"items = (items, ("name") Option::Some) list_append"#,
+        "items |> list_length",
+    );
+    for (label, source) in [("List<Item>", records), ("List<Option<String>>", options)] {
+        let cost = build_fuel(&source, 1600);
+        assert!(
+            cost <= ints_1600 * 20,
+            "{label} build costs {cost} instructions, List<Int32> {ints_1600}"
+        );
+    }
+}
+
+#[test]
+fn building_a_string_map_grows_no_faster_than_its_own_lookups() {
+    let source = template(
+        "import std.map.*",
+        "    mut val table: StringMap<String> = () smap_empty",
+        r#"table = (table, "k" + (i |> display), "value") smap_put"#,
+        "table |> smap_len",
+    );
+    let (at_100, at_200) = (build_fuel(&source, 100), build_fuel(&source, 200));
+    // Every `smap_put` already walks the whole map, so doubling the size is
+    // allowed to cost about four times as much, not more.
+    assert!(
+        at_200 <= at_100 * 5,
+        "StringMap build grows from {at_100} to {at_200} instructions"
+    );
+}
+
+fn run_bounded(source: &str, n: i32, expected: i32) -> i32 {
+    let mut peak = 0;
+    for optimization in [WasmOptimizationLevel::None, WasmOptimizationLevel::Release] {
+        let (mut store, instance) = build(source, None, optimization, false);
+        let run = instance.get_typed_func::<i32, i32>(&store, "run").unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                run.call(&mut store, n)
+                    .unwrap_or_else(|e| panic!("{optimization:?}: {e}\n{source}")),
+                expected,
+                "{optimization:?}\n{source}"
+            );
+        }
+        peak = instance
+            .get_global(&store, "__restrict_arena_peak_bytes")
+            .unwrap()
+            .get(&store)
+            .i32()
+            .unwrap();
+        assert_eq!(
+            instance
+                .get_global(&store, "__restrict_arena_live_bytes")
+                .unwrap()
+                .get(&store)
+                .i32(),
+            Some(0),
+            "a host call must release its arena"
+        );
+    }
+    peak
+}
+
+#[test]
+fn accumulated_strings_are_all_intact_during_and_after_the_loop() {
+    run_bounded(
+        r#"
+export fun run: (n: Int32) -> Int32 = {
+    mut val names = ["seed"]
+    mut val i = 0
+    mut val midway = 0
+    (i < n) while {
+        names = (names, "n" + (i |> display)) list_append
+        i = i + 1
+        (i == 30) then {
+            midway = names |> list_length
+        }
+    }
+    mut val j = 0
+    mut val intact = 0
+    (j <= n) while {
+        val item = (names, j) list_get
+        val wanted = (j == 0) then { "seed" } else { "n" + ((j - 1) |> display) }
+        (item == wanted) then { intact = intact + 1 }
+        j = j + 1
+    }
+    intact * 1000 + midway
+}
+"#,
+        60,
+        61 * 1000 + 31,
+    );
+}
+
+#[test]
+fn replacing_values_for_thousands_of_iterations_never_exhausts_a_small_arena() {
+    let peak = run_bounded(
+        r#"
+export fun run: (n: Int32) -> Int32 = {
+    mut val latest = "start"
+    mut val window = [0]
+    mut val i = 0
+    (i < n) while {
+        latest = "v" + (i |> display)
+        window = ((window |> list_length) < 8) then { (window, i) list_append } else { [i] }
+        i = i + 1
+    }
+    ((latest == "v4999") then { 10 } else { 0 }) + (window |> list_length)
+}
+"#,
+        5000,
+        11,
+    );
+    assert!(peak < 3072, "peak {peak}");
+}
+
+#[test]
+fn a_pass_that_allocates_under_half_the_arena_does_not_exhaust_it() {
+    let big = three_hundred();
+    let source = format!(
+        r#"
+export fun run: (n: Int32) -> Int32 = {{
+    mut val latest = "start"
+    mut val i = 0
+    (i < n) while {{
+        val big = {big}
+        latest = "v" + (i |> display)
+        i = i + 1 + ((big |> list_count) - 300)
+    }}
+    (latest == "v299") then {{ 1 }} else {{ 0 }}
+}}
+"#
+    );
+    let peak = run_bounded(&source, 300, 1);
+    // Compaction waits until half of the free space is used, so the high-water
+    // mark reaches well above a single pass but stays inside the arena.
+    assert!(peak > 1500 && peak < 4096, "peak {peak}");
+}
+
+fn three_hundred() -> String {
+    format!("[{}]", vec!["i"; 300].join(", "))
+}
+
+#[test]
+fn accumulation_with_continue_break_and_return_keeps_the_collected_values() {
+    run_bounded(
+        r#"
+fun gather: (n: Int32, stop: Int32) -> List<String> = {
+    mut val acc = ["seed"]
+    mut val i = 0
+    (i < n) while {
+        i = i + 1
+        acc = (acc, "k" + (i |> display)) list_append
+        val scratch = [i, i, i, i]
+        (i % 3 == 0) then { continue }
+        (i == stop) then { return acc }
+    }
+    acc
+}
+
+fun gather_until: (n: Int32, stop: Int32) -> List<String> = {
+    mut val acc = ["seed"]
+    mut val i = 0
+    (i < n) while {
+        i = i + 1
+        acc = (acc, "k" + (i |> display)) list_append
+        val scratch = [i, i, i, i]
+        (i == stop) then { break }
+        (i % 3 == 0) then { continue }
+    }
+    acc
+}
+
+fun score: (items: List<String>, length: Int32, last: String) -> Int32 = {
+    mut val kept = items
+    val count = kept |> list_length
+    val tail = (kept, count - 1) list_get
+    ((count == length) && (tail == last)) then { count } else { 0 }
+}
+
+export fun run: (n: Int32) -> Int32 = {
+    val returned = (n, 89) gather
+    val stopped = (n, 40) gather_until
+    val whole = (60, 1000) gather
+    ((returned, 90, "k89") score) + ((stopped, 41, "k40") score) + ((whole, 61, "k60") score)
+}
+"#,
+        120,
+        90 + 41 + 61,
+    );
+}
+
+#[test]
+fn nested_accumulating_loops_keep_both_collections() {
+    run_bounded(
+        r#"
+export fun run: (n: Int32) -> Int32 = {
+    mut val outer = ["o"]
+    mut val i = 0
+    (i < n) while {
+        i = i + 1
+        mut val inner = ["i"]
+        mut val j = 0
+        (j < 10) while {
+            j = j + 1
+            inner = (inner, "x" + (j |> display)) list_append
+        }
+        outer = (outer, "r" + ((inner |> list_length) |> display)) list_append
+    }
+    mut val k = 0
+    mut val intact = 0
+    (k <= n) while {
+        val item = (outer, k) list_get
+        val wanted = (k == 0) then { "o" } else { "r11" }
+        (item == wanted) then { intact = intact + 1 }
+        k = k + 1
+    }
+    intact
+}
+"#,
+        20,
+        21,
+    );
+}
+
+#[test]
+fn a_root_that_is_replaced_on_some_passes_and_not_others_stays_correct() {
+    run_bounded(
+        r#"
+export fun run: (n: Int32) -> Int32 = {
+    mut val latest = "init"
+    mut val replaced = 0
+    mut val i = 0
+    (i < n) while {
+        i = i + 1
+        val scratch = [i, i, i, i, i, i]
+        (i % 2 == 0) then {
+            latest = "e" + (i |> display)
+            replaced = replaced + 1
+        }
+    }
+    ((latest == "e4000") then { 1 } else { 0 }) + replaced
+}
+"#,
+        4000,
+        2001,
+    );
+}
+
+#[test]
+fn several_roots_of_which_only_some_change_each_pass_stay_correct() {
+    run_bounded(
+        r#"
+export fun run: (n: Int32) -> Int32 = {
+    mut val a = "a0"
+    mut val b = ["b0"]
+    mut val c: Option<String> = () Option::None
+    mut val i = 0
+    (i < n) while {
+        i = i + 1
+        (i % 3 == 0) then { a = "a" + (i |> display) }
+        (i % 3 == 1) then { b = ["b" + (i |> display)] }
+        (i % 3 == 2) then { c = ("c" + (i |> display)) Option::Some }
+    }
+    val first = (a == "a3000") then { 1 } else { 0 }
+    val second = ((b, 0) list_get == "b2998") then { 10 } else { 0 }
+    val third = c match {
+        Some(text) => { (text == "c2999") then { 100 } else { 0 } }
+        None => { 0 }
+    }
+    first + second + third
+}
+"#,
+        3000,
+        111,
+    );
+}
+
+#[test]
+fn array_set_mixed_into_an_accumulating_loop_stays_correct() {
+    run_bounded(
+        r#"
+export fun run: (n: Int32) -> Int32 = {
+    mut val arr: Array<String, 2> = ["x", "y"]
+    mut val acc = ["seed"]
+    mut val i = 0
+    (i < n) while {
+        i = i + 1
+        (arr, i % 2, "s" + (i |> display)) array_set
+        acc = (acc, "a" + (i |> display)) list_append
+    }
+    val zero = (arr, 0) array_get
+    val one = (arr, 1) array_get
+    val tail = (acc, n) list_get
+    ((zero == "s200") && (one == "s199") && (tail == "a200")) then { acc |> list_length } else { 0 }
+}
+"#,
+        200,
+        201,
+    );
+}

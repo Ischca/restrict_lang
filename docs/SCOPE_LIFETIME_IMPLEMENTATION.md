@@ -106,6 +106,53 @@ guard this are `array_*` in `tests/cases/test_scope_cost.rs` and
 `tests/cases/test_scope_lifetimes.rs`; with the `Array` case turned off they
 fail.
 
+## Deferred compaction in accumulating loops
+
+A loop such as `names = (names, x) list_append` replaces an outer binding on
+every pass with a new value that contains the old one. Compacting after every
+pass copies all of the live data each time. A `while` loop therefore decides at
+the end of each pass (the end of the body, and `continue`), in
+`emit_loop_iteration_end`:
+
+1. No root needs copying: the cursor goes back to the loop's mark.
+2. Some root can hold an updatable pointer (see above): the body's exit and
+   the loop's exit both run, as for any scope, because an `array_set` may have
+   stored a new element into an older array that the roots do not replace.
+3. Otherwise every root is an ordinary value. At run time:
+   - If every root points below the pass's mark (`B`), the pass replaced no
+     surviving value, so the cursor goes back to `B`.
+   - If a root was replaced, the new value is above `B`. It is left where it is
+     until the storage allocated since the last compaction is at least half of
+     what was free after it (`pending * 2 >= room`, with `live_end` the cursor
+     after the last compaction). Then the loop compacts to its own mark `L`,
+     copying everything the roots reach above `L`, and records the new cursor
+     in `live_end`. The condition bounds the extra room a deferred loop uses to
+     half of the free space, and amortises the copy over the data allocated
+     since the last one.
+
+After a deferred pass, live data and garbage are mixed between `L` and the next
+pass's mark. A replaced root then lies below the next `B`, so the next pass sees
+it as old unless that pass replaces it again. This is safe because skipping an
+exit only delays reclamation: the loop's own exit after the loop, and every
+`break`, compacts to `L` with the same roots. A single pass that allocates more
+than half of the free space can exhaust an arena that compacting every pass
+would not; with the default 4096-byte arena and a small live set, a pass needs
+to stay under about 2 KiB. Loops whose only roots are scalars or that replace
+nothing never leave the cursor above their pass mark, so their peak is unchanged;
+a loop that keeps replacing a heap-valued outer binding can reach about half the
+arena (the high-water mark in `--instrument-memory` grows accordingly).
+
+`fold` keeps compacting on every pass. Its roots include the reducer closure,
+whose type is a function type and so always counts as able to hold an updatable
+pointer; deferring would need the reducer's captured types.
+
+Copying a new list or array copies the block at once and then visits only the
+children that are new (length read once, addresses advanced by addition); a
+child that cannot reach an updatable object and is old is neither called nor
+written back. The forwarding entries that keep shared objects shared are found
+through an open-addressing index (one arena-sized region), so one compaction
+costs time proportional to the live data rather than to its square.
+
 ## Early exits
 
 `return`, `break`, `continue`, the `?? return`/`?? break`/`?? continue` forms
@@ -169,7 +216,7 @@ Run locally on 2026-11-20, on top of `main` at `235c0e1`:
 | `cargo fmt --all -- --check` | Passed |
 | `cargo clippy --workspace --locked --all-targets -- -D warnings` | Passed |
 | `cargo check -p restrict_lang --locked --target wasm32-unknown-unknown --lib` | Passed |
-| `cargo test --workspace --no-fail-fast` | 2211 passed, 0 failed, 16 ignored (plus the 2 explicit ignored example gates below) |
+| `cargo test --workspace --no-fail-fast` | 2222 passed, 0 failed, 16 ignored (plus the 2 explicit ignored example gates below) |
 | `test_release_example_hygiene::standalone_release_examples_compile_through_cli` (ignored gate) | Passed |
 | `test_release_example_hygiene::vscode_release_examples_compile_through_cli` (ignored gate) | Passed |
 | `node scripts/smoke-web-runtime.mjs` | Passed |
@@ -239,7 +286,9 @@ noisy machine) gave `scalar-loop` 77959 ns, `recursive-fibonacci` 4660792 ns,
 (executed instructions), a loop of 2000 temporary strings beside a live
 `List<String>` costs 644479 instructions whether the list has 10 or 1600
 elements; building a list of 1600 strings still copies the new list at every
-exit (about 55 million instructions) because that list is new data.
+exit (about 55 million instructions) because that list is new data. Deferred
+compaction (below) later reduced that build to about 0.32 million instructions
+for `List<String>` against 0.20 million for `List<Int32>` (n = 1600).
 
 Exit code was the main cost. Before the no-allocation and cursor-only exits
 described above, the same build measured `scalar-loop` at about 3.5 ms,

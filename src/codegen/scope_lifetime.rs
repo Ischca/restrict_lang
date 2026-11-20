@@ -35,6 +35,15 @@
 //! whose environment is unknown, an unresolved type parameter) keeps the older,
 //! slower in-place traversal.
 //!
+//! # Deferred compaction in loops
+//!
+//! A `while` loop whose roots are ordinary values (none can hold an updatable
+//! pointer) does not copy surviving data at every pass. See
+//! [`WasmCodeGen::emit_loop_iteration_end`] for the rule and for the state a
+//! deferred pass leaves behind (live data and garbage mixed between the loop's
+//! mark and the next pass's mark, which is safe because the loop's own exit and
+//! every `break` compact to the loop's mark).
+//!
 //! **Anyone adding a runtime operation or generated code that writes a pointer
 //! into an existing object must update the exception list above, the
 //! corresponding list in `docs/SCOPE_LIFETIME_IMPLEMENTATION.md`, and
@@ -66,9 +75,158 @@ pub(super) struct ExitScope {
     pub(super) checkpoint: ScopeCheckpoint,
     /// Source type of the value carried out of the scope, if any.
     pub(super) result: Option<Type>,
+    /// For a loop: the checkpoint of the iteration body, once generated.
+    pub(super) body: Option<ScopeCheckpoint>,
+    /// For a loop that defers compaction: the frame local that holds the
+    /// cursor after the loop's last compaction.
+    pub(super) live_end: Option<String>,
+}
+
+impl ScopeCheckpoint {
+    pub(super) fn mark_name(&self) -> Option<&str> {
+        self.mark.as_deref()
+    }
 }
 
 impl WasmCodeGen {
+    /// Roots that need a promoter at an exit, with that promoter.
+    fn root_helpers(
+        &mut self,
+        scope: &ScopeCheckpoint,
+    ) -> Result<Vec<(String, String, Type)>, CodeGenError> {
+        let mut helpers = Vec::new();
+        for (local, ty) in &scope.roots {
+            if let Some(helper) = self.scope_promoter(ty).map_err(|e| {
+                CodeGenError::UnsupportedFeature(format!("scope root {local}: {ty}: {e}"))
+            })? {
+                helpers.push((local.clone(), helper, ty.clone()));
+            }
+        }
+        Ok(helpers)
+    }
+
+    /// Whether a loop defers compaction: it has roots that need copying and
+    /// none of them can hold an updatable pointer (see the module comment).
+    pub(super) fn loop_defers_compaction(
+        &mut self,
+        scope: &ScopeCheckpoint,
+    ) -> Result<bool, CodeGenError> {
+        if scope.mark.is_none() {
+            return Ok(false);
+        }
+        let helpers = self.root_helpers(scope)?;
+        Ok(!helpers.is_empty()
+            && helpers
+                .iter()
+                .all(|(_, _, ty)| !self.type_may_hold_updatable_pointers(ty)))
+    }
+
+    /// Moves the arena cursor back to `mark`.
+    fn emit_cursor_reset(&mut self, mark: &str) {
+        if self.instrument_memory {
+            self.output.push_str(&format!(
+                "    local.get ${mark}\n    call $__restrict_scope$release\n"
+            ));
+        } else {
+            self.output.push_str(&format!(
+                "    global.get $current_arena\n    local.get ${mark}\n    i32.store offset=4\n"
+            ));
+        }
+    }
+
+    /// The exit of one loop iteration (the end of the body, or `continue`).
+    ///
+    /// Whether the iteration must copy surviving data is decided here:
+    ///
+    /// 1. No root needs copying: the cursor goes back to the loop's mark.
+    /// 2. Some root can hold an updatable pointer: the body's exit and the
+    ///    loop's exit both run, as for any scope.
+    /// 3. Otherwise every root is an ordinary value that this iteration either
+    ///    replaced or left alone. At run time:
+    ///    - if every root points below the iteration's mark, the iteration
+    ///      replaced nothing that survives, so its storage is dropped by moving
+    ///      the cursor back to that mark;
+    ///    - if a root was replaced, the new value lies above the mark. Copying
+    ///      it costs time proportional to the live data, so it is deferred until
+    ///      the storage allocated since the last compaction is at least half of
+    ///      what was free after it; the compaction then copies everything the
+    ///      roots reach above the loop's mark down to that mark. Until then the
+    ///      new value simply stays where it is, and the next iteration starts
+    ///      above it, so it counts as older than that iteration's mark.
+    ///
+    /// A deferred iteration leaves live data and garbage mixed between the
+    /// loop's mark and the next iteration's mark. That is safe because skipping
+    /// an exit only delays reclamation; the loop's own exit after the loop (and
+    /// every `break`) compacts to the loop's mark.
+    pub(super) fn emit_loop_iteration_end(
+        &mut self,
+        at_body_end: bool,
+    ) -> Result<(), CodeGenError> {
+        let Some(target) = self
+            .exit_scopes
+            .iter()
+            .rev()
+            .find(|scope| scope.kind == ExitKind::Loop)
+        else {
+            return Ok(());
+        };
+        let lifetime = target.checkpoint.clone();
+        let body = target.body.clone();
+        let live_end = target.live_end.clone();
+        let Some(loop_mark) = lifetime.mark.clone() else {
+            return Ok(());
+        };
+        let helpers = self.root_helpers(&lifetime)?;
+        if helpers.is_empty() {
+            return self.end_scope_lifetime(&lifetime, None);
+        }
+        let deferred = live_end.is_some();
+        let body_mark = body.as_ref().and_then(|body| body.mark.clone());
+        let Some(body_mark) = body_mark.filter(|_| deferred) else {
+            if let (Some(body), true, false) = (&body, at_body_end, deferred) {
+                self.end_scope_lifetime(body, None)?;
+            }
+            self.end_scope_lifetime(&lifetime, None)?;
+            if let Some(live_end) = live_end {
+                // A compaction happened outside the deferral logic.
+                self.output.push_str(&format!(
+                    "    global.get $current_arena\n    i32.load offset=4\n    local.set ${live_end}\n"
+                ));
+            }
+            return Ok(());
+        };
+        let live_end = live_end.expect("deferred loops have a live_end local");
+        let mut all_old = String::new();
+        for (index, (local, _, _)) in helpers.iter().enumerate() {
+            all_old.push_str(&format!(
+                "    local.get ${local}\n    local.get ${body_mark}\n    i32.lt_u\n"
+            ));
+            if index > 0 {
+                all_old.push_str("    i32.and\n");
+            }
+        }
+        self.output.push_str(&all_old);
+        self.output.push_str("    (if\n      (then\n");
+        self.emit_cursor_reset(&body_mark);
+        self.output.push_str("      )\n      (else\n");
+        self.output.push_str(&format!(
+            "    global.get $current_arena\n    i32.load offset=4\n    local.get ${live_end}\n    i32.sub\n    i32.const 2\n    i32.mul\n    global.get $current_arena\n    i32.const {}\n    i32.add\n    local.get ${live_end}\n    i32.sub\n    i32.ge_u\n    (if\n      (then\n",
+            self.arena_size_bytes
+        ));
+        self.output.push_str(&format!(
+            "    local.get ${loop_mark}\n    call $__restrict_scope$prepare\n"
+        ));
+        for (local, helper, _) in &helpers {
+            self.output.push_str(&format!(
+                "    local.get ${local}\n    call ${helper}\n    local.set ${local}\n"
+            ));
+        }
+        self.output.push_str(&format!(
+            "    call $__restrict_scope$finish\n    global.get $current_arena\n    i32.load offset=4\n    local.set ${live_end}\n      )\n    )\n      )\n    )\n"
+        ));
+        Ok(())
+    }
+
     /// Reclaims the innermost function scope before a `return`. The returned
     /// value is on the Wasm stack and survives; nothing else does.
     pub(super) fn emit_function_exit(&mut self, has_value: bool) -> Result<(), CodeGenError> {
@@ -88,21 +246,6 @@ impl WasmCodeGen {
             ));
         }
         self.end_scope_lifetime(&checkpoint, result.as_ref())
-    }
-
-    /// Reclaims the current loop iteration before a `continue`. Only values
-    /// held by bindings that outlive the loop survive.
-    pub(super) fn emit_loop_iteration_exit(&mut self) -> Result<(), CodeGenError> {
-        let Some(target) = self
-            .exit_scopes
-            .iter()
-            .rev()
-            .find(|scope| scope.kind == ExitKind::Loop)
-        else {
-            return Ok(());
-        };
-        let checkpoint = target.checkpoint.clone();
-        self.end_scope_lifetime(&checkpoint, None)
     }
 
     /// True unless every operation in `block` is known to leave the arena
@@ -530,6 +673,14 @@ impl WasmCodeGen {
         let map = self.reserve_arena()?;
         // A smallest allocation occupies four bytes; forwarding entries need eight.
         self.reserve_arena()?;
+        // Open-addressing index over the forwarding entries, so that finding
+        // an object's forwarding entry does not scan all of them. Each slot is
+        // four bytes and holds an entry number plus one (zero is empty). The
+        // slot count is a power of two no larger than the number of arena
+        // objects that can exist, so the table fits one arena-sized region.
+        let table = self.reserve_arena()?;
+        let slots: u32 = 1 << (31 - (self.arena_size_bytes / 4).max(2).leading_zeros());
+        let mask = slots - 1;
         self.output.push_str(&format!(r#"
   ;; Shared bounded scratch; never an arena per lexical block.
   (global $__restrict_scope$mark (mut i32) (i32.const 0))
@@ -538,6 +689,22 @@ impl WasmCodeGen {
   (global $__restrict_scope$entries (mut i32) (i32.const 0))
   (global $__restrict_scope$existing (mut i32) (i32.const 0))
   (func $__restrict_scope$prepare (param $mark i32)
+    (local $i i32) (local $slot i32)
+    ;; Empty the index for the entries of the previous exit.
+    (block $cleared
+      (loop $clear
+        local.get $i global.get $__restrict_scope$entries i32.ge_u br_if $cleared
+        i32.const {map} local.get $i i32.const 8 i32.mul i32.add i32.load
+        i32.const 2 i32.shr_u i32.const {mask} i32.and local.set $slot
+        (block $found
+          (loop $find
+            i32.const {table} local.get $slot i32.const 4 i32.mul i32.add i32.load
+            local.get $i i32.const 1 i32.add i32.eq br_if $found
+            local.get $slot i32.const 1 i32.add i32.const {mask} i32.and local.set $slot
+            br $find))
+        i32.const {table} local.get $slot i32.const 4 i32.mul i32.add i32.const 0 i32.store
+        local.get $i i32.const 1 i32.add local.set $i
+        br $clear))
     local.get $mark global.set $__restrict_scope$mark
     global.get $current_arena i32.load offset=4 global.set $__restrict_scope$end
     i32.const 0 global.set $__restrict_scope$bytes
@@ -550,15 +717,18 @@ impl WasmCodeGen {
     (if (then local.get $p return))
     local.get $p global.get $__restrict_scope$mark i32.sub i32.const {data} i32.add)
   (func $__restrict_scope$copy (param $p i32) (param $size i32) (result i32)
-    (local $i i32) (local $entry i32) (local $out i32) (local $aligned i32)
+    (local $slot i32) (local $index i32) (local $entry i32) (local $out i32) (local $aligned i32)
     i32.const 0 global.set $__restrict_scope$existing
+    local.get $p i32.const 2 i32.shr_u i32.const {mask} i32.and local.set $slot
     (block $missing
       (loop $lookup
-        local.get $i global.get $__restrict_scope$entries i32.ge_u br_if $missing
-        i32.const {map} local.get $i i32.const 8 i32.mul i32.add local.tee $entry
+        i32.const {table} local.get $slot i32.const 4 i32.mul i32.add i32.load local.tee $index
+        i32.eqz br_if $missing
+        i32.const {map} local.get $index i32.const 1 i32.sub i32.const 8 i32.mul i32.add local.tee $entry
         i32.load local.get $p i32.eq
         (if (then i32.const 1 global.set $__restrict_scope$existing local.get $entry i32.load offset=4 return))
-        local.get $i i32.const 1 i32.add local.set $i br $lookup))
+        local.get $slot i32.const 1 i32.add i32.const {mask} i32.and local.set $slot
+        br $lookup))
     local.get $p call $__restrict_scope$is_inner
     (if (then
       local.get $size i32.const 3 i32.add i32.const -4 i32.and local.set $aligned
@@ -567,11 +737,12 @@ impl WasmCodeGen {
       global.get $__restrict_scope$mark global.get $__restrict_scope$bytes i32.add local.set $out
       i32.const {data} global.get $__restrict_scope$bytes i32.add local.get $p local.get $size memory.copy
     ) (else local.get $p local.set $out))
-    global.get $__restrict_scope$entries i32.const {capacity} i32.const 2 i32.div_u i32.ge_u
+    global.get $__restrict_scope$entries i32.const {slots} i32.ge_u
     (if (then i32.const 1 global.set $arena_error_code unreachable))
     i32.const {map} global.get $__restrict_scope$entries i32.const 8 i32.mul i32.add local.tee $entry
     local.get $p i32.store
     local.get $entry local.get $out i32.store offset=4
+    i32.const {table} local.get $slot i32.const 4 i32.mul i32.add global.get $__restrict_scope$entries i32.const 1 i32.add i32.store
     global.get $__restrict_scope$entries i32.const 1 i32.add global.set $__restrict_scope$entries
     global.get $__restrict_scope$bytes local.get $aligned i32.add global.set $__restrict_scope$bytes
     local.get $out)
@@ -606,7 +777,7 @@ impl WasmCodeGen {
         }
         let helper = format!("__restrict_scope$value${}", self.scope_promoters.len());
         self.scope_promoters.insert(identity, helper.clone());
-        let mut code = format!("  (func ${helper} (param $p i32) (result i32)\n    (local $out i32) (local $dst i32) (local $i i32) (local $v i32)\n");
+        let mut code = format!("  (func ${helper} (param $p i32) (result i32)\n    (local $out i32) (local $dst i32) (local $i i32) (local $v i32) (local $src i32) (local $stop i32)\n");
         // An old object cannot point into the scope unless it can reach an
         // updatable object, so it is returned without visiting its children.
         if !matches!(ty, Type::Named(n) if n == "String")
@@ -631,8 +802,17 @@ impl WasmCodeGen {
                     code = code.replace("i32.load offset=4 i32.const", "i32.load i32.const");
                 }
                 if let Some(child) = self.scope_promoter(elem)? {
-                    let call = self.child_call(elem, &child);
-                    code.push_str(&format!("    local.get $out call $__restrict_scope$scratch local.set $dst\n    (block $done (loop $items\n      local.get $i local.get $p i32.load i32.ge_u br_if $done\n      local.get $dst i32.const 8 i32.add local.get $i i32.const {size} i32.mul i32.add\n      local.get $p i32.const 8 i32.add local.get $i i32.const {size} i32.mul i32.add i32.load {call} i32.store\n      local.get $i i32.const 1 i32.add local.set $i br $items))\n"));
+                    // The copy is already in place. Visit the children with
+                    // the length read once and the addresses advanced by
+                    // addition. A child that cannot reach an updatable object
+                    // is touched only when it is new; other children are
+                    // visited and written back whether old or new.
+                    let visit = if self.type_may_hold_updatable_pointers(elem) {
+                        format!("      local.get $dst local.get $src i32.load call ${child} i32.store\n")
+                    } else {
+                        format!("      local.get $src i32.load local.tee $v global.get $__restrict_scope$mark i32.ge_u local.get $v global.get $__restrict_scope$end i32.lt_u i32.and\n      (if (then local.get $dst local.get $v call ${child} i32.store))\n")
+                    };
+                    code.push_str(&format!("    local.get $out call $__restrict_scope$scratch i32.const 8 i32.add local.set $dst\n    local.get $p i32.const 8 i32.add local.set $src\n    local.get $src local.get $p i32.load i32.const {size} i32.mul i32.add local.set $stop\n    (block $done (loop $items\n      local.get $src local.get $stop i32.ge_u br_if $done\n{visit}      local.get $src i32.const {size} i32.add local.set $src\n      local.get $dst i32.const {size} i32.add local.set $dst\n      br $items))\n"));
                 }
             }
             Type::Generic(n, _) if n == "Range" => {

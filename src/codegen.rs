@@ -11396,6 +11396,8 @@ impl WasmCodeGen {
                 kind: scope_lifetime::ExitKind::Function,
                 checkpoint: scope.clone(),
                 result,
+                body: None,
+                live_end: None,
             });
         }
         let inferred = expected_source
@@ -13406,7 +13408,7 @@ impl WasmCodeGen {
                 self.output.push_str("    br $while_break\n");
             }
             ExprKind::Continue => {
-                self.emit_loop_iteration_exit()?;
+                self.emit_loop_iteration_end(false)?;
                 self.output.push_str("    br $while_loop\n");
             }
             ExprKind::Return(value) => {
@@ -13828,6 +13830,8 @@ impl WasmCodeGen {
             kind: scope_lifetime::ExitKind::Function,
             checkpoint: lifetime.clone(),
             result: Some(abi.source_result.clone()),
+            body: None,
+            live_end: None,
         });
         let mut body_result =
             self.generate_expr_with_expected_source(&lambda.body, &abi.source_result);
@@ -23459,10 +23463,23 @@ impl WasmCodeGen {
             self.expr_may_allocate(&while_expr.condition)
                 || self.block_may_allocate(&while_expr.body),
         );
+        // Loops whose roots are ordinary values defer compaction (see
+        // `emit_loop_iteration_end`) and track where the last one ended.
+        let live_end = if self.loop_defers_compaction(&lifetime)? {
+            let local = self.scope_local(WasmType::I32);
+            let mark = lifetime.mark_name().expect("a deferring loop has a mark");
+            self.output
+                .push_str(&format!("    local.get ${mark}\n    local.set ${local}\n"));
+            Some(local)
+        } else {
+            None
+        };
         self.exit_scopes.push(scope_lifetime::ExitScope {
             kind: scope_lifetime::ExitKind::Loop,
             checkpoint: lifetime.clone(),
             result: None,
+            body: None,
+            live_end,
         });
         self.output.push_str("    (block $while_break\n");
         self.output.push_str("      (loop $while_loop\n");
@@ -23476,8 +23493,16 @@ impl WasmCodeGen {
         self.output.push_str("        (if\n");
         self.output.push_str("          (then\n");
 
-        // Generate body
-        self.generate_block(&while_expr.body)?;
+        // Generate body. Its exit is the loop's iteration exit, so the body
+        // block does not run an exit of its own.
+        let body_scope = self.begin_scope_lifetime_if(self.block_may_allocate(&while_expr.body));
+        if let Some(target) = self.exit_scopes.last_mut() {
+            target.body = Some(body_scope);
+        }
+        self.push_scope();
+        let emitted = self.generate_block_contents(&while_expr.body, false, None);
+        self.pop_scope();
+        emitted?;
         let final_expr =
             while_expr
                 .body
@@ -23492,7 +23517,7 @@ impl WasmCodeGen {
         {
             self.output.push_str("    drop\n");
         }
-        self.end_scope_lifetime(&lifetime, None)?;
+        self.emit_loop_iteration_end(true)?;
 
         // Loop back
         self.output.push_str("            br $while_loop\n");

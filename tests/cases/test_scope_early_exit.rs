@@ -95,6 +95,12 @@ fn check(source: &str, argument: i32, expected: i32, peak_limit: Option<i32>) {
     }
 }
 
+/// A loop that keeps replacing an outer value defers compaction until the
+/// storage allocated since the last one is half of what was free after it, so
+/// on the 4096-byte arena the high-water mark can reach about half the arena
+/// plus one iteration. Loops with nothing to copy stay far below this.
+const PEAK_WITH_DEFERRED_COMPACTION: i32 = 3072;
+
 // ---------------------------------------------------------------------------
 // continue
 // ---------------------------------------------------------------------------
@@ -122,7 +128,7 @@ export fun run: (n: Int32) -> Int32 = {
 "#,
         5000,
         10001,
-        Some(1024),
+        Some(PEAK_WITH_DEFERRED_COMPACTION),
     );
 }
 
@@ -153,7 +159,7 @@ export fun run: (n: Int32) -> Int32 = {
 "#,
         3000,
         1 + 6000,
-        Some(1024),
+        Some(PEAK_WITH_DEFERRED_COMPACTION),
     );
 }
 
@@ -183,7 +189,7 @@ export fun run: (n: Int32) -> Int32 = {
 "#,
         4000,
         1000 + 4002,
-        Some(1024),
+        Some(PEAK_WITH_DEFERRED_COMPACTION),
     );
 }
 
@@ -211,7 +217,7 @@ export fun run: (n: Int32) -> Int32 = {
 "#,
         1500,
         1 + 1500 * 4,
-        Some(1024),
+        Some(PEAK_WITH_DEFERRED_COMPACTION),
     );
 }
 
@@ -388,7 +394,7 @@ export fun run: (n: Int32) -> Int32 = {
         // i in 1..=2000: 1500 non-multiples of 4 -> total 1500 + 1500*10 + 500 * 0
         // (multiples of 4 are skipped by `continue`, so they never reach via_return)
         1 + 16500 + 3,
-        Some(1024),
+        Some(PEAK_WITH_DEFERRED_COMPACTION),
     );
 }
 
@@ -561,7 +567,7 @@ export fun run: (n: Int32) -> Int32 = {
 "#,
         2000,
         1 + 2000 * 3,
-        Some(1024),
+        Some(PEAK_WITH_DEFERRED_COMPACTION),
     );
 }
 
@@ -592,7 +598,7 @@ export fun run: (n: Int32) -> Int32 = {
 "#,
         1500,
         103,
-        Some(2048),
+        Some(PEAK_WITH_DEFERRED_COMPACTION),
     );
 }
 
@@ -621,7 +627,7 @@ export fun run: (n: Int32) -> Int32 = {
 "#,
         1000,
         500 * 10000 + 500,
-        Some(2048),
+        Some(PEAK_WITH_DEFERRED_COMPACTION),
     );
 }
 
@@ -653,7 +659,7 @@ export fun run: (n: Int32) -> Int32 = {
 "#,
         1500,
         1000000 + 1500 * (2 + 2 + 10 + 1),
-        Some(2048),
+        Some(PEAK_WITH_DEFERRED_COMPACTION),
     );
 }
 
@@ -787,7 +793,7 @@ export fun run: (n: Int32) -> Int32 = {
 "#,
         1500,
         1 + 1500 * 102,
-        Some(1024),
+        Some(PEAK_WITH_DEFERRED_COMPACTION),
     );
 }
 
@@ -941,7 +947,7 @@ export fun run: (n: Int32) -> Int32 = {{
 }}
 "#
     );
-    check(&source, 3000, 3001, Some(1024));
+    check(&source, 3000, 3001, Some(PEAK_WITH_DEFERRED_COMPACTION));
 }
 
 #[test]
@@ -1119,7 +1125,7 @@ export fun run: (n: Int32) -> Int32 = {
 "#,
         3000,
         1 + 1500 * 8,
-        Some(1024),
+        Some(PEAK_WITH_DEFERRED_COMPACTION),
     );
 }
 

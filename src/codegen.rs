@@ -462,6 +462,9 @@ pub struct WasmCodeGen {
     /// holds the checkpoint taken when that scope began, so an early exit can
     /// reclaim storage just as a normal exit would.
     exit_scopes: Vec<scope_lifetime::ExitScope>,
+    /// Names bound with `mut val` in the function being generated. Immutable
+    /// bindings of types that cannot reach updatable objects are not roots.
+    mutable_bindings: HashSet<String>,
     /// Set by a function or callable generator immediately before it emits its
     /// body block; the block registers itself as the `return` target.
     pending_function_exit: Option<Option<Type>>,
@@ -607,6 +610,7 @@ impl WasmCodeGen {
             scope_helper_code: String::new(),
             scope_closures: Vec::new(),
             exit_scopes: Vec::new(),
+            mutable_bindings: HashSet::new(),
             pending_function_exit: None,
             lambda_abi_stack: Vec::new(),
         }
@@ -11275,6 +11279,7 @@ impl WasmCodeGen {
 
         // Generate function body
         let outer_exit_scopes = std::mem::take(&mut self.exit_scopes);
+        let outer_mutable_bindings = std::mem::take(&mut self.mutable_bindings);
         self.pending_function_exit = Some(
             self.functions
                 .get(&func.name)
@@ -11287,6 +11292,7 @@ impl WasmCodeGen {
             self.generate_block(&func.body)?;
         }
         self.exit_scopes = outer_exit_scopes;
+        self.mutable_bindings = outer_mutable_bindings;
 
         // Drop expression values for functions whose Wasm ABI has no result.
         let function_returns_value = self
@@ -11444,6 +11450,11 @@ impl WasmCodeGen {
         // Generate statements
         for (i, stmt) in block.statements.iter().enumerate() {
             let is_last_stmt = i == block.statements.len() - 1;
+            if let Stmt::Binding(bind) = stmt {
+                if bind.mutable {
+                    Self::collect_pattern_binding_names(&bind.pattern, &mut self.mutable_bindings);
+                }
+            }
             match stmt {
                 Stmt::Binding(bind) => self.generate_binding_with_later_array_context(
                     bind,
@@ -17430,7 +17441,12 @@ impl WasmCodeGen {
         self.output.push_str("    i32.const 0\n");
         self.output.push_str("    local.set $iter_index\n");
 
-        let mut lifetime = self.begin_scope_lifetime();
+        // An in-place reducer that allocates nothing leaves nothing for an
+        // iteration exit to reclaim.
+        let mut lifetime = self.begin_scope_lifetime_if(self.inline_callback_may_allocate(
+            &call.args[2],
+            &[acc_source_ty.clone(), item_source_ty.clone()],
+        ));
         // These values may exist only in compiler temporaries (an inline input
         // or reducer need not have a source binding). Their outer graphs can
         // acquire newly allocated children during a callback, so preserving

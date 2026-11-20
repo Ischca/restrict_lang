@@ -55,6 +55,57 @@ adapters still copy boundary values and manage own/borrow resources separately.
 Uncaught traps do not run Wasm epilogues: discard the instance. Normal
 `Result::Err` is an ordinary value and receives normal cleanup.
 
+## Cost of an exit: the old-objects-do-not-point-at-new-ones invariant
+
+Heap objects are not modified after they are initialised, with the exceptions
+below. Every pointer an object holds therefore refers to storage that existed
+when the object was created, so an object that is older than a scope (below the
+scope's checkpoint) cannot point at an object created inside that scope. Exit
+code returns such an old pointer unchanged and never walks its children, so the
+cost of an exit depends on the data the scope created, not on the live data
+around it. `src/codegen/scope_lifetime.rs` repeats this section at the top of
+the file.
+
+Operations that write a pointer into an existing object (surveyed 2026-11-20 by
+listing every runtime function that contains a store and the stores that
+generated code emits outside a fresh allocation):
+
+| Operation | Where | Can an old object gain a new pointer? |
+| --- | --- | --- |
+| `array_set` on `Array<T, N>` with a non-scalar `T` | runtime `$array_set` | Yes. This is the only exception. |
+| `array_set_i64`, `array_set_f64` | runtime | No, they store scalars. |
+| `list_append`, `list_prepend`, `list_concat`, `list_tail`, `list_head`, `list_reverse`, `tail`, `string_*`, `range_to_list`, `__restrict_make_*`, display forms | runtime | No. Each writes an object it has just allocated, with no scope exit between the allocation and the store. |
+| `map` / `filter` output lists | generated loop | No. The list is allocated before the loop, but a callback's scope has ended before its result is stored, and every callback checkpoint lies above the list. |
+| Record, list, array, variant, closure literals; `clone`; `freeze` | generated code | No. They initialise a new object; a field that contains a scope stores the value after that scope has ended. |
+| Closure environments, `mut val` captures | generated code | No. Captures are copied when the closure is created. |
+| `with` / context fields, `fold` temporaries | Wasm locals | Not objects. |
+| `register_resource` | runtime | Writes a global list head, not a heap object; experimental temporal cleanup fails closed. |
+| Host imports | host | Write into buffers allocated for them. |
+
+`type_may_hold_updatable_pointers` is the static form of that table: a type
+reaches an updatable object if it is an `Array` of non-scalar elements, a
+function (the environment is not in the type), a type the compiler cannot
+resolve, or contains such a type through a `List`, `Option`, `Result`, record
+or enum. A type that does not reach one is never modified, so:
+
+- its promoter starts with the `is_inner` test and returns an old pointer at once;
+- a child that is an old pointer of such a type is left alone by a check inside
+  the parent's promoter, without calling the child's promoter;
+- an immutable binding of that type, which cannot be reassigned and points at
+  older storage, is not a root (`mut val`, captured variables, and bindings
+  whose type may reach an updatable object are still roots);
+- an inline reducer or callback whose body cannot allocate runs without a
+  per-iteration checkpoint.
+
+**Anyone who adds a runtime operation or generated code that writes a pointer
+into an existing object must update the table above, the comment at the top of
+`scope_lifetime.rs`, and `type_may_hold_updatable_pointers`.** Otherwise a scope
+exit can reclaim storage that an older object still points to. The tests that
+guard this are `array_*` in `tests/cases/test_scope_cost.rs` and
+`heap_replacements_in_an_outer_array_survive_inner_scope_exit` in
+`tests/cases/test_scope_lifetimes.rs`; with the `Array` case turned off they
+fail.
+
 ## Early exits
 
 `return`, `break`, `continue`, the `?? return`/`?? break`/`?? continue` forms
@@ -118,7 +169,7 @@ Run locally on 2026-11-20, on top of `main` at `235c0e1`:
 | `cargo fmt --all -- --check` | Passed |
 | `cargo clippy --workspace --locked --all-targets -- -D warnings` | Passed |
 | `cargo check -p restrict_lang --locked --target wasm32-unknown-unknown --lib` | Passed |
-| `cargo test --workspace --no-fail-fast` | 2195 passed, 0 failed, 16 ignored (plus the 2 explicit ignored example gates below) |
+| `cargo test --workspace --no-fail-fast` | 2211 passed, 0 failed, 16 ignored (plus the 2 explicit ignored example gates below) |
 | `test_release_example_hygiene::standalone_release_examples_compile_through_cli` (ignored gate) | Passed |
 | `test_release_example_hygiene::vscode_release_examples_compile_through_cli` (ignored gate) | Passed |
 | `node scripts/smoke-web-runtime.mjs` | Passed |
@@ -126,7 +177,8 @@ Run locally on 2026-11-20, on top of `main` at `235c0e1`:
 
 The test total covers the whole workspace, including the scope-lifetime
 regressions in `tests/cases/test_scope_lifetimes.rs` and the early-exit and cost
-regressions in `tests/cases/test_scope_early_exit.rs`.
+regressions in `tests/cases/test_scope_early_exit.rs`, and the exit-cost,
+`array_set` and root-narrowing regressions in `tests/cases/test_scope_cost.rs`.
 
 Scope fixtures first parse with no remaining input, typecheck, generate WAT,
 encode and validate Wasm, then execute in wasmi. The temporary-list loop makes
@@ -181,7 +233,15 @@ so differences include unrelated changes to `main` since then (for example, the
 release sizes of three workloads are below the baseline); this document cannot
 separate the two. The comparison needs a baseline built from `main` itself.
 
-Exit code is the main cost. Before the no-allocation and cursor-only exits
+After the invariant-based change, `restrict_bench` (minimum of three runs on a
+noisy machine) gave `scalar-loop` 77959 ns, `recursive-fibonacci` 4660792 ns,
+`record-loop` 665125 ns, and `collection-pipeline` 548709 ns. In wasmi fuel
+(executed instructions), a loop of 2000 temporary strings beside a live
+`List<String>` costs 644479 instructions whether the list has 10 or 1600
+elements; building a list of 1600 strings still copies the new list at every
+exit (about 55 million instructions) because that list is new data.
+
+Exit code was the main cost. Before the no-allocation and cursor-only exits
 described above, the same build measured `scalar-loop` at about 3.5 ms,
 `recursive-fibonacci` at about 60 ms, `record-loop` at about 5.9 ms, and
 `collection-pipeline` at about 4.8 ms, because every loop condition, loop

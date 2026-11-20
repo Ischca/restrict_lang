@@ -1,6 +1,6 @@
 # Name Lifetime Design
 
-**Status**: Direction under discussion. Section 2 is decided. Section 3 is the leading direction and is not final. Nothing in this document is implemented.
+**Status**: Sections 2 and 3 are decided. Section 4 lists what is still open. Nothing in this document is implemented.
 **Discussion date**: 2026-11-20
 **Scope**: How long a name stays usable, how the same value is read more than once, shared and mutable data, and where copying is reduced
 
@@ -90,6 +90,7 @@ These points were decided by the language author during the discussion.
    dedicated builder type remains an option for later.
 7. **The "one statement" rule is dropped.** That rule allowed any number of
    reads inside a single statement.
+8. **The rule in Section 3 is adopted.**
 
 Notation that was shown and rejected: a quote suffix for facts (`text'len`)
 and a ruled line between stages (`━━`). Notation that was set aside for now: a
@@ -97,22 +98,39 @@ fan-out operator (`x |< a, b >| p, q`), `tap { }`, and an unnamed output sink
 (`text { }` with `emit`). Proposals should be written with the existing grammar
 first.
 
-## 3. Leading direction (not final)
+## 3. The rule
 
-> A name can be used once. Inside a scope opened from a value, that value can
-> be used any number of times.
+> A name can be used once. A name that a block receives can be used any number
+> of times inside that block.
 
-The scope is the existing anonymous scope, `value |> { ... }`. The value is
-bound as `it`, or as a named binder with `{ |name| ... }`. When the scope ends,
-the name is gone. `val` bindings and function parameters are used once.
+Three kinds of block receive names:
 
-No syntax is added. The change is one rule: the binder of a scope opened from a
-value may be used more than once inside that scope.
+| Block | Names it receives |
+|---|---|
+| A scope opened from a value, `value \|> { ... }` | `it`, or the binder in `{ \|name\| ... }` |
+| A `match` arm | the names bound by the arm's pattern |
+| A block given to a verb such as `fold` or `map` | its binders, or `it` |
+
+When the block ends, the name is gone. `val` bindings and function parameters
+are used once. To use one of them several times, open a scope from it.
+
+`it` follows the same rule in every block. A rule under which `it` could be
+used many times after `|>` and once inside `map { ... }` was considered and not
+chosen (Section 6).
+
+Several values can open one scope together: `(text, pad) |> { |text, pad| ... }`.
+This is a syntax error today and revises Decision 3 in
+`NAMING_AND_SYNTAX_DECISIONS.md`. The number of binders must match the number
+of values, and `it` is not available in this form.
 
 Because values are immutable (Section 2, point 5), there is no restriction on
-how the binder is used inside the scope. It can be passed to any function,
+how a received name is used inside its block. It can be passed to any function,
 stored, or returned. Several places pointing at the same immutable value is
 safe.
+
+Of the 56 re-binds in Section 1, 15 disappear with no added scope: the 14 that
+re-bind a `match` arm name and the one that re-binds a scope binder. The other
+41 need an opened scope or a scalar field.
 
 A scalar fact of a value should be readable without using the name, in the way
 a scalar field of a record already is. `text.length` is the proposed spelling.
@@ -148,9 +166,9 @@ fun handle: (pool: Pool, logger: Logger, request: Request) -> Response = {
 }
 ```
 
-Leading direction. The grammar is the current grammar, but the checker rejects
-it today because `it` is used twice. `@App` is the function-level context
-binding that the specification lists as future syntax.
+Under the rule. The grammar is the current grammar, but the checker rejects it
+today because `it` is used twice. `@App` is the function-level context binding
+that the specification lists as future syntax.
 
 ```rust
 @App
@@ -180,6 +198,20 @@ The scopes sit side by side. Each one yields a value that the next statement
 binds, so the nesting does not grow. Grouping the reads of one value into one
 scope reorders two steps of the original handler.
 
+A `match` arm and a block given to a verb need no extra scope:
+
+```rust
+users map { it.name + " <" + it.email + ">" }
+
+found match {
+    Some(user) => {
+        (logger, user.name) log_info
+        user.email |> send_welcome
+    }
+    None => { () }
+}
+```
+
 ### Origin
 
 Opening a scope from a value is in the first README of the project
@@ -191,17 +223,12 @@ be called.
 
 ## 4. Open questions
 
-- **`match` arms.** A `match` takes a value, destructures it, and opens a
-  block. Whether names bound by an arm count as binders of a scope opened from
-  a value is undecided. Counting them removes 14 of the 56 re-binds with no
-  extra scope.
-- **Opening one scope from several values.** `(a, b) |> { ... }` is a syntax
-  error today (Decision 3 in `NAMING_AND_SYNTAX_DECISIONS.md`). Of the 31
-  affected functions, 18 read two or three values repeatedly at the same time.
-  Without a way to open them together, those functions nest two or three
-  scopes.
-- **Function parameters.** The leading direction treats them like `val`. The
-  alternative is in Section 6.
+- **Lambda parameters.** A lambda written as `|x| expression` is a function
+  value, not a block given to a verb. Whether its parameters follow the rule
+  for function parameters or the rule for block binders was not discussed.
+- **The grammar for opening one scope from several values.** The form is
+  decided (Section 3). The grammar change and its interaction with argument
+  tuples are not written.
 - **`mut val`.** Whether it is limited to scalars, and whether a `mut val` that
   is never reassigned becomes an error.
 - **Arrays.** Whether arrays become immutable values or a separate type that
@@ -256,7 +283,24 @@ options. None is designed.
 | Once only, with library functions that hand the rest back or split a value | Not chosen as the whole answer. Names such as `value`, `rest`, `first`, `second` multiply, and the library needs a function for each case. It remains the default outside an opened scope. |
 | `with name { ... }` | Superseded. The same idea, but it extends `with` beyond contexts. The value-opened scope needs no new syntax. |
 | Reads allowed inside one statement | Dropped by the author. |
-| Function parameters as scope binders | See below. |
+| Many uses only inside an explicitly opened scope | Not chosen. See below. |
+| Function parameters as scope binders | Not chosen. See below. |
+
+### Many uses only inside an explicitly opened scope
+
+Under this alternative a name bound by a `match` arm or received by a block
+given to a verb is used once, like a `val`. It keeps the lifetime of a name as
+short as possible and puts every place of repeated use behind one construct.
+
+It was not chosen for two reasons. The rule for `it` would depend on the kind
+of block: many uses after `|>`, one use inside `map { ... }`. And in the two
+most common blocks of the language, a writer who uses a received name twice
+would have to choose between destructuring, opening another scope, and
+extracting a function.
+
+In the worked examples the nesting depth was the same under both rules, because
+computed values and parameters need an opened scope either way. The difference
+is limited to short callbacks and `match` arms.
 
 ### Parameters as scope binders
 
@@ -273,7 +317,7 @@ added scope. Five concerns were recorded:
 5. A closure that captures a parameter needs an escape check.
 
 Keeping parameters at one use removes concerns 1 to 3. Concerns 4 and 5 go away
-with immutable values (Section 2, point 5).
+with immutable values (Section 2, point 5). Parameters stay at one use.
 
 ## 7. Evidence
 
@@ -321,8 +365,8 @@ Observations:
 
 This is a proposal, not a commitment.
 
-1. Put the rule in: immutable values, one use per name, any number of uses
-   inside a scope opened from a value. Copying stays as it is today.
+1. Put the rule in: immutable values, one use per name, any number of uses of a
+   received name inside its block. Copying stays as it is today.
 2. Measure where copying costs, with the existing benchmark tooling.
 3. Add the guaranteed optimizations, starting with in-place append to
    accumulators.

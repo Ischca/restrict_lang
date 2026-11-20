@@ -9745,10 +9745,11 @@ impl TypeChecker {
             let mut cur_ty = var.ty.clone();
             self.record_checked_expr_type(current, &cur_ty);
             for (node, field_name) in chain.iter().rev() {
+                // `node` is the base the field is applied to, so its own type
+                // is the type before the field is applied. The outermost
+                // `FieldAccess` is recorded by the caller's wrapper.
+                self.record_checked_expr_type(node, &cur_ty);
                 cur_ty = self.record_field_type(&cur_ty, field_name)?;
-                if node.id != expr.id {
-                    self.record_checked_expr_type(node, &cur_ty);
-                }
             }
 
             if var.mutable {
@@ -13408,6 +13409,84 @@ mod tests {
         let (_, program) = parse_program(input).unwrap();
         let mut checker = TypeChecker::new();
         checker.check_program(&program)
+    }
+
+    /// Every node of `base.child.child.value`, outermost first, with the type
+    /// the checker recorded for it.
+    fn field_chain_facts(root_binding: &str, root_expr: &str) -> Vec<(String, Option<String>)> {
+        let source = format!(
+            r#"
+record N0 {{ value: Int32 }}
+record N1 {{ child: N0 }}
+record N2 {{ child: N1 }}
+
+fun make: () -> N2 = {{
+    N2 {{ child: N1 {{ child: N0 {{ value: 1 }} }} }}
+}}
+
+fun main: () -> Int32 = {{
+    {root_binding}
+    {root_expr}.child.child.value
+}}
+"#
+        );
+        let (_, program) = parse_program(&source).unwrap();
+        let mut checker = TypeChecker::new();
+        checker.check_program(&program).unwrap();
+        let main = program
+            .declarations
+            .iter()
+            .find_map(|decl| match decl {
+                TopDecl::Function(f) if f.name == "main" => Some(f),
+                _ => None,
+            })
+            .unwrap();
+        let mut node = main.body.expr.as_deref().unwrap();
+        let mut facts = Vec::new();
+        loop {
+            let fact = checker
+                .checked_expr_type(node)
+                .map(|ty| format_typed_type(&ty));
+            let label = match &node.kind {
+                ExprKind::FieldAccess(_, field) => format!("field {field}"),
+                _ => "root".to_string(),
+            };
+            facts.push((label, fact));
+            match &node.kind {
+                ExprKind::FieldAccess(inner, _) => node = inner,
+                _ => break,
+            }
+        }
+        facts
+    }
+
+    fn expected_chain(root: &str) -> Vec<(String, Option<String>)> {
+        [
+            ("field value", "Int32"),
+            ("field child", "N0"),
+            ("field child", "N1"),
+            ("root", root),
+        ]
+        .iter()
+        .map(|(label, ty)| (label.to_string(), Some(ty.to_string())))
+        .collect()
+    }
+
+    #[test]
+    fn field_access_chain_records_each_node_with_its_own_type() {
+        let binding = "val root = N2 { child: N1 { child: N0 { value: 1 } } }";
+        assert_eq!(field_chain_facts(binding, "root"), expected_chain("N2"));
+    }
+
+    #[test]
+    fn field_access_chain_on_a_mutable_root_records_each_node_with_its_own_type() {
+        let binding = "mut val root = N2 { child: N1 { child: N0 { value: 1 } } }";
+        assert_eq!(field_chain_facts(binding, "root"), expected_chain("N2"));
+    }
+
+    #[test]
+    fn field_access_chain_on_a_call_result_records_each_node_with_its_own_type() {
+        assert_eq!(field_chain_facts("", "(() make)"), expected_chain("N2"));
     }
 
     #[test]

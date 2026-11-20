@@ -1,0 +1,332 @@
+# Name Lifetime Design
+
+**Status**: Direction under discussion. Section 2 is decided. Section 3 is the leading direction and is not final. Nothing in this document is implemented.
+**Discussion date**: 2026-11-20
+**Scope**: How long a name stays usable, how the same value is read more than once, shared and mutable data, and where copying is reduced
+
+This document records a design discussion about the affine rule.
+`LANGUAGE_SPECIFICATION.md` remains authoritative for implemented language
+behavior. The philosophy that the candidates are judged against is stated in
+the "Language Philosophy" section of the specification.
+
+## 1. The problem
+
+Restrict is affine: a `val` name can be used at most once. The purpose is not
+memory safety by itself. The purpose is to remove a state that most languages
+have: a declared variable stays referenceable for as long as its scope
+continues, even in later code that no longer needs it.
+
+The rule as implemented causes three problems.
+
+1. **Reading a value twice needs an escape hatch.** Checking the length of a
+   string and then using its contents is two uses. Writers re-bind the value as
+   `mut val` to get past the checker.
+2. **`mut val` creates aliases.** Two names can point at the same heap value.
+   Combined with in-place mutation this gives a mutable container that several
+   places can reach.
+3. **Updates copy.** Because aliases may exist, appending to a list or
+   concatenating strings copies the whole value every time.
+
+### Measurements (main at `011e686`, 2026-11-20)
+
+`mut val` in `std/*.rl` and `examples/*.rl`, counted with a regular expression:
+
+| Count | What |
+|---|---|
+| 131 | `mut val` bindings in total |
+| 56 | never reassigned, so they exist only to be read again |
+| 29 | of those 56 re-bind a function parameter |
+| 14 | re-bind a name bound by a `match` arm |
+| 9 | bind the result of an expression |
+| 3 | re-bind another name |
+| 1 | re-binds a scope binder |
+
+The 56 bindings sit in 31 of 525 functions: 13 functions have one, 11 have
+two, and 7 have three.
+
+Facts read from the implementation:
+
+- `$list_append` allocates a new block and copies every element
+  (`src/codegen.rs`). `$string_concat` allocates and copies both operands.
+- `$array_set` writes into the array it is given and returns nothing.
+  `Array<T, N>` is Copy when `T` is Copy (`is_copyable` in
+  `src/type_checker.rs`). A plain `val` array can therefore be mutated in place
+  through several names.
+- A `mut val` assignment such as `b = a` copies the address, not the value.
+
+Checker behavior today, confirmed with the compiler:
+
+| Source | Result |
+|---|---|
+| `text \|> { it \|> string_length }` | accepted |
+| `it` used twice inside that scope | affine violation |
+| a named scope binder `{ \|t\| ... }` used twice | affine violation |
+| a function parameter used twice | affine violation |
+| a `fold` binder used twice | affine violation |
+| two String fields read from one `val` record | affine violation |
+| two Int32 fields read from one `val` record | accepted |
+| a callback or a `while` body that reads an outer immutable String | rejected |
+
+## 2. Decided
+
+These points were decided by the language author during the discussion.
+
+1. **Names stay affine.** A name that remains usable in later code works
+   against the philosophy. Loosening the rule so that names live to the end of
+   their block was considered and not chosen.
+2. **Scalars are exempt by design.** They are common values that exist
+   independently of any program.
+3. **A mutable container that several places can reach through `val` is not
+   acceptable.** The current behavior of Copy arrays with `array_set` is a
+   defect to remove.
+4. **No marker that a writer can add to get past the checker.** This rules out
+   Rust-style borrows and a `view` annotation on parameters. The concern is
+   that a `mut` problem would turn into a `view` problem.
+5. **No language-level distinction between functions that only look at an
+   argument and functions that take it over.** Values are immutable. An update
+   produces a new value. The distinction was only needed to update ordinary
+   values in place, and that goal is moved out of the language rules.
+6. **Copying is reduced by the compiler, not by a rule.** See Section 5. A
+   dedicated builder type remains an option for later.
+7. **The "one statement" rule is dropped.** That rule allowed any number of
+   reads inside a single statement.
+
+Notation that was shown and rejected: a quote suffix for facts (`text'len`)
+and a ruled line between stages (`━━`). Notation that was set aside for now: a
+fan-out operator (`x |< a, b >| p, q`), `tap { }`, and an unnamed output sink
+(`text { }` with `emit`). Proposals should be written with the existing grammar
+first.
+
+## 3. Leading direction (not final)
+
+> A name can be used once. Inside a scope opened from a value, that value can
+> be used any number of times.
+
+The scope is the existing anonymous scope, `value |> { ... }`. The value is
+bound as `it`, or as a named binder with `{ |name| ... }`. When the scope ends,
+the name is gone. `val` bindings and function parameters are used once.
+
+No syntax is added. The change is one rule: the binder of a scope opened from a
+value may be used more than once inside that scope.
+
+Because values are immutable (Section 2, point 5), there is no restriction on
+how the binder is used inside the scope. It can be passed to any function,
+stored, or returned. Several places pointing at the same immutable value is
+safe.
+
+A scalar fact of a value should be readable without using the name, in the way
+a scalar field of a record already is. `text.length` is the proposed spelling.
+With that, the common case of "check the length, then use the contents" needs
+no scope.
+
+Long-lived shared things, such as configuration, a connection pool, or a
+logger, live in a `with` context and not in local names.
+
+### Example
+
+Current Restrict. This compiles and runs today. The three `mut val` bindings
+are never reassigned.
+
+```rust
+fun handle: (pool: Pool, logger: Logger, request: Request) -> Response = {
+    val Request { path, headers, body } = request
+    mut val hs = headers
+    mut val text = body
+    val content_type = hs["content-type"] ?? ""
+    (content_type != "application/json") then {
+        return Response { status: 415, body: "unsupported media type" }
+    }
+    ((text |> string_length) > 4096) then {
+        return Response { status: 413, body: "payload too large" }
+    }
+    val trace = hs["x-trace"] ?? "-"
+    val user_id = text |> parse_user_id ?? return Response { status: 400, body: "bad request" }
+    val user = (pool, user_id) pool_find_user ?? return Response { status: 404, body: "not found" }
+    mut val name = user.name
+    (logger, "[" + trace + "] found user " + name) log_info
+    Response { status: 200, body: path + ": hello, " + name }
+}
+```
+
+Leading direction. The grammar is the current grammar, but the checker rejects
+it today because `it` is used twice. `@App` is the function-level context
+binding that the specification lists as future syntax.
+
+```rust
+@App
+fun handle: (request: Request) -> Response = {
+    val Request { path, headers, body } = request
+    val trace = headers |> {
+        ((it, "content-type") smap_get ?? "") != "application/json" then {
+            return Response { status: 415, body: "unsupported media type" }
+        }
+        (it, "x-trace") smap_get ?? "-"
+    }
+    val user_id = body |> {
+        (it |> string_length) > 4096 then {
+            return Response { status: 413, body: "payload too large" }
+        }
+        it |> parse_user_id ?? return Response { status: 400, body: "bad request" }
+    }
+    val user = (pool, user_id) pool_find_user ?? return Response { status: 404, body: "not found" }
+    user.name |> {
+        (logger, "[" + trace + "] found user " + it) log_info
+        Response { status: 200, body: path + ": hello, " + it }
+    }
+}
+```
+
+The scopes sit side by side. Each one yields a value that the next statement
+binds, so the nesting does not grow. Grouping the reads of one value into one
+scope reorders two steps of the original handler.
+
+### Origin
+
+Opening a scope from a value is in the first README of the project
+(2023-11-08, commit `9a19325`). That README calls the language scope-based,
+states that every function is a scope, and shows `scopeA { numA print }`,
+`scopeA + scopeB { ... }`, and a block that receives the result of a call. It
+also has a section on restricted scopes, in which only permitted functions can
+be called.
+
+## 4. Open questions
+
+- **`match` arms.** A `match` takes a value, destructures it, and opens a
+  block. Whether names bound by an arm count as binders of a scope opened from
+  a value is undecided. Counting them removes 14 of the 56 re-binds with no
+  extra scope.
+- **Opening one scope from several values.** `(a, b) |> { ... }` is a syntax
+  error today (Decision 3 in `NAMING_AND_SYNTAX_DECISIONS.md`). Of the 31
+  affected functions, 18 read two or three values repeatedly at the same time.
+  Without a way to open them together, those functions nest two or three
+  scopes.
+- **Function parameters.** The leading direction treats them like `val`. The
+  alternative is in Section 6.
+- **`mut val`.** Whether it is limited to scalars, and whether a `mut val` that
+  is never reassigned becomes an error.
+- **Arrays.** Whether arrays become immutable values or a separate type that
+  only one name can hold.
+- **Resources.** A file or a connection must not be used twice inside an opened
+  scope, for example closed twice. The type author would declare such a type
+  as not duplicable. The mechanism is not designed.
+- **Program-defined enums.** They are Copy by structure today. Whether a name
+  bound to a program-defined enum value should be used once by default is
+  undecided.
+- **Closures.** A closure that captures a shared value has not been exercised.
+  The checker rejects such captures today.
+- **State inside a context.** A connection pool holds mutable state and is
+  shared by every request. How that is expressed is not designed.
+
+## 5. Reducing copies
+
+The rule gives the compiler the fact it needs. Outside an opened scope a value
+has exactly one name, so updating it in place cannot be observed.
+
+Candidates, in the order they are expected to matter:
+
+1. Append in place to a `fold` accumulator and to a reassigned `mut val`.
+2. Fuse pipelines such as `map` then `filter`, so that intermediate lists are
+   not built. An intermediate value in a pipe has no name and cannot be
+   observed.
+3. Share an immutable value that is used at two places instead of copying it.
+4. Represent a string as an address and a length, so that a substring does not
+   copy.
+
+The weakness is that performance stops being readable from the source. Opening
+a scope on an accumulator removes the guarantee that it has one name, and an
+append becomes a full copy with no change in behavior. Two measures are
+proposed and not yet decided:
+
+- Specify the optimizations that are guaranteed, by the shape of the code that
+  triggers them.
+- Have the compiler report where a full copy happens and why.
+
+Across a function call the callee cannot tell whether its argument has one
+name. Specializing functions, passing a flag, or whole-program analysis are the
+options. None is designed.
+
+## 6. Alternatives considered
+
+| Alternative | Outcome |
+|---|---|
+| Rust-style borrows, or `view` on parameters | Rejected. A marker to add when the checker complains. |
+| Freely copyable strings and data | Not chosen. Names stay usable to the end of the block. |
+| Annotations on a binding for its use count or end point | Not pursued. |
+| Reads allowed any number of times until the block ends | Not chosen. Lifetime grows. The code is close to Kotlin or TypeScript. |
+| Once only, with library functions that hand the rest back or split a value | Not chosen as the whole answer. Names such as `value`, `rest`, `first`, `second` multiply, and the library needs a function for each case. It remains the default outside an opened scope. |
+| `with name { ... }` | Superseded. The same idea, but it extends `with` beyond contexts. The value-opened scope needs no new syntax. |
+| Reads allowed inside one statement | Dropped by the author. |
+| Function parameters as scope binders | See below. |
+
+### Parameters as scope binders
+
+Treating parameters, `match` arm names, scope binders, and `it` as readable any
+number of times within their scope would remove 44 of the 56 re-binds with no
+added scope. Five concerns were recorded:
+
+1. A parameter name stays usable to the end of the function.
+2. For parameters the result is the same as allowing reads until the block
+   ends. A handler can read `request.headers` anywhere without opening a scope.
+3. The same value follows different rules as a `val` and as a parameter, so
+   extracting or inlining a function changes what the checker accepts.
+4. Whether a function takes over its parameter does not show in the signature.
+5. A closure that captures a parameter needs an escape check.
+
+Keeping parameters at one use removes concerns 1 to 3. Concerns 4 and 5 go away
+with immutable values (Section 2, point 5).
+
+## 7. Evidence
+
+### Shared immutable values are handled correctly
+
+Twenty programs aliased one string through `mut val` and were run on the
+`wasm-core` target in the default and `--release` builds. Covered: two record
+fields, three list elements, a block result together with an outer binding,
+two parameters of one call, two nested function returns, `map`, a loop that
+re-creates the alias every iteration, a loop that replaces one name while an
+older alias stays live, `fold` results that point into the input list, `break`,
+and an early `return`. All produced the expected values.
+
+Promotion at scope exit copies a shared string once. Eight aliases of one
+80-byte string peaked at 140 bytes; eight distinct strings peaked at 728 bytes.
+One hundred strings with four aliases each ran in a 24576-byte arena, where 400
+distinct strings ran out of capacity.
+
+Not covered: closures that capture a shared value, `with` contexts, the
+`wasip1` target, and the Component boundary. This was testing by execution, not
+a proof.
+
+### Worked examples
+
+Four tasks were written in current Restrict, in each candidate, and in Kotlin,
+Go, Rust, and TypeScript in a procedural and an idiomatic style: padding a
+string, an HTTP handler, a log summary, and starting a long-running server.
+The current Restrict versions were compiled and run. Rust, Go, and TypeScript
+were executed. Kotlin was not verified.
+
+Observations:
+
+- The log summary in current Restrict has nine `mut val` bindings, five of
+  them never reassigned.
+- Starting a server cannot register a handler today, because a function cannot
+  capture the pool. In every candidate that task is written with a context and
+  the name rule does not come into play.
+- Idiomatic Kotlin and TypeScript for the log summary are a single expression
+  with no named intermediate values. Idiomatic Rust for the handler starts by
+  destructuring the request, which ends that name.
+- The handler stays procedural in every language: checks in order, leaving
+  early.
+
+## 8. Order of work
+
+This is a proposal, not a commitment.
+
+1. Put the rule in: immutable values, one use per name, any number of uses
+   inside a scope opened from a value. Copying stays as it is today.
+2. Measure where copying costs, with the existing benchmark tooling.
+3. Add the guaranteed optimizations, starting with in-place append to
+   accumulators.
+4. Consider a builder type if that is not enough.
+
+The optimizations need checked type information to reach code generation, so
+they follow the typed IR work in `TYPED_IR_DESIGN.md`.

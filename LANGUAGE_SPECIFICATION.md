@@ -6,6 +6,25 @@ This document is the **single authoritative specification** for Restrict Languag
 
 ## Language Philosophy
 
+Restrict means restriction. A design is fixed firmly upstream. Downstream and
+leaf code then works with a restricted API, in the broad sense of everything
+that code can reach. With few choices left, code can be written without
+hesitation, in a way that is close to deterministic.
+
+Affine types exist to serve this goal. In most languages a declared variable
+stays referenceable for as long as its scope continues, even in later code that
+no longer needs it. Restrict aims to remove that state: leaving a name usable
+in later code works against the philosophy.
+
+Scalar values are exempt by design. They are common values that exist
+independently of any program, so reusing one leaves nothing program-specific
+within reach. Mutable bindings, and non-scalar Copy values such as payload-free
+enums, are current exceptions.
+
+New language features are judged against this philosophy: a feature should
+reduce the choices open to downstream code, not add to them. The design record
+for how long a name stays usable is `docs/NAME_LIFETIME_DESIGN.md`.
+
 - **OSV (Object-Subject-Verb)**: Natural function composition: `value |> function`
 - **Affine Types**: Each variable can be used at most once (unless marked mutable)
 - **Temporal Affine Types (TAT)**: Planned/experimental automatic resource cleanup with temporal scopes; outside the default v0.0.1 gate

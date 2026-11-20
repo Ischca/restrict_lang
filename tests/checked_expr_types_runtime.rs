@@ -189,3 +189,210 @@ export fun run: () -> Int64 = {
 "#;
     assert_eq!(call_i64(source, "run", &[]), 4_000_000_002 + 4_000_000_003);
 }
+
+const WRAP_TWICE: &str = r#"
+fun wrap_twice: <T>(value: T, fallback: T, keep: Boolean) -> T = {
+    val boxed = (value) Option::Some
+    val checked = boxed match {
+        Some(inner) => { keep then { (inner) Result::Ok } else { ("dropped") Result::Err } }
+        None => { ("empty") Result::Err }
+    }
+    checked match {
+        Ok(v) => { v }
+        Err(message) => { fallback }
+    }
+}
+"#;
+
+#[test]
+fn generic_body_with_option_and_result_locals_at_int64() {
+    let source = format!(
+        r#"{WRAP_TWICE}
+export fun run: () -> Int64 = {{
+    val wide: Int64 = 4000000000
+    (wide, 9 as Int64, true) wrap_twice
+}}
+export fun run_dropped: () -> Int64 = {{
+    val wide: Int64 = 4000000000
+    (wide, 9 as Int64, false) wrap_twice
+}}
+"#
+    );
+    assert_eq!(call_i64(&source, "run", &[]), 4_000_000_000);
+    assert_eq!(call_i64(&source, "run_dropped", &[]), 9);
+}
+
+#[test]
+fn generic_body_with_option_and_result_locals_at_string() {
+    let source = format!(
+        r#"{WRAP_TWICE}
+export fun run: () -> Int32 = {{
+    val kept = ("kept", "fallback", true) wrap_twice
+    kept == "kept" then {{ 1 }} else {{ 0 }}
+}}
+export fun run_dropped: () -> Int32 = {{
+    val kept = ("kept", "fallback", false) wrap_twice
+    kept == "fallback" then {{ 1 }} else {{ 0 }}
+}}
+"#
+    );
+    assert_eq!(call_i32(&source, "run"), 1);
+    assert_eq!(call_i32(&source, "run_dropped"), 1);
+}
+
+#[test]
+fn one_generic_function_at_two_types_with_option_and_list_locals() {
+    let source = r#"
+fun pick: <T>(value: T, fallback: T) -> T = {
+    val maybe = (value) Option::Some
+    maybe match {
+        Some(inner) => { inner }
+        None => { fallback }
+    }
+}
+
+fun pair_count: <T>(first: T, second: T) -> Int32 = {
+    val items = [first, second]
+    (items) list_length
+}
+
+export fun run: () -> Int64 = {
+    val wide: Int64 = 4000000000
+    val text = ("text", "other") pick
+    val count = ("a", "b") pair_count
+    val wide_count = (wide, wide) pair_count
+    val picked: Int64 = (wide, 1 as Int64) pick
+    (text == "text") then { picked + (count + wide_count) as Int64 } else { 0 as Int64 }
+}
+"#;
+    assert_eq!(call_i64(source, "run", &[]), 4_000_000_004);
+}
+
+#[test]
+fn lambda_in_a_generic_body_uses_a_t_typed_value() {
+    let source = r#"
+fun choose: <T>(value: T, other: T) -> T = {
+    val pick = |flag: Boolean| flag then { value } else { other }
+    (true) pick
+}
+
+export fun run: () -> Int64 = {
+    val wide: Int64 = 4000000000
+    (wide, 1 as Int64) choose
+}
+"#;
+    assert_eq!(call_i64(source, "run", &[]), 4_000_000_000);
+}
+
+#[test]
+fn nested_generic_calls_reuse_the_type_parameter_name_at_different_types() {
+    let source = r#"
+fun inner: <T>(value: T, fallback: T) -> T = {
+    val boxed = (value) Option::Some
+    boxed match {
+        Some(v) => { v }
+        None => { fallback }
+    }
+}
+
+fun outer: <T>(value: T, fallback: T) -> T = {
+    val text = ("abc", "def") inner
+    (text == "abc") then { (value, fallback) inner } else { (fallback, value) inner }
+}
+
+export fun run: () -> Int64 = {
+    val wide: Int64 = 4000000000
+    (wide, 5 as Int64) outer
+}
+"#;
+    assert_eq!(call_i64(source, "run", &[]), 4_000_000_000);
+}
+
+#[test]
+fn recursive_generic_function_keeps_one_substitution_per_specialization() {
+    let source = r#"
+fun count_down: <T>(value: T, fallback: T, n: Int32) -> T = {
+    (n == 0) then { value } else { (value, fallback, n - 1) count_down }
+}
+
+export fun run: () -> Int64 = {
+    val wide: Int64 = 4000000000
+    val text = ("end", "unused", 3) count_down
+    (text == "end") then { (wide, 1 as Int64, 4) count_down } else { 0 as Int64 }
+}
+"#;
+    assert_eq!(call_i64(source, "run", &[]), 4_000_000_000);
+}
+
+#[test]
+fn annotated_generic_locals_feed_a_second_generic_call() {
+    let source = r#"
+fun inner: <T>(value: T, spare: T, first: Boolean) -> T = {
+    val pair = (value) Option::Some
+    pair match {
+        Some(v) => { first then { v } else { spare } }
+        None => { spare }
+    }
+}
+fun outer: <T>(value: T, other: T) -> Int32 = {
+    val one: List<T> = [value]
+    val two: List<T> = [other]
+    val picked = (one, two, false) inner
+    (picked) list_length
+}
+export fun run: () -> Int64 = {
+    val a = (4000000000, 5 as Int64) outer
+    val b = ("x", "y") outer
+    ((a + b) as Int64) + ((7 as Int64, 8 as Int64, true) inner)
+}
+"#;
+    assert_eq!(call_i64(source, "run", &[]), 9);
+}
+
+#[test]
+fn annotated_generic_locals_of_t_option_list_and_result_at_three_types() {
+    let source = r#"
+fun annotated: <T>(value: T, other: T) -> Int32 = {
+    val kept: T = value
+    val maybe: Option<T> = (other) Option::Some
+    val items: List<T> = [kept]
+    val checked: Result<T, String> = ("n") Result::Err
+    val count = (items) list_length
+    val some_points = maybe match {
+        Some(v) => { 10 }
+        None => { 0 }
+    }
+    val result_points = checked match {
+        Ok(v) => { 100 }
+        Err(message) => { 1000 }
+    }
+    count + some_points + result_points
+}
+
+export fun run: () -> Int32 = {
+    val wide: Int64 = 4000000000
+    val int64_points = (wide, 1 as Int64) annotated
+    val float_points = (1.5, 2.5) annotated
+    val string_points = ("a", "b") annotated
+    int64_points + float_points + string_points
+}
+"#;
+    assert_eq!(call_i32(source, "run"), 3 * 1011);
+}
+
+#[test]
+fn lambda_in_a_generic_body_with_an_annotated_t_parameter() {
+    let source = r#"
+fun apply_keep: <T>(value: T, other: T) -> T = {
+    val keep = |x: T| x
+    (value) keep
+}
+
+export fun run: () -> Int64 = {
+    val wide: Int64 = 4000000000
+    val text = ("kept", "other") apply_keep
+    (text == "kept") then { (wide, 1 as Int64) apply_keep } else { 0 as Int64 }
+}
+"#;
+    assert_eq!(call_i64(source, "run", &[]), 4_000_000_000);
+}

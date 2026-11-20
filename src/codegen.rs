@@ -411,6 +411,11 @@ pub struct WasmCodeGen {
     /// absent on the legacy `generate` path. `checked_expr_source_type` reads
     /// it, and the three `infer_expr_*` entry points ask that first.
     checked_expr_types: Option<Arc<BTreeMap<NodeId, FinalType>>>,
+    /// Generic function bodies being generated for a specific specialization,
+    /// innermost last. Each record lets a checked fact that mentions the
+    /// function's type parameters be read as a concrete type, but only for
+    /// nodes inside that function's body.
+    generic_body_scopes: Vec<GenericBodyScope>,
     /// Generated WAT code output
     output: String,
     /// Next available arena address
@@ -526,6 +531,14 @@ enum WasmType {
     F64,
 }
 
+/// A generic function body under generation for one specialization.
+struct GenericBodyScope {
+    /// Smallest and largest `NodeId` of the declaration's body.
+    node_range: (NodeId, NodeId),
+    type_params: Vec<String>,
+    substitution: HashMap<String, Type>,
+}
+
 /// Why `checked_expr_source_type_lookup` has no answer for an expression.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CheckedExprTypeMiss {
@@ -535,8 +548,12 @@ enum CheckedExprTypeMiss {
     DummyId,
     /// The checker recorded no finalized fact for this node.
     NoFact,
-    /// The fact mentions a type parameter, so it is not one concrete type.
+    /// The fact mentions a type parameter and no generic specialization being
+    /// generated contains this node.
     NotMonomorphic,
+    /// The node is inside a specialization being generated, but its fact
+    /// cannot be turned into a concrete type with that substitution.
+    SubstitutionFailed,
     /// The fact has no source-type form.
     ConversionFailed(&'static str),
 }
@@ -603,6 +620,7 @@ impl WasmCodeGen {
             next_mem_offset: 1024, // Start at 1024 to leave room for other data
             current_function: None,
             checked_expr_types: None,
+            generic_body_scopes: Vec::new(),
             output: String::new(),
             next_arena_addr: 0x8000, // Arena starts at 32KB
             default_arena: None,
@@ -9295,10 +9313,66 @@ impl WasmCodeGen {
             return Err(CheckedExprTypeMiss::NoFact);
         };
         if !fact.is_monomorphic() {
-            return Err(CheckedExprTypeMiss::NotMonomorphic);
+            return self.checked_expr_source_type_substituted(expr);
         }
         Self::source_type_from_checked(fact.as_typed_type())
             .map_err(CheckedExprTypeMiss::ConversionFailed)
+    }
+
+    /// The fact for a node of a generic function body, read through the
+    /// substitution of the specialization being generated. The innermost
+    /// scope whose body contains the node's id is the only one consulted, so a
+    /// substitution is never applied to nodes of another function even when
+    /// both use the same type parameter names. No scope, no fact, or an
+    /// unresolved result is a miss.
+    fn checked_expr_source_type_substituted(
+        &self,
+        expr: &Expr,
+    ) -> Result<Type, CheckedExprTypeMiss> {
+        let Some(table) = self.checked_expr_types.as_ref() else {
+            return Err(CheckedExprTypeMiss::NoTable);
+        };
+        if expr.id == NodeId::DUMMY {
+            return Err(CheckedExprTypeMiss::DummyId);
+        }
+        let Some(fact) = table.get(&expr.id) else {
+            return Err(CheckedExprTypeMiss::NoFact);
+        };
+        let Some(scope) = self
+            .generic_body_scopes
+            .iter()
+            .rev()
+            .find(|scope| scope.node_range.0 <= expr.id && expr.id <= scope.node_range.1)
+        else {
+            return Err(CheckedExprTypeMiss::NotMonomorphic);
+        };
+        let generic = Self::source_type_from_checked(fact.as_typed_type())
+            .map_err(CheckedExprTypeMiss::ConversionFailed)?;
+        let concrete =
+            Self::substitute_source_type_params(&generic, &scope.type_params, &scope.substitution)
+                .ok_or(CheckedExprTypeMiss::SubstitutionFailed)?;
+        if Self::source_type_mentions_any(&concrete, &scope.type_params) {
+            return Err(CheckedExprTypeMiss::SubstitutionFailed);
+        }
+        Ok(concrete)
+    }
+
+    fn source_type_mentions_any(ty: &Type, names: &[String]) -> bool {
+        match ty {
+            Type::Named(name) | Type::Temporal(name, _) => names.iter().any(|n| n == name),
+            Type::Generic(name, params) => {
+                names.iter().any(|n| n == name)
+                    || params
+                        .iter()
+                        .any(|p| Self::source_type_mentions_any(p, names))
+            }
+            Type::Function(params, ret) => {
+                params
+                    .iter()
+                    .any(|p| Self::source_type_mentions_any(p, names))
+                    || Self::source_type_mentions_any(ret, names)
+            }
+        }
     }
 
     /// `Some` only when a monomorphic checker fact exists for this exact node
@@ -10879,13 +10953,10 @@ impl WasmCodeGen {
     fn variant_payload_wasm_type(&self, ty: Option<&Type>) -> Result<WasmType, CodeGenError> {
         match ty {
             Some(ty) => self.convert_type(ty),
-            // KNOWN LIMITATION: the payload type is unknown when the scrutinee
-            // has no source type, for example the `Err` side of an unannotated
-            // `val result = (1) Result::Ok`. Pointer payloads (lists, strings,
-            // records) are correct as i32, but an `Int64` or `Float64` payload
-            // ends up with an invalid i32 ABI. Resolving it needs the payload
-            // type from the match arms, which codegen does not infer yet.
-            None => Ok(WasmType::I32),
+            None => Err(CodeGenError::CannotInferType(
+                "the payload type of a variant pattern or constructor (Some, Ok, Err, or an enum payload) is unknown: the matched value has no known source type, so its Wasm layout cannot be chosen; add a type annotation to the value being matched"
+                    .to_string(),
+            )),
         }
     }
 
@@ -16177,7 +16248,12 @@ impl WasmCodeGen {
             temporal_constraints: func.temporal_constraints.clone(),
             params: specialized_params,
             return_type: specialized_return_type,
-            body: func.body.clone(),
+            body: Self::specialize_body_types(
+                &func.body,
+                function_name,
+                &source_sig.type_params,
+                &substitution,
+            )?,
         };
 
         self.register_function_signature(&specialized_func)?;
@@ -16185,7 +16261,19 @@ impl WasmCodeGen {
 
         let outer_output = std::mem::take(&mut self.output);
         let outer_current_function = self.current_function.clone();
+        let scope = block_node_id_range(&func.body).map(|node_range| GenericBodyScope {
+            node_range,
+            type_params: source_sig.type_params.clone(),
+            substitution: substitution.clone(),
+        });
+        let scope_pushed = scope.is_some();
+        if let Some(scope) = scope {
+            self.generic_body_scopes.push(scope);
+        }
         let result = self.generate_function(&specialized_func);
+        if scope_pushed {
+            self.generic_body_scopes.pop();
+        }
         let generated_function = std::mem::take(&mut self.output);
         self.output = outer_output;
         self.current_function = outer_current_function;
@@ -16193,6 +16281,30 @@ impl WasmCodeGen {
         self.lambda_functions.push(generated_function);
 
         Ok(specialized_name)
+    }
+
+    /// A copy of a generic body in which every type written inside it has the
+    /// function's type parameters replaced. Only `Type` fields change, so every
+    /// `NodeId` (and with it the checked facts and the scope range) is kept.
+    fn specialize_body_types(
+        body: &BlockExpr,
+        function_name: &str,
+        type_params: &[String],
+        substitution: &HashMap<String, Type>,
+    ) -> Result<BlockExpr, CodeGenError> {
+        let mut specialized = body.clone();
+        try_map_block_types_mut(&mut specialized, &mut |ty| {
+            *ty = Self::substitute_source_type_params(ty, type_params, substitution).ok_or_else(
+                || {
+                    CodeGenError::UnsupportedFeature(format!(
+                        "generic function '{}' has an unresolved type '{}' in its body",
+                        function_name, ty
+                    ))
+                },
+            )?;
+            Ok(())
+        })?;
+        Ok(specialized)
     }
 
     fn generate_component_generic_specializations(&mut self) -> Result<(), CodeGenError> {
@@ -25401,6 +25513,162 @@ export fun main: () -> Int32 = {
         // the same. Programs where they differ are pinned by
         // tests/checked_expr_types_runtime.rs.
         assert_eq!(wat, legacy);
+    }
+
+    const GENERIC_SOURCE: &str = r#"
+fun first: <T>(value: T) -> T = {
+    value
+}
+
+fun second: <T>(value: T) -> T = {
+    value
+}
+
+export fun main: () -> Int32 = {
+    1
+}
+"#;
+
+    fn scope_for(program: &crate::ast::Program, name: &str, ty: &str) -> super::GenericBodyScope {
+        let function = program
+            .declarations
+            .iter()
+            .find_map(|decl| match WasmCodeGen::decl_codegen_item(decl) {
+                TopDecl::Function(function) if function.name == name => Some(function),
+                _ => None,
+            })
+            .expect("function should exist");
+        super::GenericBodyScope {
+            node_range: crate::ast::block_node_id_range(&function.body).expect("ids"),
+            type_params: vec!["T".to_string()],
+            substitution: HashMap::from([("T".to_string(), Type::Named(ty.to_string()))]),
+        }
+    }
+
+    #[test]
+    fn specializing_a_body_substitutes_every_written_type_and_keeps_node_ids() {
+        // `as T` cannot type-check (casts are numeric), so this body is only
+        // parsed: it exercises each syntactic position that can name a type.
+        let source = r#"
+fun body: <T>(value: T) -> T = {
+    val kept: List<T> = [value]
+    val inside = then_marker then {
+        val nested: Option<T> = ()
+    } else { () }
+    val convert = |x: T| x as T
+    val matched = value match {
+        _ => {
+            val deep: Result<T, String> = ()
+        }
+    }
+    value
+}
+"#;
+        let (remaining, program) = parse_program(source).expect("source should parse");
+        assert!(remaining.trim().is_empty(), "unparsed: {remaining:?}");
+        let function = program
+            .declarations
+            .iter()
+            .find_map(|decl| match decl {
+                TopDecl::Function(function) => Some(function),
+                _ => None,
+            })
+            .expect("function");
+        let substitution = HashMap::from([("T".to_string(), Type::Named("Int64".to_string()))]);
+        let specialized = WasmCodeGen::specialize_body_types(
+            &function.body,
+            "body",
+            &["T".to_string()],
+            &substitution,
+        )
+        .expect("substitution succeeds");
+
+        let mut renamed = program.clone();
+        for decl in &mut renamed.declarations {
+            if let TopDecl::Function(function) = decl {
+                function.body = specialized.clone();
+            }
+        }
+        assert_eq!(collect_node_ids(&renamed), collect_node_ids(&program));
+        let rendered = format!("{specialized:?}");
+        assert!(!rendered.contains("Named(\"T\")"), "T survived: {rendered}");
+        for expected in ["Int64", "List", "Option", "Result"] {
+            assert!(rendered.contains(expected), "missing {expected}");
+        }
+        // The rewrite touches only types: the annotations that did not
+        // mention T stay as written.
+        assert!(rendered.contains("\"String\""));
+
+        // An unresolvable parameter is an error naming the function and type.
+        let error = WasmCodeGen::specialize_body_types(
+            &function.body,
+            "body",
+            &["T".to_string()],
+            &HashMap::new(),
+        )
+        .expect_err("a missing substitution must fail");
+        let message = error.to_string();
+        assert!(
+            message.contains("body") && message.contains('T'),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn generic_scope_lookup_uses_the_innermost_scope_that_contains_the_node() {
+        let (remaining, program) = parse_program(GENERIC_SOURCE).expect("source should parse");
+        assert!(remaining.trim().is_empty());
+        let mut checker = TypeChecker::new();
+        checker.check_program(&program).expect("type check");
+        let checked = build_checked_ir(&program, &checker).expect("checked IR");
+        let first = function_tail(&program, "first");
+        let second = function_tail(&program, "second");
+
+        let mut codegen = WasmCodeGen::new();
+        codegen.checked_expr_types = Some(checked.checked_expr_types_handle());
+        let named = |name: &str| Some(Type::Named(name.to_string()));
+
+        // Generic fact, no scope: a miss.
+        assert_eq!(
+            codegen.checked_expr_source_type_lookup(first),
+            Err(CheckedExprTypeMiss::NotMonomorphic)
+        );
+
+        // The same type parameter name bound differently in two functions:
+        // each substitution applies only to its own function's nodes, even
+        // when the other scope is innermost.
+        codegen
+            .generic_body_scopes
+            .push(scope_for(&program, "first", "Int64"));
+        codegen
+            .generic_body_scopes
+            .push(scope_for(&program, "second", "String"));
+        assert_eq!(codegen.checked_expr_source_type(first), named("Int64"));
+        assert_eq!(codegen.checked_expr_source_type(second), named("String"));
+        codegen.generic_body_scopes.clear();
+
+        // A nested specialization of the same function: innermost wins.
+        codegen
+            .generic_body_scopes
+            .push(scope_for(&program, "first", "Int64"));
+        codegen
+            .generic_body_scopes
+            .push(scope_for(&program, "first", "String"));
+        assert_eq!(codegen.checked_expr_source_type(first), named("String"));
+        codegen.generic_body_scopes.pop();
+        assert_eq!(codegen.checked_expr_source_type(first), named("Int64"));
+        // A scope of another function never answers for this node.
+        assert_eq!(codegen.checked_expr_source_type(second), None);
+
+        // An incomplete substitution is a miss, never a guess.
+        let mut incomplete = scope_for(&program, "first", "Int64");
+        incomplete.substitution.clear();
+        codegen.generic_body_scopes.clear();
+        codegen.generic_body_scopes.push(incomplete);
+        assert_eq!(
+            codegen.checked_expr_source_type_lookup(first),
+            Err(CheckedExprTypeMiss::SubstitutionFailed)
+        );
     }
 
     #[test]

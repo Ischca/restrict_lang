@@ -1499,6 +1499,101 @@ fn visit_expr_subtree_mut(expr: &mut Expr, is_callee: bool, f: &mut impl FnMut(&
     }
 }
 
+/// Apply `f` to every `Type` written inside a function body: binding
+/// annotations, lambda parameter annotations and cast targets. Only `Type`
+/// fields change; the expression structure and every `NodeId` are untouched.
+/// The first error stops the walk and is returned.
+///
+/// These are all the positions in the AST where an expression body can name a
+/// type. Record literals, calls, patterns and variant paths carry names but no
+/// type arguments, lambdas have no return annotation or type parameters, and a
+/// body cannot declare a nested function, so no body can introduce a type
+/// parameter of its own.
+pub fn try_map_block_types_mut<E>(
+    block: &mut BlockExpr,
+    f: &mut impl FnMut(&mut Type) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut result: Result<(), E> = Ok(());
+    map_binding_types(block, f, &mut result);
+    visit_block_exprs_mut(block, &mut |expr, _| {
+        if result.is_err() {
+            return;
+        }
+        match &mut expr.kind {
+            ExprKind::Cast(cast) => result = f(&mut cast.target),
+            ExprKind::Lambda(lambda) => {
+                for param in &mut lambda.params {
+                    if let Some(ty) = &mut param.type_annotation {
+                        if result.is_ok() {
+                            result = f(ty);
+                        }
+                    }
+                }
+            }
+            ExprKind::Block(block) => map_binding_types(block, f, &mut result),
+            ExprKind::Then(then) => {
+                map_binding_types(&mut then.then_block, f, &mut result);
+                for (_, block) in &mut then.else_ifs {
+                    map_binding_types(block, f, &mut result);
+                }
+                if let Some(block) = &mut then.else_block {
+                    map_binding_types(block, f, &mut result);
+                }
+            }
+            ExprKind::While(while_expr) => map_binding_types(&mut while_expr.body, f, &mut result),
+            ExprKind::Match(match_expr) => {
+                for arm in &mut match_expr.arms {
+                    map_binding_types(&mut arm.body, f, &mut result);
+                }
+            }
+            ExprKind::With(with) => map_binding_types(&mut with.body, f, &mut result),
+            ExprKind::WithLifetime(with) => map_binding_types(&mut with.body, f, &mut result),
+            ExprKind::IntLit(_)
+            | ExprKind::FloatLit(_)
+            | ExprKind::StringLit(_)
+            | ExprKind::CharLit(_)
+            | ExprKind::BoolLit(_)
+            | ExprKind::Unit
+            | ExprKind::Ident(_)
+            | ExprKind::VariantRef(_)
+            | ExprKind::RecordLit(_)
+            | ExprKind::Clone(_)
+            | ExprKind::Freeze(_)
+            | ExprKind::PrototypeClone(_)
+            | ExprKind::Break
+            | ExprKind::Continue
+            | ExprKind::Return(_)
+            | ExprKind::Call(_)
+            | ExprKind::Binary(_)
+            | ExprKind::Unary(_)
+            | ExprKind::Pipe(_)
+            | ExprKind::FieldAccess(..)
+            | ExprKind::ListLit(_)
+            | ExprKind::RangeLit(_)
+            | ExprKind::ArrayLit(_)
+            | ExprKind::Await(_)
+            | ExprKind::Spawn(_) => {}
+        }
+    });
+    result
+}
+
+fn map_binding_types<E>(
+    block: &mut BlockExpr,
+    f: &mut impl FnMut(&mut Type) -> Result<(), E>,
+    result: &mut Result<(), E>,
+) {
+    for stmt in &mut block.statements {
+        if let Stmt::Binding(binding) = stmt {
+            if let Some(ty) = &mut binding.type_annotation {
+                if result.is_ok() {
+                    *result = f(ty);
+                }
+            }
+        }
+    }
+}
+
 /// Collect every node id in the same deterministic order used by
 /// `assign_node_ids`. Intended for tests and validators.
 pub fn collect_node_ids(program: &Program) -> Vec<NodeId> {
@@ -1526,6 +1621,18 @@ fn collect_top_decl_ids(decl: &TopDecl, ids: &mut Vec<NodeId>) {
         TopDecl::Export(export) => collect_top_decl_ids(&export.item, ids),
         TopDecl::Record(_) | TopDecl::Enum(_) | TopDecl::Form(_) | TopDecl::Context(_) => {}
     }
+}
+
+/// Smallest and largest non-dummy `NodeId` among the expressions of a block,
+/// or `None` when it has none. Numbering is pre-order and dense per program,
+/// so the range of one function body contains no id of another declaration.
+pub fn block_node_id_range(block: &BlockExpr) -> Option<(NodeId, NodeId)> {
+    let mut ids = Vec::new();
+    collect_block_ids(block, &mut ids);
+    ids.retain(|id| *id != NodeId::DUMMY);
+    let min = ids.iter().copied().min()?;
+    let max = ids.iter().copied().max()?;
+    Some((min, max))
 }
 
 fn collect_block_ids(block: &BlockExpr, ids: &mut Vec<NodeId>) {

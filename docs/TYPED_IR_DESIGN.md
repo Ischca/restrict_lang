@@ -169,8 +169,8 @@ the legacy syntax-directed inference only on a miss:
 - a synthesized node (`NodeId::DUMMY`)
 - no recorded fact (for example a variant constructor callee, or a bound
   lambda whose parameter type was still an inference variable when recorded)
-- a fact that mentions a type parameter (inside a generic body the concrete
-  type depends on the specialization being generated)
+- a fact that mentions a type parameter and cannot be made concrete (see
+  "Generic bodies" below)
 - a fact with no source-type form (an array whose length is internal-only)
 
 A miss never produces a default type. There is no exclusion by expression
@@ -189,6 +189,33 @@ Two conditions keep the table trustworthy, and both are enforced:
 - A fact describes the node it is keyed by. Code generation must give a node
   it synthesizes `NodeId::DUMMY` rather than reuse the id of the node it
   replaces, unless the two have the same type by construction.
+
+#### Generic bodies
+
+Inside a generic function the checker records types that mention the
+function's type parameters, such as `Option<T>`. They become concrete once
+code generation knows which specialization it is producing. While a
+specialization is generated, a scope record holds the `NodeId` range of the
+function's body together with the substitution in force. A fact that mentions
+a type parameter is read through the innermost scope whose range contains the
+node. A result that still mentions a type parameter is a miss.
+
+The range condition is the safety rule. Type parameter names repeat across
+functions, and one specialization can be generated in the middle of another,
+so a substitution must only ever be applied to nodes of the function it
+belongs to. Numbering is dense and pre-order, so the body of one declaration
+is a contiguous range that contains no node of another.
+
+The specialized body also has the function's type parameters substituted in
+every type written inside it: binding annotations, lambda parameter
+annotations, and cast targets. These are the only positions where a body can
+name a type, and a body cannot declare type parameters of its own. The
+rewrite changes `Type` fields only, so the `NodeId`s that the facts and the
+scope range rely on stay the same.
+
+Not covered: `impl` and `takes` methods that are generated directly rather
+than through a specialization, and the two prelude builtins generated without
+a substitution. A type parameter there remains a miss.
 
 The legacy inference functions remain as the miss path. They can be removed
 family by family as the miss cases above are closed.
@@ -468,9 +495,10 @@ introducing hidden clone/copy behavior.
    browser, and LSP compile paths; impl methods and bodies remain legacy.
    Expression types inside bodies are also authoritative: DONE through the
    `NodeId`-keyed checked expression type table, with legacy inference kept
-   only as the miss path. Still open: closing the miss cases (generic bodies,
-   bound lambdas, variant constructor callees) so the legacy inference can be
-   deleted.
+   only as the miss path. Generic function bodies are covered through the
+   specialization scope. Still open: closing the remaining miss cases (bound
+   lambdas, variant constructor callees, directly generated generic methods,
+   the legacy `generate` entry point) so the legacy inference can be deleted.
 6. Extend Apply normalization with checked function-value and method metadata.
 7. Move layout selection behind `LayoutTable`.
 8. Add a shadow flow verifier matching current affine behavior.

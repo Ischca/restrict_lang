@@ -59,18 +59,38 @@ impl<'a> CheckedIrBuilder<'a> {
         let sealed_functions = functions.clone();
         let sealed_layout_table = self.layout_table.clone();
         let sealed_named_types = named_types.clone();
+        let checked_expr_types = self.finalized_checked_expr_types();
+        let sealed_checked_expr_types = checked_expr_types.clone();
         let program_ir = CheckedProgramIr {
             functions,
             layout_table: self.layout_table,
             named_types,
             source_program: program.clone(),
             source_node_ids: collect_node_ids(program),
+            checked_expr_types: Arc::new(checked_expr_types),
             sealed_functions,
             sealed_layout_table,
             sealed_named_types,
+            sealed_checked_expr_types,
         };
         program_ir.validate_lowering_summaries()?;
         Ok(program_ir)
+    }
+
+    /// Copy every recorded checker fact whose type is final. Facts that still
+    /// contain `InferVar` or `Projection` are skipped, and so is the dummy id
+    /// (the checker never records it; this is a second guard). This reads the
+    /// checker's recorded facts only; it never re-runs inference.
+    fn finalized_checked_expr_types(&self) -> BTreeMap<NodeId, FinalType> {
+        self.checker
+            .checked_expr_type_facts()
+            .filter(|(id, _)| *id != NodeId::DUMMY)
+            .filter_map(|(id, ty)| {
+                FinalType::new(ty.clone())
+                    .ok()
+                    .map(|final_type| (id, final_type))
+            })
+            .collect()
     }
 
     fn register_source_function_name(&mut self, decl: &TopDecl) {

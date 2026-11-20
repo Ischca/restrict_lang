@@ -1695,3 +1695,176 @@ fn assert_dense_identity_space(ir: &CheckedProgramIr) {
         "BindingIds must densely cover [0, N) with no gaps or duplicates"
     );
 }
+
+const CHECKED_EXPR_TABLE_SOURCE: &str = r#"
+record Counter {
+    value: Int32
+}
+
+impl Counter {
+    fun bump: (self: Counter) -> Int32 = {
+        self.value + 1
+    }
+}
+
+val limit = 10
+
+fun apply_one: (x: Int32) -> Int32 = {
+    val add = |y| y + 1
+    (x) add
+}
+
+export fun main: () -> Int32 = {
+    (limit) apply_one
+}
+"#;
+
+fn checked_ir_with_program(source: &str) -> (Program, CheckedProgramIr) {
+    let (remaining, program) = parse_program(source).expect("source should parse");
+    assert!(remaining.trim().is_empty(), "unparsed input: {remaining:?}");
+    let mut checker = TypeChecker::new();
+    checker
+        .check_program(&program)
+        .expect("source should type-check");
+    let ir = build_checked_ir(&program, &checker).expect("checked IR should build");
+    (program, ir)
+}
+
+fn tail_expr(block: &BlockExpr) -> &Expr {
+    match (&block.expr, block.statements.last()) {
+        (Some(expr), _) => expr,
+        (None, Some(Stmt::Expr(expr))) => expr,
+        _ => panic!("block has no tail expression"),
+    }
+}
+
+#[test]
+fn checked_expr_types_cover_impl_methods_lambdas_and_top_level_bindings() {
+    let (program, ir) = checked_ir_with_program(CHECKED_EXPR_TABLE_SOURCE);
+
+    let mut impl_tail = None;
+    let mut binding_value = None;
+    let mut apply_one_body = None;
+    for decl in &program.declarations {
+        match decl {
+            TopDecl::Impl(block) => impl_tail = Some(tail_expr(&block.functions[0].body)),
+            TopDecl::Binding(binding) => binding_value = Some(binding.value.as_ref()),
+            TopDecl::Function(function) if function.name == "apply_one" => {
+                apply_one_body = Some(&function.body)
+            }
+            _ => {}
+        }
+    }
+
+    // `impl` methods are skipped by the shadow `typed_exprs`, but their
+    // expressions keep a checked type here.
+    let impl_tail = impl_tail.expect("impl method");
+    assert_eq!(
+        ir.checked_expr_type(impl_tail.id)
+            .map(FinalType::as_typed_type),
+        Some(&TypedType::Int32)
+    );
+    let binding_value = binding_value.expect("top-level binding");
+    assert_eq!(
+        ir.checked_expr_type(binding_value.id)
+            .map(FinalType::as_typed_type),
+        Some(&TypedType::Int32)
+    );
+    let lambda = match &apply_one_body.expect("apply_one").statements[0] {
+        Stmt::Binding(binding) => binding.value.as_ref(),
+        other => panic!("expected the lambda binding, got {other:?}"),
+    };
+    assert!(
+        matches!(lambda.kind, ExprKind::Lambda(_)),
+        "expected a lambda, got {:?}",
+        lambda.kind
+    );
+    let ExprKind::Lambda(lambda_expr) = &lambda.kind else {
+        unreachable!()
+    };
+    assert_eq!(
+        ir.checked_expr_type(lambda_expr.body.id)
+            .map(FinalType::as_typed_type),
+        Some(&TypedType::Int32),
+        "an expression inside a lambda body keeps its checked type"
+    );
+}
+
+#[test]
+fn checked_expr_types_are_node_id_keyed_final_and_never_dummy() {
+    let (program, ir) = checked_ir_with_program(CHECKED_EXPR_TABLE_SOURCE);
+    assert!(ir.checked_expr_type_count() > 0);
+
+    let source_ids: HashSet<NodeId> = collect_node_ids(&program).into_iter().collect();
+    for (id, final_type) in ir.checked_expr_types.iter() {
+        assert_ne!(*id, NodeId::DUMMY);
+        assert!(source_ids.contains(id), "{id:?} is not a source node");
+        FinalType::new(final_type.as_typed_type().clone())
+            .expect("table entries must be finalized");
+    }
+    ir.validate_checked_expr_types()
+        .expect("a freshly built table is valid");
+}
+
+#[test]
+fn checked_expr_types_are_part_of_the_construction_seal() {
+    let (_, mut ir) = checked_ir_with_program(CHECKED_EXPR_TABLE_SOURCE);
+    assert!(ir.is_unmodified());
+
+    let first = *ir
+        .checked_expr_types
+        .keys()
+        .next()
+        .expect("table should not be empty");
+    Arc::make_mut(&mut ir.checked_expr_types).remove(&first);
+    assert!(
+        !ir.is_unmodified(),
+        "removing a fact must break the construction seal"
+    );
+
+    let (_, mut ir) = checked_ir_with_program(CHECKED_EXPR_TABLE_SOURCE);
+    Arc::make_mut(&mut ir.checked_expr_types).insert(
+        NodeId::DUMMY,
+        FinalType::new(TypedType::Int32).expect("final type"),
+    );
+    assert!(!ir.is_unmodified());
+    assert!(
+        ir.validate_checked_expr_types().is_err(),
+        "a dummy-keyed fact must be rejected"
+    );
+}
+
+#[test]
+fn checked_expr_types_are_identical_for_a_clone_of_the_checked_program() {
+    let (remaining, program) = parse_program(CHECKED_EXPR_TABLE_SOURCE).expect("parse");
+    assert!(remaining.trim().is_empty());
+    let mut checker = TypeChecker::new();
+    checker.check_program(&program).expect("type-check");
+    let original = build_checked_ir(&program, &checker).expect("original");
+    let cloned = build_checked_ir(&program.clone(), &checker).expect("clone");
+    assert_eq!(original.checked_expr_types, cloned.checked_expr_types);
+}
+
+#[test]
+fn checked_ir_rejects_a_program_whose_node_ids_are_not_unique() {
+    // Two separately numbered programs spliced together reuse ids 0..N.
+    let (_, mut root) = parse_program("pub fun a: (v: Int32) -> Int32 = { v + 1 }").expect("root");
+    let (_, other) = parse_program("fun b: (v: Int32) -> Int32 = { v }").expect("other");
+    root.declarations.extend(other.declarations);
+
+    let mut checker = TypeChecker::new();
+    checker
+        .check_program(&root)
+        .expect("source should type-check");
+    let error = build_checked_ir(&root, &checker).expect_err("duplicate ids must be rejected");
+    assert!(
+        matches!(error, IrBuildError::DuplicateNodeId(_)),
+        "unexpected error: {error:?}"
+    );
+
+    let mut renumbered = root.clone();
+    assign_node_ids(&mut renumbered);
+    let mut checker = TypeChecker::new();
+    checker.check_program(&renumbered).expect("type-check");
+    build_checked_ir(&renumbered, &checker).expect("renumbering fixes the program");
+}

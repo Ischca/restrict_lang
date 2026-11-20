@@ -671,6 +671,10 @@ pub fn compile_external_wit_component(
         ));
     }
     unresolved_root.declarations.extend(stubs.declarations);
+    // The root and the stubs were numbered separately. Number the combined
+    // program once, before resolution and type checking, so every later stage
+    // sees unique ids even when no import makes the resolver renumber.
+    crate::ast::assign_node_ids(&mut unresolved_root);
 
     let resolved_program = resolve_program_imports_for_file_with_package_roots(
         unresolved_root,

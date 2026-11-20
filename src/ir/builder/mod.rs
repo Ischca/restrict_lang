@@ -5,7 +5,8 @@
 //! production codegen handoff; bodies and Apply lowering remain a read-only
 //! shadow of the existing AST-driven pipeline.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 use thiserror::Error;
 
 const FLAT_RECORD_V1_MAX_SLOTS: usize = 16;
@@ -36,9 +37,16 @@ pub struct CheckedProgramIr {
     pub named_types: CheckedNamedTypeGraph,
     source_program: Program,
     source_node_ids: Vec<NodeId>,
+    /// Finalized expression types recorded by the type checker, keyed only by
+    /// the AST `NodeId` of the program this IR was built from. Facts that
+    /// still contain `InferVar` or `Projection` are absent, and so is every
+    /// synthesized node (`NodeId::DUMMY`). Private so it cannot be rewritten
+    /// after construction; read it through `checked_expr_type`.
+    checked_expr_types: Arc<BTreeMap<NodeId, FinalType>>,
     sealed_functions: Vec<CheckedFunctionIr>,
     sealed_layout_table: LayoutTable,
     sealed_named_types: CheckedNamedTypeGraph,
+    sealed_checked_expr_types: BTreeMap<NodeId, FinalType>,
 }
 
 impl CheckedProgramIr {
@@ -53,9 +61,55 @@ impl CheckedProgramIr {
         self.functions == self.sealed_functions
             && self.layout_table == self.sealed_layout_table
             && self.named_types == self.sealed_named_types
+            && *self.checked_expr_types == self.sealed_checked_expr_types
+    }
+
+    /// Finalized checker type for the expression with this `NodeId`, if one
+    /// was recorded. Valid only for the program this IR matches
+    /// (`matches_source_program`).
+    pub fn checked_expr_type(&self, id: NodeId) -> Option<&FinalType> {
+        self.checked_expr_types.get(&id)
+    }
+
+    pub fn checked_expr_type_count(&self) -> usize {
+        self.checked_expr_types.len()
+    }
+
+    /// Shared handle for code generation. The table is immutable once built.
+    pub(crate) fn checked_expr_types_handle(&self) -> Arc<BTreeMap<NodeId, FinalType>> {
+        Arc::clone(&self.checked_expr_types)
+    }
+
+    /// The table must only describe real nodes of the source program: no
+    /// dummy ids and no ids that the program does not contain.
+    pub(crate) fn validate_checked_expr_types(&self) -> Result<(), IrBuildError> {
+        let source_ids: HashSet<NodeId> = self.source_node_ids.iter().copied().collect();
+        for id in self.checked_expr_types.keys() {
+            if *id == NodeId::DUMMY || !source_ids.contains(id) {
+                return Err(shadow_invariant_violation(format!(
+                    "checked expression type is keyed by {:?}, which is not a node of the source program",
+                    id
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Facts are keyed by `NodeId`, so two nodes sharing an id would silently
+    /// share (and overwrite) one fact. Dummy ids mark synthesized nodes and
+    /// are exempt.
+    pub(crate) fn validate_source_node_ids_unique(&self) -> Result<(), IrBuildError> {
+        let mut seen = HashSet::new();
+        for id in &self.source_node_ids {
+            if *id != NodeId::DUMMY && !seen.insert(*id) {
+                return Err(IrBuildError::DuplicateNodeId(*id));
+            }
+        }
+        Ok(())
     }
 
     pub fn validate_lowering_summaries(&self) -> Result<(), IrBuildError> {
+        self.validate_source_node_ids_unique()?;
         self.named_types.validate(&self.layout_table)?;
         for function in &self.functions {
             for param in &function.params {
@@ -66,7 +120,7 @@ impl CheckedProgramIr {
                 .validate_references_from(&function.return_type)?;
             function.validate_lowering_summary(&self.layout_table)?;
         }
-        Ok(())
+        self.validate_checked_expr_types()
     }
 }
 
@@ -640,6 +694,8 @@ pub enum IrBuildError {
     NamedTypeInvariantViolation(String),
     #[error("checked IR contains an unfinalized type")]
     UnfinalizedType(String),
+    #[error("the source program numbers two expressions with the same node id {0:?}")]
+    DuplicateNodeId(NodeId),
 }
 
 impl From<super::IrError> for IrBuildError {

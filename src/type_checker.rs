@@ -1594,6 +1594,14 @@ impl TypeChecker {
         self.checked_expr_types.len()
     }
 
+    /// Read-only enumeration of every recorded expression fact, keyed by
+    /// `NodeId`. Facts may still contain inference-only types; consumers
+    /// must finalize them. This never re-runs inference or touches affine
+    /// state.
+    pub fn checked_expr_type_facts(&self) -> impl Iterator<Item = (NodeId, &TypedType)> + '_ {
+        self.checked_expr_types.iter().map(|(id, ty)| (*id, ty))
+    }
+
     pub fn checked_variable_type(&self, name: &str) -> Option<TypedType> {
         self.peek_var_type(name)
     }

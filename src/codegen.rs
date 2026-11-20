@@ -40,8 +40,9 @@ use crate::release_surface::HostAbiProfile;
 use crate::type_checker::{ArrayLength, TypedType};
 use crate::wasm_optimize::eliminate_unreachable;
 pub use crate::wasm_optimize::ReleaseOptimizationReport;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
+use std::sync::Arc;
 use thiserror::Error;
 
 /// Names of the unmangled WebAssembly functions that the runtime emits (built-in
@@ -405,6 +406,11 @@ pub struct WasmCodeGen {
     next_mem_offset: u32,
     /// Current function being generated
     current_function: Option<String>,
+    /// Finalized checker expression types for the program being generated,
+    /// keyed by AST `NodeId`. Present only while `generate_checked` runs;
+    /// absent on the legacy `generate` path. `checked_expr_source_type` reads
+    /// it, and the three `infer_expr_*` entry points ask that first.
+    checked_expr_types: Option<Arc<BTreeMap<NodeId, FinalType>>>,
     /// Generated WAT code output
     output: String,
     /// Next available arena address
@@ -520,6 +526,21 @@ enum WasmType {
     F64,
 }
 
+/// Why `checked_expr_source_type_lookup` has no answer for an expression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CheckedExprTypeMiss {
+    /// The legacy `generate` path, which carries no checked facts.
+    NoTable,
+    /// A synthesized node: it has no stable identity and records nothing.
+    DummyId,
+    /// The checker recorded no finalized fact for this node.
+    NoFact,
+    /// The fact mentions a type parameter, so it is not one concrete type.
+    NotMonomorphic,
+    /// The fact has no source-type form.
+    ConversionFailed(&'static str),
+}
+
 impl Default for WasmCodeGen {
     fn default() -> Self {
         Self::new()
@@ -581,6 +602,7 @@ impl WasmCodeGen {
             string_offsets: HashMap::new(),
             next_mem_offset: 1024, // Start at 1024 to leave room for other data
             current_function: None,
+            checked_expr_types: None,
             output: String::new(),
             next_arena_addr: 0x8000, // Arena starts at 32KB
             default_arena: None,
@@ -754,6 +776,7 @@ impl WasmCodeGen {
     }
 
     pub fn generate(&mut self, program: &Program) -> Result<String, CodeGenError> {
+        self.checked_expr_types = None;
         self.generate_internal(program, None)
     }
 
@@ -766,7 +789,13 @@ impl WasmCodeGen {
         checked_ir: &CheckedProgramIr,
     ) -> Result<String, CodeGenError> {
         let checked_functions = Self::validate_checked_codegen_handoff(program, checked_ir)?;
-        self.generate_internal(program, Some(&checked_functions))
+        // The table is keyed by `NodeId` and valid for the exact program the
+        // handoff just matched. It is dropped again so a later legacy
+        // `generate` call on this instance never sees stale facts.
+        self.checked_expr_types = Some(checked_ir.checked_expr_types_handle());
+        let result = self.generate_internal(program, Some(&checked_functions));
+        self.checked_expr_types = None;
+        result
     }
 
     fn generate_internal(
@@ -1480,6 +1509,10 @@ impl WasmCodeGen {
                 "source program does not match the checked compiler state".to_string(),
             ));
         }
+
+        checked_ir
+            .validate_source_node_ids_unique()
+            .map_err(|error| CodeGenError::InvalidCheckedIr(error.to_string()))?;
 
         checked_ir.validate_lowering_summaries().map_err(|_| {
             CodeGenError::InvalidCheckedIr(
@@ -9248,6 +9281,34 @@ impl WasmCodeGen {
         })
     }
 
+    /// The checker's recorded type for `expr` as a source type, or the reason
+    /// there is none. Nothing here guesses: every miss is reported, and the
+    /// caller decides what a miss means.
+    fn checked_expr_source_type_lookup(&self, expr: &Expr) -> Result<Type, CheckedExprTypeMiss> {
+        let Some(table) = self.checked_expr_types.as_ref() else {
+            return Err(CheckedExprTypeMiss::NoTable);
+        };
+        if expr.id == NodeId::DUMMY {
+            return Err(CheckedExprTypeMiss::DummyId);
+        }
+        let Some(fact) = table.get(&expr.id) else {
+            return Err(CheckedExprTypeMiss::NoFact);
+        };
+        if !fact.is_monomorphic() {
+            return Err(CheckedExprTypeMiss::NotMonomorphic);
+        }
+        Self::source_type_from_checked(fact.as_typed_type())
+            .map_err(CheckedExprTypeMiss::ConversionFailed)
+    }
+
+    /// `Some` only when a monomorphic checker fact exists for this exact node
+    /// and converts to a source type. Returns `None` on the legacy path, for
+    /// synthesized (dummy-id) nodes, for expressions without a recorded fact,
+    /// and for generic types.
+    fn checked_expr_source_type(&self, expr: &Expr) -> Option<Type> {
+        self.checked_expr_source_type_lookup(expr).ok()
+    }
+
     fn source_type_from_checked(ty: &TypedType) -> Result<Type, &'static str> {
         match ty {
             TypedType::Int32 => Ok(Type::Named("Int32".to_string())),
@@ -13247,7 +13308,19 @@ impl WasmCodeGen {
     fn generate_expr(&mut self, expr: &Expr) -> Result<(), CodeGenError> {
         match &expr.kind {
             ExprKind::IntLit(n) => {
-                let wasm_ty = Self::int_literal_wasm_type(*n);
+                // The node leaves its own type on the stack: the checked type
+                // when usable, else the literal's natural width (the legacy
+                // answer from `infer_expr_type`). Any other type is an error,
+                // never a silent default.
+                let wasm_ty = match self.infer_expr_type(expr)? {
+                    ty @ (WasmType::I32 | WasmType::I64) => ty,
+                    other => {
+                        return Err(CodeGenError::UnsupportedFeature(format!(
+                            "integer literal {} has non-integer Wasm type {:?}",
+                            n, other
+                        )))
+                    }
+                };
                 self.output.push_str(&format!(
                     "    {}.const {}\n",
                     self.wasm_type_str(wasm_ty),
@@ -16502,7 +16575,9 @@ impl WasmCodeGen {
         let getter = self.resolve_index_getter_name(getter);
         Ok(Some(CallExpr {
             function: Box::new(Expr {
-                id: call.function.id,
+                // A new node: a fact recorded for the original index callee
+                // must never be read as the getter's type.
+                id: NodeId::DUMMY,
                 kind: ExprKind::Ident(getter),
                 span: call.function.span,
             }),
@@ -17876,6 +17951,15 @@ impl WasmCodeGen {
     }
 
     fn infer_expr_type(&self, expr: &Expr) -> Result<WasmType, CodeGenError> {
+        // The checker's recorded type for this exact node is the single source
+        // of truth; a miss (no table, dummy id, no fact, generic, or no Wasm
+        // ABI) falls through to the legacy inference below.
+        if let Some(wasm) = self
+            .checked_expr_source_type(expr)
+            .and_then(|ty| self.convert_type(&ty).ok())
+        {
+            return Ok(wasm);
+        }
         match &expr.kind {
             ExprKind::IntLit(value) => Ok(Self::int_literal_wasm_type(*value)),
             ExprKind::FloatLit(_) => Ok(WasmType::F64),
@@ -18028,6 +18112,9 @@ impl WasmCodeGen {
     }
 
     fn infer_expr_source_type(&self, expr: &Expr) -> Option<Type> {
+        if let Some(ty) = self.checked_expr_source_type(expr) {
+            return Some(ty);
+        }
         match &expr.kind {
             ExprKind::IntLit(value) => Some(Self::int_literal_source_type(*value)),
             ExprKind::FloatLit(_) => Some(Type::Named("Float64".to_string())),
@@ -18826,6 +18913,9 @@ impl WasmCodeGen {
         expr: &Expr,
         bindings: &HashMap<String, Type>,
     ) -> Option<Type> {
+        if let Some(ty) = self.checked_expr_source_type(expr) {
+            return Some(ty);
+        }
         match &expr.kind {
             ExprKind::Ident(name) => bindings
                 .get(name)
@@ -25204,5 +25294,148 @@ pub fun make_transform: (offset: Int32) -> Int32 -> Int32 = {
             &root_substitution,
         );
         assert_ne!(module_function, root_function);
+    }
+}
+
+#[cfg(test)]
+mod checked_expr_type_lookup_tests {
+    use super::{CheckedExprTypeMiss, WasmCodeGen};
+    use crate::ast::{collect_node_ids, BlockExpr, Expr, ExprKind, NodeId, Stmt, TopDecl, Type};
+    use crate::ir::builder::build_checked_ir;
+    use crate::{parse_program, TypeChecker};
+    use std::collections::HashMap;
+
+    // `identity` shadows a runtime builtin, so `generate_checked` renames it
+    // through `rename_program_names` before generating bodies.
+    const SOURCE: &str = r#"
+fun identity: (x: Int32) -> Int32 = {
+    x + 100
+}
+
+fun wrap: <T>(value: T) -> T = {
+    value
+}
+
+fun answer: () -> Int32 = {
+    41
+}
+
+export fun main: () -> Int32 = {
+    (1) identity
+}
+"#;
+
+    fn tail(block: &BlockExpr) -> &Expr {
+        match (&block.expr, block.statements.last()) {
+            (Some(expr), _) => expr,
+            (None, Some(Stmt::Expr(expr))) => expr,
+            _ => panic!("block has no tail expression"),
+        }
+    }
+
+    fn function_tail<'a>(program: &'a crate::ast::Program, name: &str) -> &'a Expr {
+        program
+            .declarations
+            .iter()
+            .find_map(|decl| match WasmCodeGen::decl_codegen_item(decl) {
+                TopDecl::Function(function) if function.name == name => Some(tail(&function.body)),
+                _ => None,
+            })
+            .expect("function should exist")
+    }
+
+    #[test]
+    fn lookup_answers_only_for_monomorphic_facts_with_a_table() {
+        let (remaining, program) = parse_program(SOURCE).expect("source should parse");
+        assert!(remaining.trim().is_empty());
+        let mut checker = TypeChecker::new();
+        checker.check_program(&program).expect("type check");
+        let checked = build_checked_ir(&program, &checker).expect("checked IR");
+
+        let literal = function_tail(&program, "answer");
+        let generic = function_tail(&program, "wrap");
+        assert!(matches!(literal.kind, ExprKind::IntLit(41)));
+
+        // Legacy path: no table, no answer.
+        let legacy = WasmCodeGen::new();
+        assert_eq!(
+            legacy.checked_expr_source_type_lookup(literal),
+            Err(CheckedExprTypeMiss::NoTable)
+        );
+        assert_eq!(legacy.checked_expr_source_type(literal), None);
+
+        let mut codegen = WasmCodeGen::new();
+        codegen.checked_expr_types = Some(checked.checked_expr_types_handle());
+        assert_eq!(
+            codegen.checked_expr_source_type(literal),
+            Some(Type::Named("Int32".to_string()))
+        );
+        assert_eq!(
+            codegen.checked_expr_source_type_lookup(generic),
+            Err(CheckedExprTypeMiss::NotMonomorphic)
+        );
+        assert_eq!(
+            codegen.checked_expr_source_type_lookup(&Expr::new(ExprKind::IntLit(1))),
+            Err(CheckedExprTypeMiss::DummyId)
+        );
+    }
+
+    #[test]
+    fn generate_checked_scopes_the_table_to_one_generation() {
+        let (remaining, program) = parse_program(SOURCE).expect("source should parse");
+        assert!(remaining.trim().is_empty());
+        let mut checker = TypeChecker::new();
+        checker.check_program(&program).expect("type check");
+        let checked = build_checked_ir(&program, &checker).expect("checked IR");
+
+        let mut codegen = WasmCodeGen::new();
+        let wat = codegen
+            .generate_checked(&program, &checked)
+            .expect("checked generation");
+        assert!(
+            codegen.checked_expr_types.is_none(),
+            "the table must not outlive generate_checked"
+        );
+        let legacy = WasmCodeGen::new().generate(&program).expect("legacy");
+        // Both paths agree on every type in this program, so the output is
+        // the same. Programs where they differ are pinned by
+        // tests/checked_expr_types_runtime.rs.
+        assert_eq!(wat, legacy);
+    }
+
+    #[test]
+    fn builtin_shadow_rename_preserves_node_ids() {
+        let (remaining, program) = parse_program(SOURCE).expect("source should parse");
+        assert!(remaining.trim().is_empty());
+        let mut checker = TypeChecker::new();
+        checker.check_program(&program).expect("type check");
+        let checked = build_checked_ir(&program, &checker).expect("checked IR");
+
+        let rename_map = HashMap::from([("identity".to_string(), "identity_user".to_string())]);
+        let renamed =
+            crate::module::rename_program_names(&program, &rename_map).expect("rename succeeds");
+
+        assert_eq!(
+            collect_node_ids(&renamed),
+            collect_node_ids(&program),
+            "renaming must keep the dense pre-order numbering the checker saw"
+        );
+        assert!(!collect_node_ids(&renamed).contains(&NodeId::DUMMY));
+
+        let mut codegen = WasmCodeGen::new();
+        codegen.checked_expr_types = Some(checked.checked_expr_types_handle());
+        // The call to the renamed function is the tail of `main`; the fact is
+        // looked up by the id it had before the rename.
+        let before = function_tail(&program, "main");
+        let after = function_tail(&renamed, "main");
+        assert_eq!(before.id, after.id);
+        assert_eq!(
+            codegen.checked_expr_source_type(after),
+            codegen.checked_expr_source_type(before)
+        );
+        assert_eq!(
+            codegen.checked_expr_source_type(after),
+            Some(Type::Named("Int32".to_string()))
+        );
     }
 }

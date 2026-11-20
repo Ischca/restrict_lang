@@ -20,7 +20,9 @@ AST
 The current compiler still lowers function bodies mostly from AST. Checked IR is
 now authoritative for the first production boundary: finalized top-level
 function parameter/source types, parameter representations, return/source type,
-and return representation. Remaining IR work continues one boundary at a time.
+and return representation. It is also authoritative for the second boundary:
+the type of an expression inside a function body (see "Checked Expression
+Types Handoff"). Remaining IR work continues one boundary at a time.
 
 The current IR foundation includes a read-only Checked IR builder. It constructs
 function signature IR, normalized Apply sites, and a flat `TypedExpr` skeleton
@@ -143,6 +145,53 @@ and impl methods remain on the legacy AST path. In particular, builtin Apply
 sites retain concrete checked argument/result facts but do not copy symbolic
 associated-type declarations such as `C.Item` into `FinalType` provenance.
 Checked IR controls only the source top-level signature boundary in this stage.
+
+### Checked Expression Types Handoff
+
+Code generation used to answer "what type is this expression" by inferring it
+again from the syntax. The two answers could differ, and every difference was
+a defect: a bare integer literal judged `Int32` where the checker had settled
+on `Int64`, a call resolved by name where a local alias shadowed it, a lambda
+parameter guessed where the checker knew the container type.
+
+Checked IR now carries the checker's finalized expression types in a sealed
+table keyed by AST `NodeId`. It is separate from the shadow `TypedExpr` list,
+which uses builder-local `ExprId`s and does not cover `impl` methods; the table
+covers every checked expression, including those in `impl` methods, lambdas,
+and top-level bindings. `generate_checked` hands the table to code generation
+for the duration of one generation. The legacy `generate` path has no table.
+
+The three entry points `infer_expr_type`, `infer_expr_source_type`, and
+`infer_expr_source_type_with_bindings` ask the table first. They fall back to
+the legacy syntax-directed inference only on a miss:
+
+- no table (legacy path)
+- a synthesized node (`NodeId::DUMMY`)
+- no recorded fact (for example a variant constructor callee, or a bound
+  lambda whose parameter type was still an inference variable when recorded)
+- a fact that mentions a type parameter (inside a generic body the concrete
+  type depends on the specialization being generated)
+- a fact with no source-type form (an array whose length is internal-only)
+
+A miss never produces a default type. There is no exclusion by expression
+kind. The rule that makes this sound is that emission and inference share one
+answer: the code emitted for a node leaves that node's checked type on the
+stack. The integer literal emitter therefore takes its width from the same
+entry point instead of from the literal's value. A consumer may still request
+a width explicitly through `generate_expr_with_wasm_type`.
+
+Two conditions keep the table trustworthy, and both are enforced:
+
+- `NodeId`s of the source program are unique. Building Checked IR and the
+  codegen handoff reject a program that numbers two expressions alike. Any
+  code that splices separately parsed declarations into one program must
+  renumber the result before type checking.
+- A fact describes the node it is keyed by. Code generation must give a node
+  it synthesizes `NodeId::DUMMY` rather than reuse the id of the node it
+  replaces, unless the two have the same type by construction.
+
+The legacy inference functions remain as the miss path. They can be removed
+family by family as the miss cases above are closed.
 
 ## Apply Normalization
 
@@ -358,9 +407,9 @@ introducing hidden clone/copy behavior.
 8. Optimizations may erase metadata, but must not introduce hidden clone or
    implicit copy.
 9. The Checked IR builder must not re-run inference or mutate `TypeChecker`
-   affine state. Only its finalized top-level signature facts are authoritative
-   today; shadow expressions cannot drive body lowering before their later
-   migration boundary.
+   affine state. Its finalized top-level signature facts and its checked
+   expression type table are authoritative today; the shadow `TypedExpr` list
+   cannot drive body lowering before its later migration boundary.
 10. Checked expression facts are keyed by stable AST `NodeId`s: a dense
     pre-order numbering assigned at parse and re-assigned after import
     resolution. Facts remain valid for clones of the checked program; they
@@ -369,7 +418,8 @@ introducing hidden clone/copy behavior.
     and must become authoritative before IR rewrites depend on it. The
     production handoff compares both the resolved source structure and the
     complete `NodeId` sequence: neither fact alone proves that the checked
-    program and lowered program are identical.
+    program and lowered program are identical. Non-dummy `NodeId`s must be
+    unique within the source program; the handoff rejects duplicates.
 11. `TypedExpr.final_type` must be derived from post-check facts, not from
     fallback codegen inference or by re-checking expressions inside the builder.
 12. Shadow `TypedExpr` `ValueId`s are not a control-flow or ownership authority
@@ -388,6 +438,12 @@ introducing hidden clone/copy behavior.
     hint and its monomorphic flag must match the finalized declaration
     signature. Value callees must not be promoted to top-level provenance by
     name alone.
+
+17. The code emitted for an expression leaves that expression's checked type
+    on the stack, and every "what type is this expression" question in code
+    generation is answered through the entry points that consult the checked
+    expression type table first. A miss falls back to legacy inference and
+    never to a default type.
 
 ## Migration Plan
 
@@ -410,6 +466,11 @@ introducing hidden clone/copy behavior.
 5. Make Checked IR authoritative for top-level function signature/source type
    and internal ABI registration. DONE through `generate_checked` in CLI,
    browser, and LSP compile paths; impl methods and bodies remain legacy.
+   Expression types inside bodies are also authoritative: DONE through the
+   `NodeId`-keyed checked expression type table, with legacy inference kept
+   only as the miss path. Still open: closing the miss cases (generic bodies,
+   bound lambdas, variant constructor callees) so the legacy inference can be
+   deleted.
 6. Extend Apply normalization with checked function-value and method metadata.
 7. Move layout selection behind `LayoutTable`.
 8. Add a shadow flow verifier matching current affine behavior.
@@ -419,9 +480,11 @@ introducing hidden clone/copy behavior.
 ## Current Scope
 
 This stage makes the builder's finalized top-level function signatures
-authoritative through `WasmCodeGen::generate_checked`; the legacy `generate`
-entry point remains for compatibility. Apply sites, checked expression facts,
-function bodies, impl methods, and optimization summaries are still shadow or
-AST-driven. Generated WAT is expected to remain equivalent for already-correct
-programs, and the release-surface validator remains authoritative for the
-scalar-only v0.0.1 host ABI.
+authoritative through `WasmCodeGen::generate_checked`, together with the
+checked type of each expression inside a body; the legacy `generate` entry
+point remains for compatibility. Apply sites, the shadow `TypedExpr` list,
+body lowering, impl method signatures, and optimization summaries are still
+shadow or AST-driven. Generated WAT is expected to remain equivalent for
+programs on which the legacy inference already agreed with the checker, and
+the release-surface validator remains authoritative for the scalar-only
+v0.0.1 host ABI.

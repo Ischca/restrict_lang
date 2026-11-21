@@ -26,7 +26,7 @@ reduce the choices open to downstream code, not add to them. The design record
 for how long a name stays usable is `docs/NAME_LIFETIME_DESIGN.md`.
 
 - **OSV (Object-Subject-Verb)**: Natural function composition: `value |> function`
-- **Affine Types**: Each name can be used at most once. A name that a block receives can be used any number of times inside that block (Section 7.4). Copy values and `mut val` bindings are exempt.
+- **Affine Types**: Each name can be written at one place. A name that a block receives can be written any number of times inside that block (Section 7.4). Copy values and `mut val` bindings are exempt.
 - **Temporal Affine Types (TAT)**: Planned/experimental automatic resource cleanup with temporal scopes; outside the default v0.0.1 gate
 - **No Side Effects**: Expression statements must be pure
 - **Scope Lifetimes**: Each executing scope bounds temporary data; returned values survive in its enclosing execution, using compiler-managed arena storage
@@ -877,14 +877,17 @@ Rules:
   a guarantee of immediate or single execution.
 - For the compiler-provided containers, `Option` callbacks execute at most
   once, while `List` callbacks used by `map`, `filter`, and `fold` may execute
-  many times. A many-execution inline callback may capture only immutable Copy
-  bindings. The checker rejects mutable or affine captures and retains that
-  rejection when the lambda is first stored in a local callable binding. A
-  callable parameter whose captures are opaque is also rejected in a repeated
-  callback position until its replay safety can be proven.
-- A repeated `while` condition or body likewise cannot consume an immutable
-  affine binding from outside the loop. Mutable loop state and immutable Copy
-  values remain reusable under their ordinary rules.
+  many times. A scope that runs many times may read an outer immutable name: the
+  name is written at one place and read on every pass (Section 7.4). The same
+  holds for a `while` condition and body.
+- A scope given to a verb takes the values of the outer names it reads when
+  the scope is created. It may read an outer `mut val` of a scalar type
+  (`Int32`, `Int64`, `Float64`, `Boolean`, `Char`); it cannot read an outer
+  `mut val` of another type, and it cannot assign to an outer `mut val`. A
+  `while` body is not a function value and uses loop state in `mut val`
+  directly.
+- A value whose type is or contains a temporal type is a resource. It cannot
+  be read on every pass of a loop or of a repeated scope.
 
 This form extends clause-level OSV rather than weakening it: a value precedes
 the scope-opening verb, and the resulting complete clause precedes its next
@@ -1438,13 +1441,44 @@ expression as `()`.
 
 ### 7.4 Name Use
 
-> A name can be used once. A name that a block receives can be used any number
-> of times inside that block.
+> A name can be written at one place. A name that a block receives can be
+> written any number of times inside that block.
 
-**Names used once.** A `val` binding (including each name bound by a
+**Names written once.** A `val` binding (including each name bound by a
 destructuring `val`), a function parameter, and a parameter of a lambda
-expression (`|x| ...`) can be used at most once when the type is not Copy. A
-second use is an affine violation.
+expression (`|x| ...`) can be written at one place when the type is not Copy.
+Writing it at a second place is an affine violation.
+
+The count is of places in the source, taken along each path of execution. The
+two branches of a `then`/`else`, or the arms of a `match`, are separate paths
+and each may write the name once. How often a place runs is not counted: a name
+written once inside a `while` condition or body, or inside a scope that a verb
+runs repeatedly, is read on every pass.
+
+```rust
+fun count_prefixed: (lines: List<String>, prefix: String) -> Int32 = {
+    lines filter { (it, prefix) string_starts_with } |> list_length
+}
+
+fun total_length: (text: String, times: Int32) -> Int32 = {
+    mut val total = 0
+    mut val i = 0
+    (i < times) while {
+        total = total + (text |> string_length)
+        i = i + 1
+    }
+    total
+}
+```
+
+`prefix` and `text` are each written at one place. After the loop or the
+scope the name is gone, as after any other use; writing it at a second place,
+inside the loop or after it, is an error and needs an opened scope.
+
+**The meaning is a copy.** A value is used at most once. Where a name is read
+several times — a scalar, a received name inside its block, a name written
+inside a loop on its next pass — each read receives a copy of the value. A copy
+of an immutable value allocates nothing: it refers to the same storage.
 
 **Received names.** Two kinds of block receive names:
 
@@ -1481,16 +1515,15 @@ fun describe: (text: String) -> String = {
 payload-free enums) may be used any number of times through any name. A
 `mut val` binding may be read any number of times.
 
-**Captures are unchanged.** A scope or lambda that may execute more than once
-(`map`, `filter`, `fold` on a list, or a `while` body calling a stored
-callable) may capture only immutable Copy bindings (Section 5.9). This applies
-to received names too: a received `String` cannot be captured by a nested
-`map` scope. A stored lambda expression may capture a received name, and the
-capture does not consume it.
+**Function values.** A function value held in a name follows the same rule: it
+can be called, or passed on, at one place, and that place may be inside a loop
+or a repeated scope. A scope or lambda reads outer names as described in
+Section 5.9; reading a received name there does not consume it.
 
-Values are immutable, so several uses of one received name are several
-references to the same value. The design record is
-`docs/NAME_LIFETIME_DESIGN.md`.
+**Resources.** A value whose type is or contains a temporal type cannot be
+read on every pass of a loop or a repeated scope: a resource cannot be copied.
+
+The design record is `docs/NAME_LIFETIME_DESIGN.md`.
 
 ## 8. Record Types
 

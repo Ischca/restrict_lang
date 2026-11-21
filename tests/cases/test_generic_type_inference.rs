@@ -282,7 +282,9 @@ fun main: () -> Int32 = {
 }
 
 #[test]
-fn repeated_list_scope_rejects_affine_and_mutable_captures() {
+fn repeated_list_scope_counts_a_name_where_it_is_written() {
+    // An outer immutable name written once in a block that `map` may run
+    // repeatedly is read on every pass.
     let affine = r#"
 fun main: () -> List<String> = {
     val values = [1, 2];
@@ -293,26 +295,32 @@ fun main: () -> List<String> = {
     }
 }
 "#;
-    let err = type_check(affine).expect_err("a List callback cannot replay an affine capture");
-    assert!(
-        err.contains("Binding label")
-            && err.contains("map callback")
-            && err.contains("immutable Copy values"),
-        "diagnostic should identify the repeated affine capture, got: {err}"
-    );
+    type_check(affine).expect("an immutable capture written once is read on every pass");
 
-    let mutable = r#"
+    // A scalar `mut val` is taken with the value it has when the block is made.
+    let scalar = r#"
 fun main: () -> List<Int32> = {
     val values = [1, 2];
     mut val offset = 1;
     values map { |value| value + offset }
 }
 "#;
-    let err = type_check(mutable).expect_err("a repeated callback cannot capture mutable state");
+    type_check(scalar).expect("a scalar mut val may be read inside a repeated block");
+
+    // A `mut val` that is not a scalar stays rejected.
+    let mutable = r#"
+fun main: () -> List<Int32> = {
+    val values = [1, 2];
+    mut val label = "captured";
+    values map { |value| value + (label |> string_length) }
+}
+"#;
+    let err =
+        type_check(mutable).expect_err("a repeated callback cannot read a non-scalar mut val");
     assert!(
-        err.contains("Binding offset")
-            && err.contains("mutable type Int32")
-            && err.contains("map callback"),
+        err.contains("Binding label is a mutable String")
+            && err.contains("map callback")
+            && err.contains("only a mutable Int32, Int64, Float64, Boolean or Char"),
         "diagnostic should identify the repeated mutable capture, got: {err}"
     );
 
@@ -327,31 +335,33 @@ fun main: () -> List<String> = {
     (values, mapper) map
 }
 "#;
-    let err = type_check(aliased)
-        .expect_err("moving an unsafe closure into a name must retain capture safety facts");
+    type_check(aliased).expect("a local callable that captured a name is a function value");
+
+    // The name is still written once: a second place is an affine violation.
+    let twice = r#"
+fun main: () -> Int32 = {
+    val values = [1, 2];
+    val label = "captured";
+    val first = values map { |value| label };
+    label |> string_length
+}
+"#;
+    let err = type_check(twice).expect_err("a name written in a block and after it is used twice");
     assert!(
-        err.contains("Binding label") && err.contains("map callback"),
-        "diagnostic should survive a local callable binding, got: {err}"
+        err.contains("Variable label has already been used"),
+        "diagnostic should report the second place, got: {err}"
     );
 }
 
 #[test]
-fn repeated_list_operation_rejects_an_opaque_callback_parameter() {
+fn repeated_list_operation_accepts_an_opaque_callback_parameter() {
     let input = r#"
 fun replay: (values: List<Int32>, callback: Int32 -> Int32) -> List<Int32> = {
     (values, callback) map
 }
 "#;
 
-    let err = type_check(input)
-        .expect_err("a repeated operation must not accept a callback with unknown captures");
-    assert!(
-        err.contains("Callable callback")
-            && err.contains("map callback")
-            && err.contains("captures are not known")
-            && err.contains("immutable Copy values"),
-        "diagnostic should explain why opaque callbacks cannot be repeated, got: {err}"
-    );
+    type_check(input).expect("a callable parameter in a repeated position is a function value");
 }
 
 #[test]
@@ -371,7 +381,7 @@ fun main: () -> Option<String> = {
 }
 
 #[test]
-fn while_loop_rejects_affine_outer_consumption() {
+fn while_loop_reads_an_affine_outer_name_written_once() {
     let input = r#"
 fun main: () = {
     val label = "captured";
@@ -381,10 +391,21 @@ fun main: () = {
 }
 "#;
 
-    let err = type_check(input).expect_err("a repeated loop body cannot replay an affine value");
+    type_check(input).expect("a name written once in a loop is read on every pass");
+
+    let twice = r#"
+fun main: () = {
+    val label = "captured";
+    true while {
+        label print;
+        label print
+    }
+}
+"#;
+    let err = type_check(twice).expect_err("a name written at two places in a loop is used twice");
     assert!(
-        err.contains("Binding label") && err.contains("while loop"),
-        "diagnostic should identify the loop capture, got: {err}"
+        err.contains("Variable label has already been used"),
+        "diagnostic should report the second place, got: {err}"
     );
 }
 

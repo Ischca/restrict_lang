@@ -115,7 +115,9 @@ These points were decided by the language author during the discussion.
     `LANGUAGE_SPECIFICATION.md` Section 5.4 and in Decision 8 of
     `NAMING_AND_SYNTAX_DECISIONS.md`.
 
-Points 12 to 18 were decided on 2026-11-21. None is implemented.
+Points 12 to 18 were decided on 2026-11-21. Points 12 and 13 are implemented
+and specified in `LANGUAGE_SPECIFICATION.md` Sections 5.9 and 7.4; the others
+are not.
 
 12. **A name is counted by where it is written.** A name can be written at one
     place in the source. How often that place runs is not counted. A name
@@ -164,9 +166,8 @@ first.
 > written any number of times inside that block.
 
 The count is of places in the source, taken along each path of execution
-(Section 2, point 12). `LANGUAGE_SPECIFICATION.md` Section 7.4 still words the
-rule as "used once" and still restricts what a repeated region may capture;
-that is the implemented state.
+(Section 2, point 12). `LANGUAGE_SPECIFICATION.md` Section 7.4 states the rule
+in these words.
 
 Three kinds of block receive names:
 
@@ -222,8 +223,8 @@ logger, live in a `with` context and not in local names.
 ### Names inside loops
 
 A name written at one place may sit inside a loop or inside a block given to a
-verb. It is then read on every pass (Section 2, point 12). Not implemented; the
-compiler rejects all three examples today.
+verb. It is then read on every pass (Section 2, point 12). Implemented; all
+three examples are accepted and run.
 
 ```rust
 lines filter { (it, prefix) string_starts_with }
@@ -371,11 +372,10 @@ be called.
   compiler expands in place this is a jump. For a function the program defines
   and passes a block to, the call has to be unwound, and WebAssembly as used
   here has no exception mechanism. The runtime protocol is not designed.
-- **Captured values and loop reclamation.** Point 12 of Section 2 lets a
-  repeated block hold an outer list or string. A loop reclaims storage on every
-  pass. Whether a held value survives that reclamation in the current code
-  generation has not been checked. `text { |t| users map { |u| u.name + t } }`
-  is rejected today.
+- **A non-scalar `mut val` read inside a scope given to a verb.** Point 12 is
+  implemented for immutable names and for scalar `mut val`s. A scope given to
+  a verb still cannot read an outer `mut val` of another type; how that reads
+  is settled by point 14, which is not implemented.
 - **`Option` and `Result` of scalars.** `Option<Int32>` is Copy today and can
   be used through a name any number of times. Point 15 of Section 2 covers
   program-defined enums only. These two are types the language provides.
@@ -611,7 +611,11 @@ This is a proposal, not a commitment.
    received name inside its block. Copying stays as it is today. Done.
 2. Count names by where they are written: remove the restriction on what a
    repeated region may capture, and state the copy meaning in the
-   specification (Section 2, points 12 and 13).
+   specification (Section 2, points 12 and 13). Done. The code generator
+   needed no change: a value held across passes is older than every mark taken
+   inside the loop or the callback, and exits move only what lies above their
+   own mark. Sixty-three programs were run on small arenas to check it,
+   including arrays of heap values updated in place.
 3. Close the remaining exceptions: arrays, `mut val`, program-defined enums,
    and scalar facts (Section 2, points 14 to 17).
 4. Rewrite the index loops of the standard library with verbs.

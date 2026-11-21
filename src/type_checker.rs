@@ -103,19 +103,20 @@ pub enum TypeError {
     /// Attempt to use a value that has already been consumed
     AffineViolation(String),
 
-    /// A callback or loop may execute more than once but captures state that
-    /// cannot be replayed safely.
-    RepeatedCapture {
+    /// A block or lambda given to a verb that may run it more than once reads
+    /// an outer `mut val` that is not a scalar.
+    RepeatedMutableCapture {
         binding: String,
         context: String,
         found: String,
     },
 
-    /// A callback may execute more than once, but the checker cannot prove
-    /// that its hidden captures are replay-safe.
-    UnprovenRepeatedCallable {
-        callable: String,
+    /// A loop or a block that may run more than once holds a resource, which
+    /// cannot be copied to each pass.
+    RepeatedResourceCapture {
+        binding: String,
         context: String,
+        found: String,
     },
 
     /// Attempt to mutate an immutable binding
@@ -312,17 +313,21 @@ impl fmt::Display for TypeError {
                     "Variable {name} has already been used (affine type violation)"
                 )
             }
-            TypeError::RepeatedCapture {
+            TypeError::RepeatedMutableCapture {
                 binding,
                 context,
                 found,
             } => write!(
                 f,
-                "Binding {binding} has {found} and cannot be captured by {context}, which may execute more than once; repeated regions may capture only immutable Copy values"
+                "Binding {binding} is a mutable {found} and cannot be read inside {context}, which may execute more than once; only a mutable Int32, Int64, Float64, Boolean or Char can be read there (the block takes the value the binding has when the block is created), so copy the value into an immutable `val` before the block"
             ),
-            TypeError::UnprovenRepeatedCallable { callable, context } => write!(
+            TypeError::RepeatedResourceCapture {
+                binding,
+                context,
+                found,
+            } => write!(
                 f,
-                "Callable {callable} cannot be passed to {context}, which may execute more than once, because its captures are not known; repeated callbacks must be proven to capture only immutable Copy values"
+                "Binding {binding} has type {found}, which holds a resource (a temporal type), and cannot be captured by {context}, which may execute more than once; a resource cannot be copied to each pass"
             ),
             TypeError::ImmutableReassignment(name) => {
                 write!(f, "Cannot reassign to immutable variable {name}")
@@ -792,7 +797,6 @@ const LABEL_SENTINEL: &str = "$label:";
 struct Variable {
     ty: TypedType,
     mutable: bool,
-    callable_parameter: bool,
     used: bool, // For affine type checking
     /// A name that a block received: a parameter of a block-form lambda or a
     /// name bound by a `match` arm pattern. It may be read any number of times
@@ -803,14 +807,35 @@ struct Variable {
     deferred_alias_group_id: Option<u64>,
     was_deferred_callable: bool,
     flexible_collection_literal: bool,
-    repeated_callable_safety: Option<RepeatedCallableSafety>,
+    /// For a function value whose captures are known: a capture that a block
+    /// or lambda given to a verb cannot take (see `CaptureHazard`).
+    repeated_capture_hazard: Option<CaptureHazard>,
 }
 
+/// What a closure holds that a verb may not run more than once.
 #[derive(Debug, Clone)]
-enum RepeatedCallableSafety {
-    Safe,
-    Unsafe { binding: String, found: String },
-    Unknown,
+enum CaptureHazard {
+    /// An outer `mut val` that is not a scalar.
+    MutableState { binding: String, ty: String },
+    /// A value that is or contains a temporal type, a resource.
+    Resource { binding: String, ty: String },
+}
+
+impl CaptureHazard {
+    fn into_error(self, context: &str) -> TypeError {
+        match self {
+            CaptureHazard::MutableState { binding, ty } => TypeError::RepeatedMutableCapture {
+                binding,
+                context: context.to_string(),
+                found: ty,
+            },
+            CaptureHazard::Resource { binding, ty } => TypeError::RepeatedResourceCapture {
+                binding,
+                context: context.to_string(),
+                found: ty,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -3510,30 +3535,22 @@ impl TypeChecker {
             .is_some_and(|var| var.was_deferred_callable)
     }
 
-    fn peek_repeated_callable_safety(&self, name: &str) -> Option<RepeatedCallableSafety> {
+    fn peek_repeated_capture_hazard(&self, name: &str) -> Option<CaptureHazard> {
         self.var_env
             .iter()
             .rev()
             .find_map(|scope| scope.get(name))
-            .and_then(|var| var.repeated_callable_safety.clone())
+            .and_then(|var| var.repeated_capture_hazard.clone())
     }
 
-    fn is_callable_parameter(&self, name: &str) -> bool {
-        self.var_env
-            .iter()
-            .rev()
-            .find_map(|scope| scope.get(name))
-            .is_some_and(|var| var.callable_parameter)
-    }
-
-    fn set_repeated_callable_safety(
+    fn set_repeated_capture_hazard(
         &mut self,
         name: &str,
-        safety: RepeatedCallableSafety,
+        hazard: CaptureHazard,
     ) -> Result<(), TypeError> {
         for scope in self.var_env.iter_mut().rev() {
             if let Some(var) = scope.get_mut(name) {
-                var.repeated_callable_safety = Some(safety);
+                var.repeated_capture_hazard = Some(hazard);
                 return Ok(());
             }
         }
@@ -4351,17 +4368,6 @@ impl TypeChecker {
         }
     }
 
-    fn bind_parameter(&mut self, name: String, ty: TypedType) -> Result<(), TypeError> {
-        self.bind_var(name.clone(), ty, false)?;
-        for scope in self.var_env.iter_mut().rev() {
-            if let Some(var) = scope.get_mut(&name) {
-                var.callable_parameter = matches!(var.ty, TypedType::Function { .. });
-                return Ok(());
-            }
-        }
-        Err(TypeError::UndefinedVariable(name))
-    }
-
     fn bind_var_with_deferred(
         &mut self,
         name: String,
@@ -4384,11 +4390,9 @@ impl TypeChecker {
         current_scope.insert(
             name,
             Variable {
-                repeated_callable_safety: matches!(&ty, TypedType::Function { .. })
-                    .then_some(RepeatedCallableSafety::Unknown),
+                repeated_capture_hazard: None,
                 ty,
                 mutable,
-                callable_parameter: false,
                 used: false,
                 received: false,
                 pending_inference_uses: 0,
@@ -6810,7 +6814,7 @@ impl TypeChecker {
         for param in &func.params {
             let ty = self.convert_type(&param.ty)?;
             param_types.push((param.name.clone(), ty.clone()));
-            self.bind_parameter(param.name.clone(), ty)?;
+            self.bind_var(param.name.clone(), ty, false)?;
         }
 
         let expected_return_type = func
@@ -6977,9 +6981,11 @@ impl TypeChecker {
         }
 
         self.check_pattern(&bind.pattern, &ty)?;
-        let repeated_callable_safety = matches!(&ty, TypedType::Function { .. }).then(|| {
-            self.repeated_callable_safety_for_binding_value(&bind.value, deferred_binding.as_ref())
-        });
+        let repeated_capture_hazard = if matches!(&ty, TypedType::Function { .. }) {
+            self.repeated_capture_hazard_for_binding_value(&bind.value, deferred_binding.as_ref())
+        } else {
+            None
+        };
 
         // Handle pattern binding
         if let (Pattern::Ident(name), Some(deferred)) = (&bind.pattern, deferred_binding) {
@@ -6996,8 +7002,8 @@ impl TypeChecker {
         if let (true, Pattern::Ident(name)) = (inherits_deferred_origin, &bind.pattern) {
             self.mark_var_as_deferred_origin(name)?;
         }
-        if let (Pattern::Ident(name), Some(safety)) = (&bind.pattern, repeated_callable_safety) {
-            self.set_repeated_callable_safety(name, safety)?;
+        if let (Pattern::Ident(name), Some(hazard)) = (&bind.pattern, repeated_capture_hazard) {
+            self.set_repeated_capture_hazard(name, hazard)?;
         }
 
         if annotated_ty.is_none()
@@ -7014,57 +7020,47 @@ impl TypeChecker {
         Ok(())
     }
 
-    fn repeated_callable_safety_for_binding_value(
+    fn repeated_capture_hazard_for_binding_value(
         &self,
         value: &Expr,
         deferred: Option<&DeferredBinding>,
-    ) -> RepeatedCallableSafety {
+    ) -> Option<CaptureHazard> {
         if let Some(deferred) = deferred {
-            return self.repeated_callable_safety_for_deferred(deferred);
+            return self.repeated_capture_hazard_for_deferred(deferred);
         }
 
         match &value.kind {
-            ExprKind::Lambda(lambda) => self.repeated_lambda_capture_safety(lambda),
-            ExprKind::Ident(name) => self
-                .peek_repeated_callable_safety(name)
-                .or_else(|| {
-                    self.functions
-                        .contains_key(name)
-                        .then_some(RepeatedCallableSafety::Safe)
-                })
-                .unwrap_or(RepeatedCallableSafety::Unknown),
-            _ => RepeatedCallableSafety::Unknown,
+            ExprKind::Lambda(lambda) => self.repeated_lambda_capture_hazard(lambda),
+            ExprKind::Ident(name) => self.peek_repeated_capture_hazard(name),
+            _ => None,
         }
     }
 
-    fn repeated_callable_safety_for_deferred(
+    fn repeated_capture_hazard_for_deferred(
         &self,
         deferred: &DeferredBinding,
-    ) -> RepeatedCallableSafety {
+    ) -> Option<CaptureHazard> {
         match deferred {
-            DeferredBinding::Lambda(lambda) => self.repeated_lambda_capture_safety(lambda),
-            DeferredBinding::GenericFunction { .. } => RepeatedCallableSafety::Safe,
+            DeferredBinding::Lambda(lambda) => self.repeated_lambda_capture_hazard(lambda),
+            DeferredBinding::GenericFunction { .. } => None,
             DeferredBinding::BranchCallable(callable) => {
-                let mut has_unknown_candidate = false;
                 for candidate in &callable.candidates {
                     let DeferredCallableCandidate::Lambda(candidate) = candidate else {
-                        has_unknown_candidate = true;
                         continue;
                     };
                     for (binding, ty) in &candidate.captures {
-                        if !self.is_copyable(ty) {
-                            return RepeatedCallableSafety::Unsafe {
-                                binding: binding.clone(),
-                                found: format!("affine type {}", format_typed_type(ty)),
-                            };
+                        let mutable = self
+                            .var_env
+                            .iter()
+                            .rev()
+                            .find_map(|scope| scope.get(binding))
+                            .is_some_and(|var| var.mutable);
+                        if let Some(hazard) = self.capture_hazard(binding, ty, mutable) {
+                            return Some(hazard);
                         }
                     }
                 }
-                if has_unknown_candidate {
-                    RepeatedCallableSafety::Unknown
-                } else {
-                    RepeatedCallableSafety::Safe
-                }
+                None
             }
         }
     }
@@ -8145,7 +8141,7 @@ impl TypeChecker {
 
             let param_types = self.impl_method_param_types(&target, func)?;
             for (param_name, ty) in &param_types {
-                self.bind_parameter(param_name.clone(), ty.clone())?;
+                self.bind_var(param_name.clone(), ty.clone(), false)?;
             }
 
             let expected_return_type = func
@@ -9332,17 +9328,10 @@ impl TypeChecker {
         lambda: &LambdaExpr,
         context: &str,
     ) -> Result<(), TypeError> {
-        if let RepeatedCallableSafety::Unsafe { binding, found } =
-            self.repeated_lambda_capture_safety(lambda)
-        {
-            return Err(TypeError::RepeatedCapture {
-                binding,
-                context: format!("{context} callback"),
-                found,
-            });
+        match self.repeated_lambda_capture_hazard(lambda) {
+            Some(hazard) => Err(hazard.into_error(&format!("{context} callback"))),
+            None => Ok(()),
         }
-
-        Ok(())
     }
 
     fn reject_unsafe_repeated_callable_argument(
@@ -9353,26 +9342,13 @@ impl TypeChecker {
         let ExprKind::Ident(name) = &argument.kind else {
             return Ok(());
         };
-        match self.peek_repeated_callable_safety(name) {
-            Some(RepeatedCallableSafety::Unsafe { binding, found }) => {
-                Err(TypeError::RepeatedCapture {
-                    binding,
-                    context: format!("{context} callback"),
-                    found,
-                })
-            }
-            Some(RepeatedCallableSafety::Unknown) if self.is_callable_parameter(name) => {
-                Err(TypeError::UnprovenRepeatedCallable {
-                    callable: name.clone(),
-                    context: format!("{context} callback"),
-                })
-            }
-            Some(RepeatedCallableSafety::Unknown) => Ok(()),
-            Some(RepeatedCallableSafety::Safe) | None => Ok(()),
+        match self.peek_repeated_capture_hazard(name) {
+            Some(hazard) => Err(hazard.into_error(&format!("{context} callback"))),
+            None => Ok(()),
         }
     }
 
-    fn repeated_lambda_capture_safety(&self, lambda: &LambdaExpr) -> RepeatedCallableSafety {
+    fn repeated_lambda_capture_hazard(&self, lambda: &LambdaExpr) -> Option<CaptureHazard> {
         let bound_vars = lambda
             .params
             .iter()
@@ -9393,17 +9369,86 @@ impl TypeChecker {
             else {
                 continue;
             };
-            if var.mutable || !self.is_copyable(&var.ty) {
-                let found = if var.mutable {
-                    format!("mutable type {}", format_typed_type(&var.ty))
-                } else {
-                    format!("affine type {}", format_typed_type(&var.ty))
-                };
-                return RepeatedCallableSafety::Unsafe { binding, found };
+            if let Some(hazard) = self.capture_hazard(&binding, &var.ty, var.mutable) {
+                return Some(hazard);
             }
         }
 
-        RepeatedCallableSafety::Safe
+        None
+    }
+
+    /// Whether a block or lambda that a verb may run more than once cannot
+    /// capture `binding`. An immutable name is read on every pass, since a
+    /// name is counted where it is written. A resource cannot be read twice.
+    /// A scalar `mut val` is taken with the value it has when the closure is
+    /// created. Any other `mut val` stays rejected until the rule for reading
+    /// it is decided.
+    fn capture_hazard(
+        &self,
+        binding: &str,
+        ty: &TypedType,
+        mutable: bool,
+    ) -> Option<CaptureHazard> {
+        if mutable {
+            return (!Self::is_scalar_type(ty)).then(|| CaptureHazard::MutableState {
+                binding: binding.to_string(),
+                ty: format_typed_type(ty),
+            });
+        }
+        (Self::type_contains_temporal(ty) && !self.is_copyable(ty)).then(|| {
+            CaptureHazard::Resource {
+                binding: binding.to_string(),
+                ty: format_typed_type(ty),
+            }
+        })
+    }
+
+    fn is_scalar_type(ty: &TypedType) -> bool {
+        matches!(
+            ty,
+            TypedType::Int32
+                | TypedType::Int64
+                | TypedType::Float64
+                | TypedType::Boolean
+                | TypedType::Char
+        )
+    }
+
+    /// Whether `ty` is or contains a temporal type, the only resource-like
+    /// type that exists today.
+    fn type_contains_temporal(ty: &TypedType) -> bool {
+        match ty {
+            TypedType::Temporal { .. } => true,
+            TypedType::Option(inner) | TypedType::List(inner) | TypedType::Array(inner, _) => {
+                Self::type_contains_temporal(inner)
+            }
+            TypedType::Result(ok, err) => {
+                Self::type_contains_temporal(ok) || Self::type_contains_temporal(err)
+            }
+            TypedType::Record { type_args, .. } => {
+                type_args.iter().any(Self::type_contains_temporal)
+            }
+            TypedType::Function {
+                params,
+                return_type,
+            } => {
+                params.iter().any(Self::type_contains_temporal)
+                    || Self::type_contains_temporal(return_type)
+            }
+            TypedType::Projection { base, args, .. } => {
+                Self::type_contains_temporal(base) || args.iter().any(Self::type_contains_temporal)
+            }
+            TypedType::Int32
+            | TypedType::Int64
+            | TypedType::Float64
+            | TypedType::Boolean
+            | TypedType::String
+            | TypedType::Char
+            | TypedType::Unit
+            | TypedType::Enum { .. }
+            | TypedType::TypeParam(_)
+            | TypedType::InferVar(_) => false,
+        }
     }
 
     fn solve_apply_argument_constraint(
@@ -12166,8 +12211,7 @@ impl TypeChecker {
                     deferred: None,
                     deferred_alias_group_id: None,
                     was_deferred_callable: false,
-                    repeated_callable_safety: None,
-                    callable_parameter: false,
+                    repeated_capture_hazard: None,
                     pending_inference_uses: 0,
                     flexible_collection_literal: false,
                 },
@@ -12416,13 +12460,15 @@ impl TypeChecker {
         self.pop_scope();
         body_result?;
 
-        self.reject_repeated_region_consumption(&repeated_region_base, "while loop")?;
+        self.reject_repeated_resource_consumption(&repeated_region_base, "while loop")?;
 
         // While loops always return Unit
         Ok(TypedType::Unit)
     }
 
-    fn reject_repeated_region_consumption(
+    /// A name written once inside a loop is read on every pass, which is
+    /// allowed for any value except a resource.
+    fn reject_repeated_resource_consumption(
         &self,
         before: &[HashMap<String, Variable>],
         context: &str,
@@ -12441,11 +12487,15 @@ impl TypeChecker {
                 };
                 let consumed = (!before_var.used && after_var.used)
                     || after_var.pending_inference_uses > before_var.pending_inference_uses;
-                if consumed && !after_var.mutable && !self.is_copyable(&after_var.ty) {
-                    return Err(TypeError::RepeatedCapture {
+                if consumed
+                    && !after_var.mutable
+                    && Self::type_contains_temporal(&after_var.ty)
+                    && !self.is_copyable(&after_var.ty)
+                {
+                    return Err(TypeError::RepeatedResourceCapture {
                         binding: name.clone(),
                         context: context.to_string(),
-                        found: format!("affine type {}", format_typed_type(&after_var.ty)),
+                        found: format_typed_type(&after_var.ty),
                     });
                 }
             }

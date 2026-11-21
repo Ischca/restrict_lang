@@ -317,7 +317,7 @@ enum State { Ready, Busy }
 fun same: () -> Boolean = {
     val left = () State::Ready;
     val right = () State::Ready;
-    (left == right) && (left != () State::Busy)
+    (left == right) && (() State::Ready != () State::Busy)
 }
 "#,
     )
@@ -363,8 +363,9 @@ fun bad: (text: String) -> Message = {
 }
 
 #[test]
-fn enum_is_copy_only_when_every_payload_is_copy() {
-    let copy_source = r#"
+fn enum_is_an_ordinary_value_whatever_its_payloads() {
+    let scalar_payload_error = check_source(
+        r#"
 enum Code {
     Empty
     Value(Int32)
@@ -381,8 +382,48 @@ fun score: (code: Code) -> Int32 = {
     };
     first + second
 }
-"#;
-    check_source(copy_source).expect("an enum with only scalar payloads should be Copy");
+"#,
+    )
+    .expect_err("an enum with only scalar payloads is no longer Copy");
+    assert!(matches!(scalar_payload_error, TypeError::AffineViolation(name) if name == "code"));
+
+    let payload_free_error = check_source(
+        r#"
+enum Mode { Fast Slow }
+
+fun twice: (mode: Mode) -> Int32 = {
+    val first = mode match { Mode::Fast => { 1 } Mode::Slow => { 2 } };
+    val second = mode match { Mode::Fast => { 1 } Mode::Slow => { 2 } };
+    first + second
+}
+"#,
+    )
+    .expect_err("a payload-free enum is no longer Copy");
+    assert!(matches!(payload_free_error, TypeError::AffineViolation(name) if name == "mode"));
+
+    check_source(
+        r#"
+enum Code {
+    Empty
+    Value(Int32)
+}
+
+fun score: (code: Code) -> Int32 = {
+    code {
+        val first = it match {
+            Code::Empty => { 0 }
+            Code::Value(value) => { value }
+        };
+        val second = it match {
+            Code::Empty => { 0 }
+            Code::Value(value) => { value }
+        };
+        first + second
+    }
+}
+"#,
+    )
+    .expect("a scope opened from the enum receives it for several uses");
 
     let affine_error = check_source(
         r#"

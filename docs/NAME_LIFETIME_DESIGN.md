@@ -115,9 +115,9 @@ These points were decided by the language author during the discussion.
     `LANGUAGE_SPECIFICATION.md` Section 5.4 and in Decision 8 of
     `NAMING_AND_SYNTAX_DECISIONS.md`.
 
-Points 12 to 18 were decided on 2026-11-21. Points 12, 13, and 17 are
-implemented and specified in `LANGUAGE_SPECIFICATION.md` Sections 5.9 and 7.4;
-the others are not.
+Points 12 to 18 were decided on 2026-11-21. Points 12, 13, 15, and 17 are
+implemented and specified in `LANGUAGE_SPECIFICATION.md` Sections 4.5, 5.9, and
+7.4; points 14, 16, and 18 are not.
 
 12. **A name is counted by where it is written.** A name can be written at one
     place in the source. How often that place runs is not counted. A name

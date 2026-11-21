@@ -18,8 +18,9 @@ in later code works against the philosophy.
 
 Scalar values are exempt by design. They are common values that exist
 independently of any program, so reusing one leaves nothing program-specific
-within reach. Mutable bindings, and non-scalar Copy values such as payload-free
-enums, are current exceptions.
+within reach. Mutable bindings, and the Copy values the language itself
+provides beyond scalars (an `Option`, `Result`, or `Array` of Copy values), are
+current exceptions.
 
 New language features are judged against this philosophy: a feature should
 reduce the choices open to downstream code, not add to them. The design record
@@ -545,10 +546,23 @@ The current slice has these constraints:
   first-class constructor values are outside this slice. Use `match` on
   qualified variants when comparing payload-carrying enum values.
 
-An enum value is Copy only when every payload type is Copy. A payload-free enum
-is therefore Copy and may be used multiple times under affine rules. Constructing
-a payload variant moves an affine payload, and matching an enum consumes the
-scrutinee once under the ordinary affine rules.
+An enum value is an ordinary value, whatever its payloads: it is not Copy, and a
+name bound to one can be written at one place (Section 7.4). This holds for a
+payload-free enum too. The exemption for scalars rests on their existing
+independently of any program, and an enum that a program defines does not fit
+that reason. To use an enum value several times, open a scope from it or match
+on it; a name bound by a `match` arm is a received name.
+
+```rust
+mode {
+    (it == Mode::Fast) then { 1 } else { it |> cost }
+}
+```
+
+Constructing a payload variant moves an affine payload, and matching an enum
+consumes the scrutinee once. Reading an enum-typed field of a record follows
+the rule for any non-Copy field. `Option` and `Result` are provided by the
+language and keep their own rule: they are Copy when their payloads are.
 
 ## 5. Expressions
 
@@ -1510,9 +1524,10 @@ fun describe: (text: String) -> String = {
 }
 ```
 
-**Exempt from the rule.** A value of a Copy type (the scalars `Int32`,
-`Int64`, `Float64`, `Boolean`, `Char`, `Unit`, and other Copy values such as
-payload-free enums) may be used any number of times through any name. A
+**Exempt from the rule.** A value of a Copy type may be used any number of
+times through any name. The Copy types are the scalars (`Int32`, `Int64`,
+`Float64`, `Boolean`, `Char`), `Unit`, and an `Option`, `Result`, or `Array`
+whose contents are Copy. A program-defined enum is not Copy (Section 4.5). A
 `mut val` binding may be read any number of times.
 
 **Scalar facts.** A scalar fact of a value is read without using the name.

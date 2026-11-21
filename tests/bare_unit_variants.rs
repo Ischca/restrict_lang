@@ -291,7 +291,7 @@ fn bare_variant_in_record_initializer() {
         r#"
 export fun run: () -> Int32 = {
     val entry = Entry { level: LEVEL_INFO, code: 7 }
-    (entry.level rank) * 100 + entry.code
+    entry { (it.level rank) * 100 + it.code }
 }
 "#,
     );

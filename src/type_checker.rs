@@ -3449,12 +3449,12 @@ impl TypeChecker {
             TypedType::Option(inner) => self.is_copyable(inner),
             TypedType::Result(ok, err) => self.is_copyable(ok) && self.is_copyable(err),
             TypedType::Array(inner, _) => self.is_copyable(inner),
-            TypedType::Enum { name } => self.enums.get(name).is_some_and(|enum_def| {
-                enum_def
-                    .variants
-                    .values()
-                    .all(|payload| payload.as_ref().is_none_or(|ty| self.is_copyable(ty)))
-            }),
+            // A program-defined enum is an ordinary value whatever its payloads:
+            // scalars are exempt because they exist independently of any
+            // program, and an enum that a program defines does not fit that
+            // reason. `Option` and `Result` are provided by the language and
+            // keep their payload-based rule above.
+            TypedType::Enum { .. } => false,
             // Lists are always heap-allocated, so not copyable
             TypedType::List(_) => false,
             // Strings are heap-allocated, so not copyable

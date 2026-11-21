@@ -302,7 +302,7 @@ fun bad: () -> Int32 = {
 }
 
 #[test]
-fn enum_takes_display_and_payload_free_equality_and_copy_execute() {
+fn enum_takes_display_and_payload_free_equality_execute() {
     let source = r#"
 enum Status {
     Ready
@@ -333,10 +333,10 @@ export fun emit_statuses: () -> () = {
 export fun check_mode_equality: () -> Int32 = {
     val m = () Mode::Fast;
     val first = m == () Mode::Fast;
-    val second = m != () Mode::Slow;
-    val copy_a = m;
-    val copy_b = m;
-    val third = copy_a == copy_b;
+    val a = () Mode::Slow;
+    val b = () Mode::Slow;
+    val second = a == b;
+    val third = () Mode::Fast != () Mode::Slow;
     (first && second && third) then { 1 } else { 0 }
 }
 "#;

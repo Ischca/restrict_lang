@@ -13,8 +13,8 @@
     "rustc": "rustc 1.94.1 (e408947bf 2026-03-25)"
   },
   "provenance": {
-    "sourceRevision": "eb00fb63c36f9043e56078c01e45d2f8d20ff7c7",
-    "generatedAtUnixSeconds": 1795134372,
+    "sourceRevision": "3a0fafb2bfc9e10b6869af00b5e29ccdaa342a90",
+    "generatedAtUnixSeconds": 1795252984,
     "timingHost": {
       "os": "macos",
       "architecture": "aarch64",
@@ -32,9 +32,9 @@
       "expected": 599990000,
       "arenaBytes": 65536,
       "rawArtifact": {
-        "wasmSha256": "73fa897fee59879b35d53a31296ab39181a68816460ccb4bc0c89c57c4e17a8d",
-        "wasmBytes": 31573,
-        "zstdBytes": 7376
+        "wasmSha256": "7fe2b657878da6e0676f9dc86d2a9f82c1e251fa71a48d1308cdb53aded72378",
+        "wasmBytes": 31703,
+        "zstdBytes": 7381
       },
       "optimizedArtifact": {
         "wasmSha256": "2a84a702df5101e501e5aa75d7ed2329a7ebe1bf55cbdc2c8306895a21ce3969",
@@ -58,10 +58,10 @@
       "warmupIterations": 10,
       "iterations": 100,
       "timingReference": {
-        "optimizedCompileNs": 6872291,
-        "runtimeCompileNs": 327333,
-        "coldInstantiationNs": 40709,
-        "medianNs": 80042
+        "optimizedCompileNs": 5878750,
+        "runtimeCompileNs": 317458,
+        "coldInstantiationNs": 38791,
+        "medianNs": 86583
       }
     },
     {
@@ -73,9 +73,9 @@
       "expected": 75025,
       "arenaBytes": 65536,
       "rawArtifact": {
-        "wasmSha256": "246ebe44979c9080e9cb52c83daaeec3b88d997ad4f6519aaa5e9aaa00fc73e3",
-        "wasmBytes": 32169,
-        "zstdBytes": 7468
+        "wasmSha256": "7b3b8c9afc1bb5ea309bcb52cade9ba5f6a2ab17ba02c4c895729f168d6cf55b",
+        "wasmBytes": 32299,
+        "zstdBytes": 7472
       },
       "optimizedArtifact": {
         "wasmSha256": "fa23bde7911174e139311084f1e2d8d9bbe1d3465fe9d75ca1f3c933e55ea653",
@@ -99,10 +99,10 @@
       "warmupIterations": 5,
       "iterations": 30,
       "timingReference": {
-        "optimizedCompileNs": 5883041,
-        "runtimeCompileNs": 39000,
-        "coldInstantiationNs": 7750,
-        "medianNs": 4798541
+        "optimizedCompileNs": 5817583,
+        "runtimeCompileNs": 37042,
+        "coldInstantiationNs": 24875,
+        "medianNs": 4667375
       }
     },
     {
@@ -114,9 +114,9 @@
       "expected": 1599850000,
       "arenaBytes": 1048576,
       "rawArtifact": {
-        "wasmSha256": "456115eb8ba167d3cd733ef2cff2af832c158c66a0d438e75559f34076eaf718",
-        "wasmBytes": 32405,
-        "zstdBytes": 7589
+        "wasmSha256": "d80294cb75d63f563b7787d58e25c520100ecbee43ec8dadd9bcf0add120301d",
+        "wasmBytes": 32535,
+        "zstdBytes": 7587
       },
       "optimizedArtifact": {
         "wasmSha256": "5d6ce283d6c62950519098e51af85e57aee47430efe665de7bc630cbe6c3b97c",
@@ -140,10 +140,10 @@
       "warmupIterations": 10,
       "iterations": 100,
       "timingReference": {
-        "optimizedCompileNs": 5254791,
-        "runtimeCompileNs": 38500,
-        "coldInstantiationNs": 305041,
-        "medianNs": 634541
+        "optimizedCompileNs": 5182375,
+        "runtimeCompileNs": 39209,
+        "coldInstantiationNs": 341916,
+        "medianNs": 626709
       }
     },
     {
@@ -155,9 +155,9 @@
       "expected": 54400,
       "arenaBytes": 1048576,
       "rawArtifact": {
-        "wasmSha256": "ca567f507ffb0bac81307f0707509bd24e1df8717208eccc95af0ed0af749173",
-        "wasmBytes": 34363,
-        "zstdBytes": 8005
+        "wasmSha256": "580afac26ce172aa3af59c7490741a01da02034c46ce7b5d3a4d18d33cba508a",
+        "wasmBytes": 34493,
+        "zstdBytes": 8014
       },
       "optimizedArtifact": {
         "wasmSha256": "50d8ece56a4b77e1d9c55d0e5a74cddc63639509b11b5e2bf23cb64578d6afe1",
@@ -186,10 +186,10 @@
       "warmupIterations": 5,
       "iterations": 30,
       "timingReference": {
-        "optimizedCompileNs": 6091958,
-        "runtimeCompileNs": 68666,
-        "coldInstantiationNs": 121333,
-        "medianNs": 548167
+        "optimizedCompileNs": 5972625,
+        "runtimeCompileNs": 55750,
+        "coldInstantiationNs": 113375,
+        "medianNs": 536125
       }
     }
   ]

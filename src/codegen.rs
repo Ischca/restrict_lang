@@ -8602,134 +8602,98 @@ impl WasmCodeGen {
             },
         );
 
-        // Array set function
-        self.output.push_str(
-            "  (func $array_set (param $array i32) (param $index i32) (param $value i32)\n",
-        );
-        self.output
-            .push_str("    ;; Bounds check before writing an Int32-sized element\n");
-        self.output.push_str("    local.get $array\n");
-        self.output.push_str("    local.get $index\n");
-        self.output.push_str("    call $array_bounds_check\n");
-        self.output
-            .push_str("    ;; Calculate element address: array + 8 + (index * 4)\n");
-        self.output.push_str("    local.get $array\n");
-        self.output.push_str("    i32.const 8\n");
-        self.output.push_str("    i32.add\n");
-        self.output.push_str("    local.get $index\n");
-        self.output.push_str("    i32.const 4\n");
-        self.output.push_str("    i32.mul\n");
-        self.output.push_str("    i32.add\n");
-        self.output.push_str("    local.get $value\n");
-        self.output.push_str("    i32.store\n");
-        self.output.push_str("  )\n");
+        // Array set functions. Arrays are immutable values: each one allocates a
+        // new array with the layout of its argument, copies the argument
+        // (header and every element), stores the new element in the copy and
+        // returns the copy. Nothing writes into the array that is passed in.
+        // The element size is a property of the representation, so there is one
+        // function per representation; public source calls still use
+        // `array_set`.
+        for (name, elem_source, wasm_ty, elem_size, store_op) in [
+            ("array_set", "T", "i32", 4, "i32.store"),
+            ("array_set_f64", "Float64", "f64", 8, "f64.store"),
+            ("array_set_i64", "Int64", "i64", 8, "i64.store"),
+        ] {
+            self.output.push_str(&format!(
+                "  (func ${name} (param $array i32) (param $index i32) (param $value {wasm_ty}) (result i32)\n"
+            ));
+            self.output.push_str("    (local $bytes i32)\n");
+            self.output.push_str("    (local $out i32)\n");
+            self.output.push_str(&format!(
+                "    ;; Bounds check before copying a {elem_size}-byte-element array\n"
+            ));
+            self.output.push_str("    local.get $array\n");
+            self.output.push_str("    local.get $index\n");
+            self.output.push_str("    call $array_bounds_check\n");
+            self.output
+                .push_str("    ;; Size of the copy: 8-byte header + length * element size\n");
+            self.output.push_str("    local.get $array\n");
+            self.output.push_str("    i32.load ;; length\n");
+            self.output
+                .push_str(&format!("    i32.const {elem_size}\n"));
+            self.output.push_str("    i32.mul\n");
+            self.output.push_str("    i32.const 8\n");
+            self.output.push_str("    i32.add\n");
+            self.output.push_str("    local.set $bytes\n");
+            self.output.push_str("    local.get $bytes\n");
+            self.output.push_str("    call $allocate\n");
+            self.output.push_str("    local.set $out\n");
+            self.output.push_str("    local.get $out\n");
+            self.output.push_str("    local.get $array\n");
+            self.output.push_str("    local.get $bytes\n");
+            self.output.push_str("    memory.copy\n");
+            self.output.push_str(&format!(
+                "    ;; Store into the copy: out + 8 + (index * {elem_size})\n"
+            ));
+            self.output.push_str("    local.get $out\n");
+            self.output.push_str("    i32.const 8\n");
+            self.output.push_str("    i32.add\n");
+            self.output.push_str("    local.get $index\n");
+            self.output
+                .push_str(&format!("    i32.const {elem_size}\n"));
+            self.output.push_str("    i32.mul\n");
+            self.output.push_str("    i32.add\n");
+            self.output.push_str("    local.get $value\n");
+            self.output.push_str(&format!("    {store_op}\n"));
+            self.output.push_str("    local.get $out\n");
+            self.output.push_str("  )\n");
 
-        self.functions.insert(
-            "array_set".to_string(),
-            FunctionSig {
-                _params: vec![WasmType::I32, WasmType::I32, WasmType::I32],
-                result: None,
-            },
-        );
-        self.function_source_sigs.insert(
-            "array_set".to_string(),
-            FunctionSourceSig {
-                type_params: vec!["T".to_string()],
-                params: vec![
-                    Type::Generic("Array".to_string(), vec![Type::Named("T".to_string())]),
-                    Type::Named("Int32".to_string()),
-                    Type::Named("T".to_string()),
-                ],
-                result: Some(Type::Named("Unit".to_string())),
-            },
-        );
-
-        // Float64-specialized array set. Public source calls still use `array_set`.
-        self.output.push_str(
-            "  (func $array_set_f64 (param $array i32) (param $index i32) (param $value f64)\n",
-        );
-        self.output
-            .push_str("    ;; Bounds check before writing a Float64 element\n");
-        self.output.push_str("    local.get $array\n");
-        self.output.push_str("    local.get $index\n");
-        self.output.push_str("    call $array_bounds_check\n");
-        self.output
-            .push_str("    ;; Calculate element address: array + 8 + (index * 8)\n");
-        self.output.push_str("    local.get $array\n");
-        self.output.push_str("    i32.const 8\n");
-        self.output.push_str("    i32.add\n");
-        self.output.push_str("    local.get $index\n");
-        self.output.push_str("    i32.const 8\n");
-        self.output.push_str("    i32.mul\n");
-        self.output.push_str("    i32.add\n");
-        self.output.push_str("    local.get $value\n");
-        self.output.push_str("    f64.store\n");
-        self.output.push_str("  )\n");
-
-        self.functions.insert(
-            "array_set_f64".to_string(),
-            FunctionSig {
-                _params: vec![WasmType::I32, WasmType::I32, WasmType::F64],
-                result: None,
-            },
-        );
-        self.function_source_sigs.insert(
-            "array_set_f64".to_string(),
-            FunctionSourceSig {
-                type_params: vec![],
-                params: vec![
-                    Type::Generic(
-                        "Array".to_string(),
-                        vec![Type::Named("Float64".to_string())],
-                    ),
-                    Type::Named("Int32".to_string()),
-                    Type::Named("Float64".to_string()),
-                ],
-                result: Some(Type::Named("Unit".to_string())),
-            },
-        );
-
-        // Int64-specialized array set. Public source calls still use `array_set`.
-        self.output.push_str(
-            "  (func $array_set_i64 (param $array i32) (param $index i32) (param $value i64)\n",
-        );
-        self.output
-            .push_str("    ;; Bounds check before writing an Int64 element\n");
-        self.output.push_str("    local.get $array\n");
-        self.output.push_str("    local.get $index\n");
-        self.output.push_str("    call $array_bounds_check\n");
-        self.output
-            .push_str("    ;; Calculate element address: array + 8 + (index * 8)\n");
-        self.output.push_str("    local.get $array\n");
-        self.output.push_str("    i32.const 8\n");
-        self.output.push_str("    i32.add\n");
-        self.output.push_str("    local.get $index\n");
-        self.output.push_str("    i32.const 8\n");
-        self.output.push_str("    i32.mul\n");
-        self.output.push_str("    i32.add\n");
-        self.output.push_str("    local.get $value\n");
-        self.output.push_str("    i64.store\n");
-        self.output.push_str("  )\n");
-
-        self.functions.insert(
-            "array_set_i64".to_string(),
-            FunctionSig {
-                _params: vec![WasmType::I32, WasmType::I32, WasmType::I64],
-                result: None,
-            },
-        );
-        self.function_source_sigs.insert(
-            "array_set_i64".to_string(),
-            FunctionSourceSig {
-                type_params: vec![],
-                params: vec![
-                    Type::Generic("Array".to_string(), vec![Type::Named("Int64".to_string())]),
-                    Type::Named("Int32".to_string()),
-                    Type::Named("Int64".to_string()),
-                ],
-                result: Some(Type::Named("Unit".to_string())),
-            },
-        );
+            self.functions.insert(
+                name.to_string(),
+                FunctionSig {
+                    _params: vec![
+                        WasmType::I32,
+                        WasmType::I32,
+                        match wasm_ty {
+                            "f64" => WasmType::F64,
+                            "i64" => WasmType::I64,
+                            _ => WasmType::I32,
+                        },
+                    ],
+                    result: Some(WasmType::I32),
+                },
+            );
+            let array_ty = Type::Generic(
+                "Array".to_string(),
+                vec![Type::Named(elem_source.to_string())],
+            );
+            self.function_source_sigs.insert(
+                name.to_string(),
+                FunctionSourceSig {
+                    type_params: if elem_source == "T" {
+                        vec!["T".to_string()]
+                    } else {
+                        vec![]
+                    },
+                    params: vec![
+                        array_ty.clone(),
+                        Type::Named("Int32".to_string()),
+                        Type::Named(elem_source.to_string()),
+                    ],
+                    result: Some(array_ty),
+                },
+            );
+        }
 
         self.output
             .push_str("  (func $array_length (param $array i32) (result i32)\n");

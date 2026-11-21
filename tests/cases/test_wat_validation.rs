@@ -2638,7 +2638,7 @@ fn float_and_int64_array_update_functions_generate_valid_wat() {
 fun update_float: () -> Float64 = {
     with Arena {
         mut val arr: Array<Float64, 2> = [1.5, 2.5];
-        (arr, 0, 3.5) array_set;
+        arr = (arr, 0, 3.5) array_set;
         (arr, 0) array_get
     }
 }
@@ -2646,7 +2646,7 @@ fun update_float: () -> Float64 = {
 fun update_int64: () -> Int64 = {
     with Arena {
         mut val arr: Array<Int64, 2> = [10000000000, 20000000000];
-        (arr, 1, 30000000000) array_set;
+        arr = (arr, 1, 30000000000) array_set;
         (arr, 1) array_get
     }
 }
@@ -2696,8 +2696,8 @@ fun read_float: () -> Float64 = {
 fun update_empty_float: () -> Float64 = {
     with Arena {
         val readings = [];
-        (readings, 0, 3.5) array_set;
-        (readings, 0) array_get
+        val updated = (readings, 0, 3.5) array_set;
+        (updated, 0) array_get
     }
 }
 
@@ -2820,10 +2820,15 @@ fun main: () -> Int64 = {
 #[test]
 fn small_int64_collection_literals_and_unit_binding_generate_valid_wat() {
     let source = r#"
+fun finish_update: () -> () = {
+    ()
+}
+
 fun update_small_int64_array: () -> Int64 = {
     with Arena {
         mut val arr: Array<Int64, 2> = [1, 2];
-        val done = (arr, 1, 3) array_set;
+        arr = (arr, 1, 3) array_set;
+        val done = () finish_update;
         (arr, 1) array_get
     }
 }

@@ -571,7 +571,7 @@ fn builtin_completion_items() -> Vec<CompletionItem> {
         ),
         CompletionItem::new_simple(
             "array_set".to_string(),
-            "fun array_set: <T>(array: Array<T, N>, index: Int32, value: T) -> ()".to_string(),
+            "fun array_set: <T>(array: Array<T, N>, index: Int32, value: T) -> Array<T, N> (returns a new array; the argument is not changed)".to_string(),
         ),
         CompletionItem::new_simple(
             "list_tail".to_string(),

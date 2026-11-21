@@ -180,7 +180,7 @@ fn local_empty_array_infers_from_later_array_set_value() {
     let input = r#"
 fun main: () -> () = {
     val reviewers = [];
-    (reviewers, 0, (42) Option::Some) array_set
+    val updated = (reviewers, 0, (42) Option::Some) array_set
 }
 "#;
 
@@ -193,7 +193,7 @@ fn local_non_empty_array_infers_from_later_array_set_value() {
     let input = r#"
 fun main: () -> () = {
     val reviewers = [1, 2];
-    (reviewers, 0, 42) array_set
+    val updated = (reviewers, 0, 42) array_set
 }
 "#;
 

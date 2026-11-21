@@ -51,7 +51,8 @@ Facts read from the implementation:
 - `$array_set` writes into the array it is given and returns nothing.
   `Array<T, N>` is Copy when `T` is Copy (`is_copyable` in
   `src/type_checker.rs`). A plain `val` array can therefore be mutated in place
-  through several names.
+  through several names. *(True when measured. Since point 16 of Section 2 was
+  implemented, `array_set` returns a new array and writes into nothing.)*
 - A `mut val` assignment such as `b = a` copies the address, not the value.
 
 Checker behavior today, confirmed with the compiler:
@@ -115,9 +116,10 @@ These points were decided by the language author during the discussion.
     `LANGUAGE_SPECIFICATION.md` Section 5.4 and in Decision 8 of
     `NAMING_AND_SYNTAX_DECISIONS.md`.
 
-Points 12 to 18 were decided on 2026-11-21. Points 12, 13, 15, and 17 are
-implemented and specified in `LANGUAGE_SPECIFICATION.md` Sections 4.5, 5.9, and
-7.4; points 14, 16, and 18 are not.
+Points 12 to 18 were decided on 2026-11-21. Points 12, 13, 15, 16, and 17 are
+implemented and specified in `LANGUAGE_SPECIFICATION.md` Sections 4.2, 4.5,
+5.9, and 7.4; points 14 and 18 are not. Point 16 changed what `array_set`
+does; whether an array of Copy elements stays Copy is open (Section 4).
 
 12. **A name is counted by where it is written.** A name can be written at one
     place in the source. How often that place runs is not counted. A name
@@ -376,9 +378,19 @@ be called.
   implemented for immutable names and for scalar `mut val`s. A scope given to
   a verb still cannot read an outer `mut val` of another type; how that reads
   is settled by point 14, which is not implemented.
-- **`Option` and `Result` of scalars.** `Option<Int32>` is Copy today and can
-  be used through a name any number of times. Point 15 of Section 2 covers
-  program-defined enums only. These two are types the language provides.
+- **`Option`, `Result`, and `Array` of scalars.** `Option<Int32>`,
+  `Result<Int32, Int32>`, and `Array<Int32, N>` are Copy today and can be used
+  through a name any number of times. Point 15 of Section 2 covers
+  program-defined enums only, and point 16 makes arrays immutable without
+  saying whether they stay Copy. By the reason given in point 15 they would
+  not. It matters for point 14: a `mut val` of one of these types would move
+  when read, while a `val` of the same type could be written anywhere.
+- **A discarded value.** The specification says an expression statement must
+  be pure, but the checker does not reject a statement whose value is thrown
+  away; `{ 5; }` even has type `Int32`. Only a discarded `array_set` is
+  rejected, because after point 16 it would silently do nothing. A general
+  rule would reject 20 tests and one example today, mostly
+  `scratch |> list_count;` written as a statement.
 - **Which scalar facts.** Point 17 of Section 2 fixes the spelling. Implemented
   so far: `length` on `String`, `List<T>`, and `Array<T, N>`, which is what the
   functions that wrapped their whole body needed. `String.length` counts UTF-8

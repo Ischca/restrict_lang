@@ -23,10 +23,11 @@ Use an arena cursor checkpoint per executing scope, stored in Wasm frame
 locals. On normal exit, type-directed copying collects surviving new data
 into reusable scratch storage, rewrites only pointer fields, and compacts it
 at the checkpoint. Forwarding preserves sharing. Outer and static pointers
-are unchanged. Outer composite graphs are traversed in place so an inner
-execution can store a new heap-backed array element without losing its data.
-Forwarding also records visited outer objects to avoid revisiting aliases
-after pointer fields have been rewritten. Scratch storage is shared across exits, never across a running
+are unchanged. A type whose contents the compiler cannot see (a function
+value, a temporal type, an unresolved type) is still traversed in place as a
+conservative default; no operation writes into an existing object any more
+(see below). Forwarding also records visited outer objects to avoid revisiting
+aliases after pointer fields have been rewritten. Scratch storage is shared across exits, never across a running
 callback: exits do not invoke source or host functions. No physical arena is
 reserved for every pair of braces. `with Arena` follows the same value rules.
 
@@ -57,8 +58,10 @@ Uncaught traps do not run Wasm epilogues: discard the instance. Normal
 
 ## Cost of an exit: the old-objects-do-not-point-at-new-ones invariant
 
-Heap objects are not modified after they are initialised, with the exceptions
-below. Every pointer an object holds therefore refers to storage that existed
+Heap objects are not modified after they are initialised. There is no
+exception: since arrays became immutable values (2026-11-21), `array_set`
+allocates a new array, copies the old one, and stores the new element in the
+copy. Every pointer an object holds therefore refers to storage that existed
 when the object was created, so an object that is older than a scope (below the
 scope's checkpoint) cannot point at an object created inside that scope. Exit
 code returns such an old pointer unchanged and never walks its children, so the
@@ -72,8 +75,7 @@ generated code emits outside a fresh allocation):
 
 | Operation | Where | Can an old object gain a new pointer? |
 | --- | --- | --- |
-| `array_set` on `Array<T, N>` with a non-scalar `T` | runtime `$array_set` | Yes. This is the only exception. |
-| `array_set_i64`, `array_set_f64` | runtime | No, they store scalars. |
+| `array_set`, `array_set_i64`, `array_set_f64` | runtime | No. Each allocates a new array, copies the argument, and stores into the copy. Until 2026-11-21 `array_set` on an array of heap values wrote into its argument and was the only exception. |
 | `list_append`, `list_prepend`, `list_concat`, `list_tail`, `list_head`, `list_reverse`, `tail`, `string_*`, `range_to_list`, `__restrict_make_*`, display forms | runtime | No. Each writes an object it has just allocated, with no scope exit between the allocation and the store. |
 | `map` / `filter` output lists | generated loop | No. The list is allocated before the loop, but a callback's scope has ended before its result is stored, and every callback checkpoint lies above the list. |
 | Record, list, array, variant, closure literals; `clone`; `freeze` | generated code | No. They initialise a new object; a field that contains a scope stores the value after that scope has ended. |
@@ -82,11 +84,16 @@ generated code emits outside a fresh allocation):
 | `register_resource` | runtime | Writes a global list head, not a heap object; experimental temporal cleanup fails closed. |
 | Host imports | host | Write into buffers allocated for them. |
 
-`type_may_hold_updatable_pointers` is the static form of that table: a type
-reaches an updatable object if it is an `Array` of non-scalar elements, a
-function (the environment is not in the type), a type the compiler cannot
-resolve, or contains such a type through a `List`, `Option`, `Result`, record
-or enum. A type that does not reach one is never modified, so:
+`type_may_hold_updatable_pointers` no longer has an operation behind it. It
+still answers yes for types whose contents are not visible in the type: a
+function (the environment is not in the type), a temporal type, a type the
+compiler cannot resolve, an `Array` with no element type, or a type that
+contains one of these through a `List`, `Array`, `Option`, `Result`, record or
+enum. That is a conservative default. With the function and temporal cases
+turned off the whole test suite still passes, so the slower in-place path, case
+2 of the loop rule below, and the root rule for such types are candidates for
+removal; they have been left in place until that is decided. For a type that
+does not answer yes:
 
 - its promoter starts with the `is_inner` test and returns an old pointer at once;
 - a child that is an old pointer of such a type is left alone by a check inside
@@ -101,10 +108,12 @@ or enum. A type that does not reach one is never modified, so:
 into an existing object must update the table above, the comment at the top of
 `scope_lifetime.rs`, and `type_may_hold_updatable_pointers`.** Otherwise a scope
 exit can reclaim storage that an older object still points to. The tests that
-guard this are `array_*` in `tests/cases/test_scope_cost.rs` and
-`heap_replacements_in_an_outer_array_survive_inner_scope_exit` in
-`tests/cases/test_scope_lifetimes.rs`; with the `Array` case turned off they
-fail.
+guard the promotion of a newly built array out of a scope are `array_*` in
+`tests/cases/test_scope_cost.rs`,
+`heap_replacements_of_an_outer_array_survive_inner_scope_exit_and_leave_the_original`
+in `tests/cases/test_scope_lifetimes.rs`, and `tests/arrays_are_values.rs`;
+they fail when the array promoter returns its pointer unchanged or skips the
+array's children.
 
 ## Deferred compaction in accumulating loops
 
@@ -115,9 +124,10 @@ the end of each pass (the end of the body, and `continue`), in
 `emit_loop_iteration_end`:
 
 1. No root needs copying: the cursor goes back to the loop's mark.
-2. Some root can hold an updatable pointer (see above): the body's exit and
-   the loop's exit both run, as for any scope, because an `array_set` may have
-   stored a new element into an older array that the roots do not replace.
+2. Some root has a type whose contents are not visible (see above): the body's
+   exit and the loop's exit both run, as for any scope. This case existed for
+   `array_set` writing into an older array; it now only covers the
+   conservative default.
 3. Otherwise every root is an ordinary value. At run time:
    - If every root points below the pass's mark (`B`), the pass replaced no
      surviving value, so the cursor goes back to `B`.

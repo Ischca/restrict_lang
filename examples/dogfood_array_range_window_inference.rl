@@ -19,8 +19,7 @@ export fun score_release_window: (risk: Int32) -> Int32 = {
     with Arena {
         val plan = risk |> make_window
         val ReleaseWindow { checkpoints, fallback, ..._ } = plan
-        mut val working = checkpoints
-        (working, 1, risk + 7) array_set
+        val working = (checkpoints, 1, risk + 7) array_set
         val middle = working[1]
         val reviewer = fallback[1]
 

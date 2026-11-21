@@ -6,9 +6,10 @@
 //! the live data next to it is. The cost is measured in wasmi fuel (executed
 //! instructions), which is deterministic.
 //!
-//! The second half exercises the one case where an older object can point at a
-//! newer one, `array_set` on an array of heap values, and the bindings that the
-//! root narrowing keeps or drops.
+//! The second half exercises `array_set` on arrays of heap values, which
+//! returns a new array that holds pointers to older and to newer elements (the
+//! array it is given is never written), and the bindings that the root
+//! narrowing keeps or drops.
 
 use restrict_lang::ir::builder::build_checked_ir;
 use restrict_lang::module::resolve_program_imports_with_base_dir;
@@ -241,7 +242,7 @@ export fun run: (n: Int32, m: Int32) -> Int32 = {
 }
 
 // ---------------------------------------------------------------------------
-// array_set stores a newly built value into an older array
+// array_set returns a new array that holds a newly built value
 // ---------------------------------------------------------------------------
 
 fn run_checked(source: &str, n: i32, expected: i32) {
@@ -274,7 +275,7 @@ export fun run: (n: Int32) -> Int32 = {
     mut val i = 0
     (i < n) while {
         val fresh = "v" + (i |> display)
-        (arr, i % 4, fresh) array_set
+        arr = (arr, i % 4, fresh) array_set
         i = i + 1
     }
     mut val j = 0
@@ -283,11 +284,13 @@ export fun run: (n: Int32) -> Int32 = {
         noise = noise + (j pressure)
         j = j + 1
     }
-    val a = (arr, 0) array_get
-    val b = (arr, 1) array_get
-    val c = (arr, 2) array_get
-    val d = (arr, 3) array_get
-    ((a == "v8") && (b == "v9") && (c == "v10") && (d == "v11")) then { 1 } else { 0 }
+    arr { |cells|
+        val a = (cells, 0) array_get
+        val b = (cells, 1) array_get
+        val c = (cells, 2) array_get
+        val d = (cells, 3) array_get
+        ((a == "v8") && (b == "v9") && (c == "v10") && (d == "v11")) then { 1 } else { 0 }
+    }
 }
 "#,
         12,
@@ -296,7 +299,7 @@ export fun run: (n: Int32) -> Int32 = {
 }
 
 #[test]
-fn array_set_in_an_inner_block_survives_its_exit() {
+fn array_assigned_from_an_inner_block_survives_its_exit() {
     run_checked(
         r#"
 fun pressure: (n: Int32) -> Int32 = {
@@ -308,7 +311,7 @@ export fun run: (n: Int32) -> Int32 = {
     mut val arr: Array<String, 2> = ["x", "y"]
     {
         val inner = "in" + "ner"
-        (arr, 1, inner) array_set
+        arr = (arr, 1, inner) array_set
     }
     mut val j = 0
     mut val noise = 0
@@ -316,9 +319,11 @@ export fun run: (n: Int32) -> Int32 = {
         noise = noise + (j pressure)
         j = j + 1
     }
-    val first = (arr, 0) array_get
-    val second = (arr, 1) array_get
-    ((first == "x") && (second == "inner")) then { 1 } else { 0 }
+    arr { |cells|
+        val first = (cells, 0) array_get
+        val second = (cells, 1) array_get
+        ((first == "x") && (second == "inner")) then { 1 } else { 0 }
+    }
 }
 "#,
         0,
@@ -327,13 +332,12 @@ export fun run: (n: Int32) -> Int32 = {
 }
 
 #[test]
-fn array_set_in_a_called_function_survives_the_return() {
+fn array_returned_by_a_callee_after_array_set_leaves_the_argument_unchanged() {
     run_checked(
         r#"
-fun fill: (arr: Array<String, 3>, base: Int32) -> Int32 = {
+fun fill: (arr: Array<String, 3>, base: Int32) -> Array<String, 3> = {
     val waste = [base, base, base, base]
     (arr, 2, "tail" + (base |> display)) array_set
-    base
 }
 
 fun pressure: (n: Int32) -> Int32 = {
@@ -342,16 +346,22 @@ fun pressure: (n: Int32) -> Int32 = {
 }
 
 export fun run: (n: Int32) -> Int32 = {
-    mut val arr: Array<String, 3> = ["p", "q", "r"]
-    val used = (arr, 7) fill
-    mut val j = 0
-    mut val noise = 0
-    (j < 400) while {
-        noise = noise + (j pressure)
-        j = j + 1
+    val original: Array<String, 3> = ["p", "q", "r"]
+    original { |o|
+        val updated = (o, 7) fill
+        mut val j = 0
+        mut val noise = 0
+        (j < 400) while {
+            noise = noise + (j pressure)
+            j = j + 1
+        }
+        updated { |u|
+            val last = (u, 2) array_get
+            val kept = (u, 0) array_get
+            val old = (o, 2) array_get
+            ((last == "tail7") && (kept == "p") && (old == "r")) then { 7 } else { 0 }
+        }
     }
-    val last = (arr, 2) array_get
-    (last == "tail7") then { used } else { 0 }
 }
 "#,
         0,
@@ -367,9 +377,9 @@ fun make: (n: Int32) -> Array<String, 3> = {
     mut val arr: Array<String, 3> = ["a", "b", "c"]
     {
         val waste = [n, n, n, n]
-        (arr, 1, "mid" + (n |> display)) array_set
+        arr = (arr, 1, "mid" + (n |> display)) array_set
     }
-    (arr, 2, "end" + (n |> display)) array_set
+    arr = (arr, 2, "end" + (n |> display)) array_set
     arr
 }
 
@@ -379,17 +389,19 @@ fun pressure: (n: Int32) -> Int32 = {
 }
 
 export fun run: (n: Int32) -> Int32 = {
-    mut val arr = 5 make
+    val made = 5 make
     mut val j = 0
     mut val noise = 0
     (j < 400) while {
         noise = noise + (j pressure)
         j = j + 1
     }
-    val a = (arr, 0) array_get
-    val b = (arr, 1) array_get
-    val c = (arr, 2) array_get
-    ((a == "a") && (b == "mid5") && (c == "end5")) then { 1 } else { 0 }
+    made { |cells|
+        val a = (cells, 0) array_get
+        val b = (cells, 1) array_get
+        val c = (cells, 2) array_get
+        ((a == "a") && (b == "mid5") && (c == "end5")) then { 1 } else { 0 }
+    }
 }
 "#,
         0,
@@ -398,7 +410,7 @@ export fun run: (n: Int32) -> Int32 = {
 }
 
 #[test]
-fn array_inside_a_record_a_list_and_an_option_keeps_array_set_elements() {
+fn array_inside_a_record_a_list_and_an_option_keeps_array_set_elements_and_the_originals() {
     run_checked(
         r#"
 record Holder { cells: Array<String, 2>, tag: String }
@@ -408,12 +420,17 @@ fun pressure: (n: Int32) -> Int32 = {
     a |> list_count
 }
 
-fun update: (holder: Holder, n: Int32) -> Int32 = {
+fun update: (holder: Holder, n: Int32) -> Holder = {
     holder match {
         Holder { cells, tag } => {
-            (cells, 0, "rec" + (n |> display)) array_set
-            n
+            Holder { cells: (cells, 0, "rec" + (n |> display)) array_set, tag: tag }
         }
+    }
+}
+
+fun first_cell: (holder: Holder) -> String = {
+    holder match {
+        Holder { cells, tag } => { (cells, 0) array_get }
     }
 }
 
@@ -440,21 +457,28 @@ fun peek: (maybe: Option<Array<String, 2>>) -> String = {
 }
 
 export fun run: (n: Int32) -> Int32 = {
-    mut val kept = Holder { cells: ["k0", "k1"], tag: "u" }
-    mut val in_list: Array<String, 2> = ["l0", "l1"]
-    mut val in_option: Array<String, 2> = ["o0", "o1"]
-    (in_list, 1, "list" + (n |> display)) array_set
-    (in_option, 1, "opt" + (n |> display)) array_set
-    val arrays = [in_list]
-    val maybe = in_option Option::Some
-    val used = (kept, 2) update
-    val loud = 400 noise
-    val from_kept = kept match {
-        Holder { cells, tag } => { (cells, 0) array_get }
+    val kept = Holder { cells: ["k0", "k1"], tag: "u" }
+    val seed_list: Array<String, 2> = ["l0", "l1"]
+    val seed_option: Array<String, 2> = ["o0", "o1"]
+    kept { |k|
+        seed_list { |l|
+            seed_option { |o|
+                val in_list = (l, 1, "list" + (n |> display)) array_set
+                val in_option = (o, 1, "opt" + (n |> display)) array_set
+                val arrays = [in_list]
+                val maybe = in_option Option::Some
+                val changed = (k, 2) update
+                val loud = 400 noise
+                val from_changed = changed first_cell
+                val from_kept = k first_cell
+                val from_list = arrays pick
+                val from_option = maybe peek
+                val old_list = (l, 1) array_get
+                val old_option = (o, 1) array_get
+                ((from_changed == "rec2") && (from_kept == "k0") && (from_list == "list0") && (from_option == "opt0") && (old_list == "l1") && (old_option == "o1")) then { 3 } else { 0 }
+            }
+        }
     }
-    val from_list = arrays pick
-    val from_option = maybe peek
-    ((from_kept == "rec2") && (from_list == "list0") && (from_option == "opt0")) then { used + 1 } else { 0 }
 }
 "#,
         0,
@@ -924,13 +948,15 @@ export fun run: (n: Int32) -> Int32 = {
     mut val i = 0
     (i < n) while {
         i = i + 1
-        (arr, i % 2, "s" + (i |> display)) array_set
+        arr = (arr, i % 2, "s" + (i |> display)) array_set
         acc = (acc, "a" + (i |> display)) list_append
     }
-    val zero = (arr, 0) array_get
-    val one = (arr, 1) array_get
     val tail = (acc, n) list_get
-    ((zero == "s200") && (one == "s199") && (tail == "a200")) then { acc |> list_length } else { 0 }
+    arr { |cells|
+        val zero = (cells, 0) array_get
+        val one = (cells, 1) array_get
+        ((zero == "s200") && (one == "s199") && (tail == "a200")) then { acc |> list_length } else { 0 }
+    }
 }
 "#,
         200,

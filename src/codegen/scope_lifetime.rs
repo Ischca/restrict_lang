@@ -2,38 +2,40 @@
 //!
 //! # Invariant that bounds the cost of an exit
 //!
-//! Heap objects are not modified after they are initialised, with the
-//! exceptions listed below. Every pointer an object holds therefore refers to
-//! storage that existed when the object was created. Consequently **an object
-//! that is older than a scope (below the scope's checkpoint) cannot point at an
-//! object created inside that scope**, so exit code returns an old pointer as it
-//! is and never visits its children. Exit cost depends on the data created in
-//! the scope, not on how much live data surrounds it.
+//! Heap objects are not modified after they are initialised, without
+//! exception. Every pointer an object holds therefore refers to storage that
+//! existed when the object was created. Consequently **an object that is older
+//! than a scope (below the scope's checkpoint) cannot point at an object
+//! created inside that scope**, so exit code returns an old pointer as it is
+//! and never visits its children. Exit cost depends on the data created in the
+//! scope, not on how much live data surrounds it.
 //!
-//! Operations that store a pointer into an *existing* object, and so break the
-//! invariant for the types that can contain that object:
+//! No operation stores a pointer into an *existing* object, so the list of
+//! operations that would break the invariant is empty. In particular `array_set`
+//! (and `array_set_i64`, `array_set_f64`) allocates a new array, copies the
+//! argument into it and stores the new element in the copy; the argument is
+//! never written.
 //!
-//! - `array_set` on an `Array<T, N>` whose element type `T` is not a scalar
-//!   (`Int32`, `Int64`, `Float64`, `Boolean`, `Char`, `Unit`). An inner scope may
-//!   store a newly built element into an older array. The element-pointer
-//!   variants `array_set_i64` and `array_set_f64` store scalars only.
-//!
-//! Everything else that stores a pointer writes an object that is still being
+//! Everything that stores a pointer writes an object that is still being
 //! initialised in the scope that allocated it, with no scope exit between the
-//! allocation and the store: literals, constructors, `list_*`, `string_*`,
-//! `range_to_list`, `map`/`filter` output lists (the callback's own scope has
-//! ended before its result is stored), closure environments (captures are
-//! copied at creation), and records and variants. Host imports write only into
-//! buffers allocated for them. `register_resource` links a new entry to a
-//! global list head that is not a heap object and is unreachable because
-//! experimental temporal cleanup fails closed.
+//! allocation and the store: literals, constructors, `array_set` (the copy it
+//! returns), `list_*`, `string_*`, `range_to_list`, `map`/`filter` output lists
+//! (the callback's own scope has ended before its result is stored), closure
+//! environments (captures are copied at creation), and records and variants.
+//! Host imports write only into buffers allocated for them. `register_resource`
+//! links a new entry to a global list head that is not a heap object and is
+//! unreachable because experimental temporal cleanup fails closed.
 //!
 //! [`WasmCodeGen::type_may_hold_updatable_pointers`] is the static form of the
-//! exception list. A type that cannot reach such an object has a promoter that
-//! returns old pointers immediately, and an immutable binding of such a type is
-//! not a root. A type that can reach one (an `Array` of heap values, a closure
-//! whose environment is unknown, an unresolved type parameter) keeps the older,
-//! slower in-place traversal.
+//! (empty) exception list: it asks whether a value can reach an object that an
+//! operation may modify after creation. Because there is no such operation,
+//! the answer is "yes" only for types whose contents the type does not show: a
+//! closure (its environment is not part of its type), a temporal type, an
+//! unresolved type parameter, and a record whose layout is unknown. Those keep
+//! the older, slower in-place traversal as a conservative default, not because
+//! any operation modifies them. All other types, including an `Array` of heap
+//! values, have a promoter that returns old pointers immediately, and an
+//! immutable binding of such a type is not a root.
 //!
 //! # Deferred compaction in loops
 //!
@@ -45,9 +47,10 @@
 //! every `break` compact to the loop's mark).
 //!
 //! **Anyone adding a runtime operation or generated code that writes a pointer
-//! into an existing object must update the exception list above, the
-//! corresponding list in `docs/SCOPE_LIFETIME_IMPLEMENTATION.md`, and
-//! `type_may_hold_updatable_pointers`.** Skipping that silently lets a scope
+//! into an existing object must list it above, update the corresponding list in
+//! `docs/SCOPE_LIFETIME_IMPLEMENTATION.md`, and make
+//! `type_may_hold_updatable_pointers` answer "yes" for every type that can
+//! reach such an object.** Skipping that silently lets a scope
 //! exit reclaim storage that an older object still points to.
 use super::*;
 
@@ -524,9 +527,12 @@ impl WasmCodeGen {
             // The environment of a closure is not part of its type.
             Type::Function(_, _) | Type::Temporal(_, _) => true,
             Type::Generic(name, args) => match name.as_str() {
+                // An array is never written after it is created, so it reaches
+                // an updatable object only through its elements. An `Array`
+                // without a visible element type counts as reaching one.
                 "Array" => args
                     .first()
-                    .is_none_or(|element| !Self::is_scalar_type(element)),
+                    .is_none_or(|element| self.reaches_updatable(element, visiting)),
                 "List" | "Option" | "Result" => {
                     args.iter().any(|arg| self.reaches_updatable(arg, visiting))
                 }

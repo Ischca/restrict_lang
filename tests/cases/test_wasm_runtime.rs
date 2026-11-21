@@ -961,7 +961,7 @@ fn specialized_array_set_runtime_abi_executes() -> Result<(), Box<dyn std::error
 export fun update_float64_array: () -> Float64 = {
     with Arena {
         mut val readings: Array<Float64, 2> = [1.5, 2.5];
-        (readings, 0, 3.5) array_set;
+        readings = (readings, 0, 3.5) array_set;
         (readings, 0) array_get
     }
 }
@@ -969,7 +969,7 @@ export fun update_float64_array: () -> Float64 = {
 export fun update_int64_array: () -> Int64 = {
     with Arena {
         mut val counters: Array<Int64, 2> = [10000000000, 20000000000];
-        (counters, 1, 30000000000) array_set;
+        counters = (counters, 1, 30000000000) array_set;
         (counters, 1) array_get
     }
 }
@@ -1007,8 +1007,8 @@ export fun read_negative_index: () -> Int32 = {
 export fun write_index_at_length: () -> Int32 = {
     with Arena {
         mut val readings: Array<Int32, 2> = [10, 20];
-        (readings, 2, 30) array_set;
-        0
+        readings = (readings, 2, 30) array_set;
+        (readings, 0) array_get
     }
 }
 "#;
@@ -1131,7 +1131,7 @@ fn small_int64_literals_runtime_abi_executes() -> Result<(), Box<dyn std::error:
 export fun update_small_int64_array: () -> Int64 = {
     with Arena {
         mut val counters: Array<Int64, 2> = [1, 2];
-        val done = (counters, 1, 3) array_set;
+        counters = (counters, 1, 3) array_set;
         (counters, 1) array_get
     }
 }

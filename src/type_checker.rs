@@ -100,6 +100,11 @@ pub enum TypeError {
         found: String,
     },
 
+    /// The result of `array_set` is not used. `array_set` returns a new array
+    /// and never changes the array it is given, so a discarded result is a
+    /// silent no-op.
+    DiscardedArrayUpdate,
+
     /// Attempt to use a value that has already been consumed
     AffineViolation(String),
 
@@ -379,6 +384,10 @@ impl fmt::Display for TypeError {
             TypeError::FreezeAlreadyFrozen => write!(f, "Cannot freeze an already frozen record"),
             TypeError::UndefinedRecord(name) => write!(f, "Record {name} is not defined"),
             TypeError::UndefinedFunction(name) => write!(f, "Function {name} is not defined"),
+            TypeError::DiscardedArrayUpdate => write!(
+                f,
+                "`array_set` returns a new array and does not change the array it is given, so its result cannot be discarded; write `arr = (arr, i, v) array_set` for a `mut val`, or `val updated = (arr, i, v) array_set`"
+            ),
             TypeError::NonCallableVerb { name, found } => write!(
                 f,
                 "Value {name} has type {} and cannot be used as an OSV verb; if `{name}` starts a new expression after a local binding, insert `;` before it",
@@ -1976,7 +1985,14 @@ impl TypeChecker {
                     ("index".to_string(), TypedType::Int32),
                     ("value".to_string(), TypedType::TypeParam("T".to_string())),
                 ],
-                return_type: TypedType::Unit,
+                // A new array with the element type and the length of the
+                // argument. The internal length marks "the length of the
+                // array argument"; `check_function_call_with_inference`
+                // replaces it by that length at every call.
+                return_type: TypedType::Array(
+                    Box::new(TypedType::TypeParam("T".to_string())),
+                    ArrayLength::AnyInternal,
+                ),
                 type_params: vec![element_type_param.clone()],
                 temporal_constraints: vec![],
             },
@@ -9094,6 +9110,17 @@ impl TypeChecker {
         let mut constraints = Vec::new();
         let func_name = Self::call_constraint_name(call);
 
+        // A result whose length is carried from an argument has no length of
+        // its own to compare with the context, so the context is compared with
+        // the finished result by the caller instead. Solving it here would
+        // report the internal wildcard length.
+        let expected_return = expected_return.filter(|_| {
+            !matches!(
+                func_info.return_type,
+                TypedType::Array(_, ArrayLength::AnyInternal)
+            )
+        });
+
         for type_param in &func_info.type_params {
             for form_name in self.form_bound_names(type_param) {
                 if let Some(ty) = type_vars.get(&type_param.name) {
@@ -9182,12 +9209,51 @@ impl TypeChecker {
             &func_name,
         )?;
         self.apply_substitution_to_var_env(&substitution)?;
+        let mut resolved_arg_types = Vec::with_capacity(call.args.len());
         for (arg, actual_ty) in call.args.iter().zip(checked_arg_types.iter()) {
             let resolved =
                 self.update_direct_ident_from_substitution(arg, actual_ty, &substitution)?;
             self.record_checked_expr_type(arg, &resolved);
+            resolved_arg_types.push(resolved);
         }
-        finalize_type(&return_type, &substitution)
+        let result = finalize_type(&return_type, &substitution)?;
+        Self::carry_array_length_from_argument(func_info, &func_name, &resolved_arg_types, result)
+    }
+
+    /// A built-in whose result is an array of the same length as one of its
+    /// array arguments (`array_set`) declares both lengths as
+    /// `ArrayLength::AnyInternal`. The result of a call has the length of the
+    /// first such argument, so the checked type of the call is never a
+    /// wildcard unless that argument's own type is one.
+    fn carry_array_length_from_argument(
+        func_info: &FunctionDef,
+        func_name: &str,
+        arg_types: &[TypedType],
+        result: TypedType,
+    ) -> Result<TypedType, TypeError> {
+        // Only a signature that declares the wildcard length asks for it. A
+        // generic result that merely instantiates to such an array keeps its
+        // type.
+        if !matches!(
+            func_info.return_type,
+            TypedType::Array(_, ArrayLength::AnyInternal)
+        ) {
+            return Ok(result);
+        }
+        let TypedType::Array(element, _) = result else {
+            return Ok(result);
+        };
+        let source = func_info
+            .params
+            .iter()
+            .position(|(_, ty)| matches!(ty, TypedType::Array(_, ArrayLength::AnyInternal)));
+        match source.and_then(|index| arg_types.get(index)) {
+            Some(TypedType::Array(_, length)) => Ok(TypedType::Array(element, *length)),
+            other => Err(TypeError::CannotInferType(format!(
+                "cannot determine the length of the array that `{func_name}` returns: its array argument has type {}",
+                other.map_or_else(|| "(missing)".to_string(), format_typed_type)
+            ))),
+        }
     }
 
     fn seed_constrained_apply_return(
@@ -10627,6 +10693,8 @@ impl TypeChecker {
                 Stmt::Assignment(assign) => self.check_assignment(assign)?,
                 Stmt::Expr(expr) => {
                     let ty = self.check_expr(expr)?;
+                    // An expression statement's value is discarded.
+                    self.reject_discarded_array_update(expr)?;
                     // Keep track of the last expression's type
                     if i == block.statements.len() - 1 {
                         last_expr_type = Some(ty);
@@ -12527,6 +12595,58 @@ impl TypeChecker {
         Ok(expected.cloned().unwrap_or(TypedType::Unit))
     }
 
+    /// `array_set` returns a new array and never changes its argument, so a
+    /// call whose value is discarded does nothing. Rejects `expr`, which sits
+    /// where its value is thrown away, when that value is the result of an
+    /// `array_set` call: the expression itself, or the value of a block, an
+    /// `else`-branch or a `match` arm that produces it.
+    fn reject_discarded_array_update(&mut self, expr: &Expr) -> Result<(), TypeError> {
+        match self.find_discarded_array_update(expr) {
+            Some(call) => {
+                let discarded = Err(TypeError::DiscardedArrayUpdate);
+                self.blame(call, discarded)
+            }
+            None => Ok(()),
+        }
+    }
+
+    fn find_discarded_array_update<'a>(&self, expr: &'a Expr) -> Option<&'a Expr> {
+        match &expr.kind {
+            ExprKind::Call(call) => match &call.function.kind {
+                ExprKind::Ident(name)
+                    if crate::ast::builtin_reference_target(name).unwrap_or(name)
+                        == "array_set"
+                        && self.functions.get(name).is_some_and(|func| {
+                            matches!(
+                                func.return_type,
+                                TypedType::Array(_, ArrayLength::AnyInternal)
+                            )
+                        }) =>
+                {
+                    Some(expr)
+                }
+                _ => None,
+            },
+            ExprKind::Block(block) => self.find_discarded_array_update_in_block(block),
+            ExprKind::Then(then) => std::iter::once(&then.then_block)
+                .chain(then.else_ifs.iter().map(|(_, block)| block))
+                .chain(then.else_block.iter())
+                .find_map(|block| self.find_discarded_array_update_in_block(block)),
+            ExprKind::Match(match_expr) => match_expr
+                .arms
+                .iter()
+                .find_map(|arm| self.find_discarded_array_update_in_block(&arm.body)),
+            _ => None,
+        }
+    }
+
+    fn find_discarded_array_update_in_block<'a>(&self, block: &'a BlockExpr) -> Option<&'a Expr> {
+        block
+            .expr
+            .as_deref()
+            .and_then(|tail| self.find_discarded_array_update(tail))
+    }
+
     fn check_while_expr(&mut self, while_expr: &WhileExpr) -> Result<TypedType, TypeError> {
         let repeated_region_base = self.var_env.clone();
 
@@ -12542,6 +12662,10 @@ impl TypeChecker {
         let body_result = self.check_block_expr(&while_expr.body);
         self.pop_scope();
         body_result?;
+        // The value of a loop body is discarded on every pass.
+        if let Some(tail) = while_expr.body.expr.as_deref() {
+            self.reject_discarded_array_update(tail)?;
+        }
 
         self.reject_repeated_resource_consumption(&repeated_region_base, "while loop")?;
 

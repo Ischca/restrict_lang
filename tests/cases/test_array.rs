@@ -168,7 +168,7 @@ fn test_array_set() {
         fun main: () = {
             with Arena {
                 mut val arr: Array<Int32, 5> = [10, 20, 30, 40, 50];
-                (arr, 2, 35) array_set;
+                arr = (arr, 2, 35) array_set;
                 val third = (arr, 2) array_get;
                 third
             }
@@ -192,7 +192,7 @@ fn test_float64_array_set_uses_specialized_abi() {
         fun main: () -> Float64 = {
             with Arena {
                 mut val arr: Array<Float64, 3> = [1.5, 2.5, 3.5];
-                (arr, 1, 4.5) array_set;
+                arr = (arr, 1, 4.5) array_set;
                 (arr, 1) array_get
             }
         }
@@ -210,7 +210,7 @@ fn test_int64_array_set_uses_specialized_abi() {
         fun main: () -> Int64 = {
             with Arena {
                 mut val arr: Array<Int64, 3> = [10000000000, 20000000000, 30000000000];
-                (arr, 1, 40000000000) array_set;
+                arr = (arr, 1, 40000000000) array_set;
                 (arr, 1) array_get
             }
         }

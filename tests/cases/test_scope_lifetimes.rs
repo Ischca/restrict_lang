@@ -543,20 +543,23 @@ export fun run: (n: Int32) -> Int32 = {
 }
 
 #[test]
-fn heap_replacements_in_an_outer_array_survive_inner_scope_exit() {
+fn heap_replacements_of_an_outer_array_survive_inner_scope_exit_and_leave_the_original() {
     run_i32(
         r#"
 record Holder { values: Array<String, 1> }
 fun pressure: (n: Int32) -> Int32 = { val scratch = [n, n]; scratch |> list_count }
-fun replace: (values: Array<String, 1>) -> () = {
+fun replace: (values: Array<String, 1>) -> Array<String, 1> = {
     (values, 0, "inner" + " value") array_set
 }
 export fun run: (n: Int32) -> Int32 = {
-    mut val values: Array<String, 1> = ["initial"];
-    val holder = Holder { values: values };
-    mut val i = 0;
-    (i < 1000) while { values |> replace; i |> pressure; i = i + 1; };
-    (holder.values, 0) array_get == "inner value" then { 1 } else { 0 }
+    val base: Array<String, 1> = ["initial"];
+    base { |b|
+        val holder = Holder { values: b };
+        mut val current: Array<String, 1> = b;
+        mut val i = 0;
+        (i < 1000) while { current = current |> replace; i |> pressure; i = i + 1; };
+        ((holder.values, 0) array_get == "initial") && ((current, 0) array_get == "inner value") then { 1 } else { 0 }
+    }
 }
 "#,
         1,
@@ -565,7 +568,7 @@ export fun run: (n: Int32) -> Int32 = {
 }
 
 #[test]
-fn fold_inline_aliased_heap_input_survives_iteration_compaction() {
+fn fold_inline_shared_heap_input_is_not_changed_and_updates_survive_iteration_compaction() {
     for input in ["() input", "values"] {
         let binding = if input == "values" {
             "val values = () input;"
@@ -581,19 +584,21 @@ fun input: () -> List<Array<String, 1>> = {{
 export fun run: (n: Int32) -> Int32 = {{
     {binding}
     ({input}, 0) fold {{ |acc, item|
-        mut val a = item;
         val scratch = [0, 0, 0, 0];
         scratch |> list_count;
-        val seen = (a, 0) array_get == "new value";
-        (a, 0, "new" + " value") array_set;
-        acc + (seen then {{ 1 }} else {{ 0 }})
+        val seen_before = (item, 0) array_get == "new value";
+        val updated = (item, 0, "new" + " value") array_set;
+        val seen_after = (updated, 0) array_get == "new value";
+        acc + (seen_before then {{ 10 }} else {{ 0 }}) + (seen_after then {{ 1 }} else {{ 0 }})
     }}
 }}
 "#
         );
-        // Both input elements alias one array. Its new String must remain live
-        // for the next iteration even when only $iter_list retains the array.
-        run_in_codegen_modes(&source, 1);
+        // Both input elements are one array. No pass changes it, so each pass
+        // sees "initial" in it and "new value" in its own update. The array and
+        // the pass's new String must remain live for the next iteration even
+        // when only $iter_list retains the array.
+        run_in_codegen_modes(&source, 2);
     }
 }
 
@@ -608,8 +613,8 @@ export fun run: (n: Int32) -> Int32 = {
             val scratch = [0, 0, 0, 0];
             scratch |> list_count;
             val previous = ((slots, 0) array_get, 0) array_get;
-            (slots, 0, [item]) array_set;
-            sum + previous
+            val next = (slots, 0, [item]) array_set;
+            sum + previous + (((next, 0) array_get, 0) array_get)
         }
     } else {
         |sum: Int32, item: Int32| sum + item
@@ -618,12 +623,14 @@ export fun run: (n: Int32) -> Int32 = {
 "#,
         // The Copy array capture is supported for repeated callbacks. The
         // branch-local binding is gone; $iter_func is its only surviving root.
-        7,
+        // The capture is never changed, so `previous` stays 0 and each pass
+        // adds its own item from the new array: 0 + 0 + 7, then 7 + 0 + 8.
+        15,
     );
 }
 
 #[test]
-fn map_and_filter_preserve_mutated_inline_input_aliases() {
+fn map_and_filter_leave_shared_inline_input_unchanged_by_updates() {
     for operation in [
         "val selected = () input map { it |> update }; (selected, 0) fold { |total, seen| total + (seen then { 1 } else { 0 }) }",
         "() input filter { it |> update } |> list_count",
@@ -635,18 +642,22 @@ fun input: () -> List<Array<String, 1>> = {{
     [item, item]
 }}
 fun update: (item: Array<String, 1>) -> Boolean = {{
-    mut val a = item;
-    val scratch = [0, 0, 0, 0];
-    scratch |> list_count;
-    val seen = (a, 0) array_get == "new value";
-    (a, 0, "new" + " value") array_set;
-    seen
+    item {{ |it|
+        val scratch = [0, 0, 0, 0];
+        scratch |> list_count;
+        val before = (it, 0) array_get == "new value";
+        val updated = (it, 0, "new" + " value") array_set;
+        val after = (updated, 0) array_get == "new value";
+        before then {{ false }} else {{ after }}
+    }}
 }}
 export fun run: (n: Int32) -> Int32 = {{
     {operation}
 }}
 "#
         );
-        run_in_codegen_modes(&source, 1);
+        // Both elements are one array that no update changes: every call
+        // sees the original and its own update.
+        run_in_codegen_modes(&source, 2);
     }
 }

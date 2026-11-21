@@ -112,7 +112,7 @@ fn list_literal_where_array_is_expected_is_read_and_updated() {
     let source = r#"
 export fun run: () -> Int32 = {
     mut val items: Array<Int32, 3> = [10, 20, 30]
-    (items, 1, 99) array_set
+    items = (items, 1, 99) array_set
     (items, 1) array_get
 }
 "#;

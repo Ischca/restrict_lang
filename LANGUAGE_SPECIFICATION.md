@@ -498,6 +498,23 @@ wildcard length for built-in array operations (`array_get`, `array_set`,
 `array_length`), but that internal representation is not a source-level
 `Array<T, 0>` contract.
 
+An array is an immutable value. `(array, index, value) array_set` does not
+change the array it is given: it returns a new `Array<T, N>`, with the same
+element type and length, that differs at `index`. An index outside the array
+traps, as for `array_get`.
+
+```rust
+mut val cells: Array<Int32, 3> = [1, 2, 3]
+cells = (cells, 0, 9) array_set          // replace the binding with the new array
+
+val original: Array<Int32, 3> = [1, 2, 3]
+val updated = (original, 0, 9) array_set // `original` is still [1, 2, 3]
+```
+
+Because the call has no other effect, discarding its result is an error
+rather than a silent no-op: `(cells, 0, 9) array_set` written as a statement is
+rejected with a message that shows the two forms above.
+
 Range literals are intentionally concrete in v0.0.1. `Range<Int32>` adopts the
 built-in `Container` behavior for `map`, `filter`, and `fold` (for example,
 `[0..10] map { it * 2 }`), and also provides `range_start`, `range_end`, and
@@ -1304,8 +1321,9 @@ The rules are:
    pipe the tuple to a verb and index the result. With a space, `(xs) [1]`
    keeps its current reading: the value `(xs)` followed by the list literal
    `[1]` as a verb.
-7. **Not an assignment target.** `xs[i] = value` is not part of the language;
-   use `array_set`. Index assignment is future work.
+7. **Not an assignment target.** `xs[i] = value` is not part of the language.
+   Values are immutable; `array_set` returns a new array with one element
+   replaced (Section 4.2).
 8. **Existing functions stay.** `list_get`, `array_get`, `smap_get`, and
    `imap_get` remain available and are not deprecated.
 9. **The get function is resolved among functions only.** `list_get` and
@@ -2212,7 +2230,7 @@ An anonymous scope also receives the complete expression to its left, so
 
 ### 14.1 Collections
 - `List<T>` - Dynamic list (`list_get`; `xs[i]` is sugar for `(xs, i) list_get`, Section 5.13)
-- `Array<T, N>` - Fixed-size array (`array_get`, `array_set`, `array_length`; `xs[i]` is sugar for `(xs, i) array_get`, Section 5.13)
+- `Array<T, N>` - Fixed-size array (`array_get`, `array_length`, and `array_set`, which returns a new array; `xs[i]` is sugar for `(xs, i) array_get`, Section 5.13)
 - `Range<Int32>` - Range type from `[start..end]` with `Int32` endpoints (`map`, `filter`, `fold`, `range_start`, `range_end`, `range_to_list`)
 
 ### 14.2 Error Handling

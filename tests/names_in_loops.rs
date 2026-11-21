@@ -834,10 +834,11 @@ export fun run: () -> Int32 = {
 }
 
 #[test]
-fn a_string_array_is_updated_through_a_received_name_inside_a_map_block() {
-    // Every pass of the block stores a string built in that pass into an array
-    // that is older than the pass. The array is reachable from the block's
-    // closure and from the scope binder, and is read again after the `map`.
+fn a_string_array_received_by_a_map_block_is_not_changed_by_updates_in_the_block() {
+    // Every pass of the block builds a new array that holds a string built in
+    // that pass and an element of an array that is older than the pass. The
+    // older array is reachable from the block's closure and from the scope
+    // binder, is not changed by any pass, and is read again after the `map`.
     let result = run_arena_with_prelude(
         r#"
 export fun run: () -> Int32 = {
@@ -846,8 +847,8 @@ export fun run: () -> Int32 = {
         val src = (50) numbers
         val lens = src map { |n|
             val garbage = ("garbage-" + "payload-") + ("padding-" + "text")
-            (a, 1, ("new" + "-") + ((garbage |> string_length) > 0 then { "x" } else { "y" })) array_set
-            n + (((a, 1) array_get) |> string_length)
+            val updated = (a, 1, ("new" + "-") + ((garbage |> string_length) > 0 then { "x" } else { "y" })) array_set
+            n + (((updated, 1) array_get) |> string_length)
         }
         // Allocate over whatever the stores left behind before reading again.
         val overwrite = ((("0123456789" + "0123456789") + ("0123456789" + "0123456789")) + (("abcdefghij" + "klmnopqrst") + ("uvwxyz" + "!!!!")))
@@ -858,12 +859,13 @@ export fun run: () -> Int32 = {
 "#,
         8192,
     );
-    // Slot 1 holds "new-x" (5 characters) after the first store.
-    assert_eq!(result, (50 * 5 + 1225) + 5 + 3);
+    // Every new array holds "new-x" (5 characters) in slot 1. The array that
+    // was given still holds "defg" (4 characters) there and "abc" in slot 0.
+    assert_eq!(result, (50 * 5 + 1225) + 4 + 3);
 }
 
 #[test]
-fn a_string_array_is_updated_through_a_received_name_inside_a_while_loop() {
+fn a_string_array_received_by_a_scope_is_not_changed_by_updates_inside_a_while_loop() {
     let result = run_arena_with_prelude(
         r#"
 export fun run: () -> Int32 = {
@@ -873,8 +875,8 @@ export fun run: () -> Int32 = {
         mut val total = 0
         (i < 600) while {
             val garbage = ("garbage-" + "payload-") + ("padding-" + "text")
-            (a, 1, ("new" + "-") + ((garbage |> string_length) > 0 then { "x" } else { "y" })) array_set
-            total = total + (((a, 1) array_get) |> string_length) + (((a, 0) array_get) |> string_length)
+            val updated = (a, 1, ("new" + "-") + ((garbage |> string_length) > 0 then { "x" } else { "y" })) array_set
+            total = total + (((updated, 1) array_get) |> string_length) + (((a, 1) array_get) |> string_length) + (((a, 0) array_get) |> string_length)
             i = i + 1
         }
         total
@@ -883,7 +885,9 @@ export fun run: () -> Int32 = {
 "#,
         2048,
     );
-    assert_eq!(result, 600 * 8);
+    // Each pass adds "new-x" from the new array (5), "defg" from the array that
+    // was given (4) and its "abc" (3).
+    assert_eq!(result, 600 * 12);
 }
 
 // ---------------------------------------------------------------------------
@@ -1123,7 +1127,7 @@ export fun run: () -> Int32 = {
     (i < 800) while {
         val garbage = ("garbage-" + "payload-") + ("padding-" + "text")
         val stored = arr { |a| (((a, 0) array_get) + "-") + "x" }
-        (cur, 1, stored) array_set
+        cur = (cur, 1, stored) array_set
         total = total + 3 + (((cur, 1) array_get) |> string_length) + ((garbage |> string_length) - 28)
         i = i + 1
     }
@@ -1149,7 +1153,7 @@ export fun run: () -> Int32 = {
     (round < 40) while {
         val src2 = (40) words
         val lens = src2 map { |w| (w + ((arr, 1) array_get)) |> string_length }
-        (cur, 0, ("n" + "ew") + "!") array_set
+        cur = (cur, 0, ("n" + "ew") + "!") array_set
         total = total + ((lens, 0) fold { |acc, n| acc + n }) + (((cur, 0) array_get) |> string_length)
         round = round + 1
     }

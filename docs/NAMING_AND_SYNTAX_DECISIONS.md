@@ -454,7 +454,9 @@ reads grow in the wrong direction (the container is in the middle).
     index is a type error that points to `string_byte_at`.
 - **Deferred: assignment to an index**
   - `xs[i] = value` is not part of this decision. `array_set` remains the way to
-    write an array element.
+    replace an array element. *(Since 2026-11-21 arrays are immutable values and
+    `array_set` returns a new array; see `LANGUAGE_SPECIFICATION.md` Section
+    4.2.)*
 
 ### Normative Rules
 

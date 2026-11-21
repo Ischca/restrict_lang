@@ -58,10 +58,11 @@ val second = (arr, 1) array_get  // 20
 val len = arr array_length  // 5
 ```
 
-### 更新（mutable配列の場合）
+### 更新
+配列は書き換えられない値です。`array_set` は、1つの要素を置き換えた新しい配列を返します。元の配列は変わりません。
 ```restrict
 mut val arr: Array<Int32, 5> = [10, 20, 30, 40, 50]
-(arr, 2, 35) array_set  // arr[2] = 35
+arr = (arr, 2, 35) array_set  // arr を新しい配列で置き換える
 ```
 
 ## 実装上の利点

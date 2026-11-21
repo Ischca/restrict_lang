@@ -406,6 +406,48 @@ Observations:
 - The handler stays procedural in every language: checks in order, leaving
   early.
 
+### Applying the rule to `std/` and `examples/` (2026-11-21)
+
+The 56 re-binds of Section 1 were rewritten under the implemented rule, with
+behavior pinned before and after (every runnable example compared, and a test
+over the rewritten library helpers written against the old code first).
+
+| Outcome | Count |
+|---|---|
+| Removed | 52 |
+| - deleted outright, because a `match` arm name is used directly | 14 |
+| - a scope opened from one value | 19 |
+| - a scope opened from several values (8 scopes) | 17 |
+| - a lambda expression turned into a scoped verb clause | 1 |
+| - `mut val` on a Copy literal that never needed it | 1 |
+| Left as they were | 4 |
+
+Observations:
+
+- **A function that reads a parameter more than once wraps its whole body in a
+  scope.** This happened in 16 functions: 7 of the 12 in `std/list.rl`, 7 of
+  the 11 in `std/string.rl`, and 2 in `examples/practical_log_analyzer.rl`.
+  `list_any` begins `(items, pred) { |xs, check|` and ends one level deeper
+  than before. Where a parameter is read only during one stretch, as the key
+  is in `smap_get`, a side-by-side scope that yields a value was enough and
+  nothing was wrapped.
+- **Three of the four that were left need several facts of one value in later
+  statements.** `samples |> list_length` and `samples[0]` are both needed long
+  after, and a scope yields one value. The scalar-fact spelling proposed in
+  Section 3 (`text.length`) would remove two of them without a scope.
+- **The fourth is the array alias** that Section 2, point 3 calls a defect:
+  `mut val working = checkpoints` followed by `array_set` on `working`.
+- **No rewrite needed a labelled `return`, a `return` out of a verb's scope,
+  or a capture of a non-Copy name in a repeated scope.** The code had not been
+  using flags or nesting to leave one block.
+- **A verb's result has to be parenthesized to open a scope from it.**
+  `(p, n) string_repeat { |r| ... }` reads the scope as an argument of
+  `string_repeat`; `((p, n) string_repeat) { |r| ... }` or the piped spelling
+  is required.
+- Generated code got smaller: no closure is allocated for a scope opened from
+  values. A program calling every rewritten helper went from 438,747 to
+  418,219 bytes in a release build.
+
 ## 8. Order of work
 
 This is a proposal, not a commitment.

@@ -10,98 +10,100 @@ pub record IndexedInt {
 }
 
 pub fun list_any: <T>(items: List<T>, pred: T -> Boolean) -> Boolean = {
-    mut val xs = items
-    mut val check = pred
-    val len = xs |> list_length
-    mut val i = 0
-    mut val found = false
-    (i < len) && (found |> not) while {
-        val item = xs[i]
-        (item |> check) then {
-            found = true
-        } else {
-            i = i + 1
+    (items, pred) { |xs, check|
+        val len = xs |> list_length
+        mut val i = 0
+        mut val found = false
+        (i < len) && (found |> not) while {
+            val item = xs[i]
+            (item |> check) then {
+                found = true
+            } else {
+                i = i + 1
+            }
         }
+        found
     }
-    found
 }
 
 pub fun list_all: <T>(items: List<T>, pred: T -> Boolean) -> Boolean = {
-    mut val xs = items
-    mut val check = pred
-    val len = xs |> list_length
-    mut val i = 0
-    mut val ok = true
-    (i < len) && ok while {
-        val item = xs[i]
-        (item |> check) then {
-            i = i + 1
-        } else {
-            ok = false
+    (items, pred) { |xs, check|
+        val len = xs |> list_length
+        mut val i = 0
+        mut val ok = true
+        (i < len) && ok while {
+            val item = xs[i]
+            (item |> check) then {
+                i = i + 1
+            } else {
+                ok = false
+            }
         }
+        ok
     }
-    ok
 }
 
 pub fun list_find: <T>(items: List<T>, pred: T -> Boolean) -> Option<T> = {
-    mut val xs = items
-    mut val check = pred
-    val len = xs |> list_length
-    mut val i = 0
-    mut val found_idx = -1
-    (i < len) && (found_idx < 0) while {
-        (xs[i] |> check) then {
-            found_idx = i
-        } else {
-            i = i + 1
+    (items, pred) { |xs, check|
+        val len = xs |> list_length
+        mut val i = 0
+        mut val found_idx = -1
+        (i < len) && (found_idx < 0) while {
+            (xs[i] |> check) then {
+                found_idx = i
+            } else {
+                i = i + 1
+            }
         }
-    }
-    found_idx >= 0 then {
-        xs[found_idx] Option::Some
-    } else {
-        Option::None
+        found_idx >= 0 then {
+            xs[found_idx] Option::Some
+        } else {
+            Option::None
+        }
     }
 }
 
 pub fun list_take: <T>(items: List<T>, count: Int32) -> List<T> = {
-    mut val xs = items
-    val len = xs |> list_length
-    val limit = count < 0 then {
-        0
-    } else {
-        (count, len) min
-    }
-    limit <= 0 then {
-        []
-    } else {
-        mut val acc = [xs[0]]
-        mut val i = 1
-        i < limit while {
-            acc = (acc, xs[i]) list_append
-            i = i + 1
+    items { |xs|
+        val len = xs |> list_length
+        val limit = count < 0 then {
+            0
+        } else {
+            (count, len) min
         }
-        acc
+        limit <= 0 then {
+            []
+        } else {
+            mut val acc = [xs[0]]
+            mut val i = 1
+            i < limit while {
+                acc = (acc, xs[i]) list_append
+                i = i + 1
+            }
+            acc
+        }
     }
 }
 
 pub fun list_drop: <T>(items: List<T>, count: Int32) -> List<T> = {
-    mut val xs = items
-    val len = xs |> list_length
-    val start = count < 0 then {
-        0
-    } else {
-        (count, len) min
-    }
-    start >= len then {
-        []
-    } else {
-        mut val acc = [xs[start]]
-        mut val i = start + 1
-        i < len while {
-            acc = (acc, xs[i]) list_append
-            i = i + 1
+    items { |xs|
+        val len = xs |> list_length
+        val start = count < 0 then {
+            0
+        } else {
+            (count, len) min
         }
-        acc
+        start >= len then {
+            []
+        } else {
+            mut val acc = [xs[start]]
+            mut val i = start + 1
+            i < len while {
+                acc = (acc, xs[i]) list_append
+                i = i + 1
+            }
+            acc
+        }
     }
 }
 
@@ -133,37 +135,37 @@ pub fun list_product: (items: List<Int32>) -> Int32 = {
 }
 
 pub fun list_enumerate_from: (items: List<Int32>, start: Int32) -> List<IndexedInt> = {
-    mut val xs = items
-    val len = xs |> list_length
-    mut val acc: List<IndexedInt> = []
-    mut val i = 0
-    i < len while {
-        val entry = IndexedInt {
-            index: start + i,
-            value: xs[i]
-        }
-        acc = (acc, entry) list_append
-        i = i + 1
-    }
-    acc
-}
-
-pub fun list_zip_with: <A, B, C>(left: List<A>, right: List<B>, combine: (A, B) -> C) -> List<C> = {
-    mut val xs = left
-    mut val ys = right
-    mut val f = combine
-    val limit = (xs |> list_length, ys |> list_length) min
-    limit <= 0 then {
-        []
-    } else {
-        mut val acc = [(xs[0], ys[0]) f]
-        mut val i = 1
-        i < limit while {
-            val a = xs[i]
-            val b = ys[i]
-            acc = (acc, (a, b) f) list_append
+    items { |xs|
+        val len = xs |> list_length
+        mut val acc: List<IndexedInt> = []
+        mut val i = 0
+        i < len while {
+            val entry = IndexedInt {
+                index: start + i,
+                value: xs[i]
+            }
+            acc = (acc, entry) list_append
             i = i + 1
         }
         acc
+    }
+}
+
+pub fun list_zip_with: <A, B, C>(left: List<A>, right: List<B>, combine: (A, B) -> C) -> List<C> = {
+    (left, right, combine) { |xs, ys, f|
+        val limit = (xs |> list_length, ys |> list_length) min
+        limit <= 0 then {
+            []
+        } else {
+            mut val acc = [(xs[0], ys[0]) f]
+            mut val i = 1
+            i < limit while {
+                val a = xs[i]
+                val b = ys[i]
+                acc = (acc, (a, b) f) list_append
+                i = i + 1
+            }
+            acc
+        }
     }
 }

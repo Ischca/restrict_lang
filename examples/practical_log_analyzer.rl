@@ -31,15 +31,16 @@ record LogEntry {
 }
 
 fun parse_level: (raw: String) -> Result<LogLevel, String> = {
-    mut val clean = raw |> string_trim
-    (clean == "INFO") then {
-        (LogLevel::Info) Result::Ok
-    } else (clean == "WARN") then {
-        (LogLevel::Warn) Result::Ok
-    } else (clean == "ERROR") then {
-        (LogLevel::Error) Result::Ok
-    } else {
-        ("unknown level: " + clean) Result::Err
+    (raw |> string_trim) { |clean|
+        (clean == "INFO") then {
+            (LogLevel::Info) Result::Ok
+        } else (clean == "WARN") then {
+            (LogLevel::Warn) Result::Ok
+        } else (clean == "ERROR") then {
+            (LogLevel::Error) Result::Ok
+        } else {
+            ("unknown level: " + clean) Result::Err
+        }
     }
 }
 
@@ -69,12 +70,12 @@ fun parse_latency_ms: (raw_ms: String) -> Result<Int32, String> = {
 }
 
 fun parse_log_line: (line: String) -> Result<LogEntry, String> = {
-    mut val trimmed = line |> string_trim
-    (trimmed |> string_is_empty) then {
-        return ("empty line") Result::Err
+    val tokens = (line |> string_trim) {
+        (it |> string_is_empty) then {
+            return ("empty line") Result::Err
+        }
+        it |> string_words
     }
-
-    val tokens = trimmed |> string_words
     tokens match {
         [lvl_tok, svc_tok, ms_tok] => {
             val lvl_opt = (lvl_tok, "level") extract_kv_value
@@ -124,43 +125,47 @@ fun parse_log_line: (line: String) -> Result<LogEntry, String> = {
 }
 
 fun bump_service_count: (counts: StringMap<Int32>, service: String) -> StringMap<Int32> = {
-    mut val map_ref = counts
-    mut val svc = service
-    val prev = map_ref[svc] option_unwrap_or_else { || 0 }
-    (map_ref, svc, prev + 1) smap_put
+    (counts, service) { |map_ref, svc|
+        val prev = map_ref[svc] option_unwrap_or_else { || 0 }
+        (map_ref, svc, prev + 1) smap_put
+    }
 }
 
 fun analyze_batch: (raw_log: String, max_lines: Int32) -> Int32 = {
-    mut val lines = raw_log |> string_lines
-    val total_lines = lines |> list_length
     mut val counts: StringMap<Int32> = () smap_empty
     mut val entries: List<LogEntry> = []
     mut val idx = 0
 
-    (idx < total_lines) while {
-        (idx >= max_lines) then {
-            break
-        }
-        mut val line = lines[idx]
-        idx = idx + 1
-        ((line |> string_trim) |> string_is_empty) then {
-            continue
-        }
-        (line |> parse_log_line) match {
-            Ok (entry) => {
-                val LogEntry { level, service, latency_ms, escalated } = entry
-                mut val svc = service
-                counts = (counts, svc) bump_service_count
-                val updated = LogEntry {
-                    level: level,
-                    service: svc,
-                    latency_ms: latency_ms,
-                    escalated: escalated
-                }
-                entries = (entries, updated) list_append
+    (raw_log |> string_lines) { |lines|
+        val total_lines = lines |> list_length
+        (idx < total_lines) while {
+            (idx >= max_lines) then {
+                break
             }
-            Err (_) => {
-                continue
+            val parsed = lines[idx] {
+                idx = idx + 1
+                ((it |> string_trim) |> string_is_empty) then {
+                    continue
+                }
+                it |> parse_log_line
+            }
+            parsed match {
+                Ok (entry) => {
+                    val LogEntry { level, service, latency_ms, escalated } = entry
+                    service { |svc|
+                        counts = (counts, svc) bump_service_count
+                        val updated = LogEntry {
+                            level: level,
+                            service: svc,
+                            latency_ms: latency_ms,
+                            escalated: escalated
+                        }
+                        entries = (entries, updated) list_append
+                    }
+                }
+                Err (_) => {
+                    continue
+                }
             }
         }
     }

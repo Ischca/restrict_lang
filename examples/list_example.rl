@@ -8,7 +8,7 @@ fun main: () -> List<Int32> = {
     val empty: List<Int32> = []
 
     // List with expressions
-    mut val x = 10
+    val x = 10
     val computed = [x, x + 1, x * 2]
 
     // Return the numbers list

@@ -131,6 +131,17 @@ pub enum TypeError {
         field: String,
     },
 
+    /// `value.name` names neither a field nor a scalar fact of the value's type
+    /// (Section 2, point 17 of `docs/NAME_LIFETIME_DESIGN.md`).
+    NoSuchFact {
+        found: String,
+        fact: String,
+        /// The type is a record, so a field of that name was looked for too.
+        is_record: bool,
+        /// The type offers scalar facts (`String`, `List<T>`, `Array<T, N>`).
+        offers_facts: bool,
+    },
+
     /// Required field missing from record literal
     MissingField {
         record: String,
@@ -335,6 +346,31 @@ impl fmt::Display for TypeError {
             TypeError::UnknownType(name) => write!(f, "Unknown type: {name}"),
             TypeError::UnknownField { record, field } => {
                 write!(f, "Unknown field {field} in record {record}")
+            }
+            TypeError::NoSuchFact {
+                found,
+                fact,
+                is_record,
+                offers_facts,
+            } => {
+                let found = sanitize_diagnostic_text(found);
+                let fact = sanitize_diagnostic_text(fact);
+                if *offers_facts {
+                    write!(
+                        f,
+                        "`{found}` has no fact `{fact}`; the only fact of a value of type `{found}` is `length`"
+                    )
+                } else if *is_record {
+                    write!(
+                        f,
+                        "`{found}` has no field or fact `{fact}`; `length` is a fact of String, List<T> and Array<T, N>, and a record can declare a field of that name"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "`{found}` has no fact `{fact}`; `length` is a fact of String, List<T> and Array<T, N>"
+                    )
+                }
             }
             TypeError::MissingField { record, field } => {
                 write!(f, "Missing field {field} in record {record}")
@@ -9916,7 +9952,13 @@ impl TypeChecker {
                 // is the type before the field is applied. The outermost
                 // `FieldAccess` is recorded by the caller's wrapper.
                 self.record_checked_expr_type(node, &cur_ty);
-                cur_ty = self.record_field_type(&cur_ty, field_name)?;
+                // A scalar fact is a Copy `Int32`, so the rules below that
+                // keep a scalar field from consuming its name also keep a
+                // fact from consuming it: the name is only peeked.
+                cur_ty = match Self::scalar_fact_type(&cur_ty, field_name) {
+                    Some(fact_ty) => fact_ty,
+                    None => self.record_field_type(&cur_ty, field_name)?,
+                };
             }
 
             if var.mutable || var.received {
@@ -9937,8 +9979,26 @@ impl TypeChecker {
             return Ok(cur_ty);
         }
 
+        // Not a name path: the expression is evaluated once, and a fact is
+        // read from the resulting temporary.
         let ty = self.check_expr(expr)?;
+        if let Some(fact_ty) = Self::scalar_fact_type(&ty, field) {
+            return Ok(fact_ty);
+        }
         self.record_field_type(&ty, field)
+    }
+
+    /// The type of the scalar fact `fact` of a value of type `ty`, or `None`
+    /// when the type has no such fact. Only `length` exists for now: it is the
+    /// number of elements of a `List<T>` or `Array<T, N>` and the length of a
+    /// `String`, as `list_length`, `array_length` and `string_length` report.
+    fn scalar_fact_type(ty: &TypedType, fact: &str) -> Option<TypedType> {
+        match (ty, fact) {
+            (TypedType::String | TypedType::List(_) | TypedType::Array(_, _), "length") => {
+                Some(TypedType::Int32)
+            }
+            _ => None,
+        }
     }
 
     fn record_field_type(&self, ty: &TypedType, field: &str) -> Result<TypedType, TypeError> {
@@ -9957,16 +10017,39 @@ impl TypeChecker {
                     .get(name)
                     .ok_or_else(|| TypeError::UndefinedRecord(name.clone()))?;
                 let bindings = Self::type_arg_bindings(&record_def.type_params, type_args);
-                let field_ty =
-                    record_def
-                        .fields
-                        .get(field)
-                        .ok_or_else(|| TypeError::UnknownField {
+                let field_ty = record_def.fields.get(field).ok_or_else(|| {
+                    if field == "length" {
+                        TypeError::NoSuchFact {
+                            found: format_typed_type(ty),
+                            fact: field.to_string(),
+                            is_record: true,
+                            offers_facts: false,
+                        }
+                    } else {
+                        TypeError::UnknownField {
                             record: name.clone(),
                             field: field.to_string(),
-                        })?;
+                        }
+                    }
+                })?;
                 Ok(Self::apply_type_arg_bindings(field_ty, &bindings))
             }
+            TypedType::String | TypedType::List(_) | TypedType::Array(_, _) => {
+                Err(TypeError::NoSuchFact {
+                    found: format_typed_type(ty),
+                    fact: field.to_string(),
+                    is_record: false,
+                    offers_facts: true,
+                })
+            }
+            // An unresolved type is not a type without the fact.
+            TypedType::InferVar(_) => Err(expected_type_mismatch("record", ty)),
+            _ if field == "length" => Err(TypeError::NoSuchFact {
+                found: format_typed_type(ty),
+                fact: field.to_string(),
+                is_record: false,
+                offers_facts: false,
+            }),
             _ => Err(expected_type_mismatch("record", ty)),
         }
     }

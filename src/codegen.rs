@@ -411,6 +411,11 @@ pub struct WasmCodeGen {
     /// absent on the legacy `generate` path. `checked_expr_source_type` reads
     /// it, and the three `infer_expr_*` entry points ask that first.
     checked_expr_types: Option<Arc<BTreeMap<NodeId, FinalType>>>,
+    /// Calls that `lower_scalar_facts` made from `value.length` reads. The
+    /// result is a scalar and, given an argument that does not allocate, the
+    /// call allocates nothing (see `scope_lifetime`). An explicit call of
+    /// `string_length` and the like is not in this set.
+    scalar_fact_nodes: HashSet<NodeId>,
     /// Generic function bodies being generated for a specific specialization,
     /// innermost last. Each record lets a checked fact that mentions the
     /// function's type parameters be read as a concrete type, but only for
@@ -622,6 +627,7 @@ impl WasmCodeGen {
             next_mem_offset: 1024, // Start at 1024 to leave room for other data
             current_function: None,
             checked_expr_types: None,
+            scalar_fact_nodes: HashSet::new(),
             generic_body_scopes: Vec::new(),
             output: String::new(),
             next_arena_addr: 0x8000, // Arena starts at 32KB
@@ -860,7 +866,8 @@ impl WasmCodeGen {
         // lower it once so every later stage sees the constructor call. The
         // checked handoff has already compared the program as written.
         let lowered = lower_bare_variants(program);
-        let program = &lowered;
+        let scalar_fact_lowered = self.lower_scalar_facts(&lowered)?;
+        let program = &scalar_fact_lowered;
         self.user_function_names = program
             .declarations
             .iter()
@@ -1227,6 +1234,45 @@ impl WasmCodeGen {
             self.shadow_wat_names.insert(name.to_string(), wat_name);
         }
         Ok(Some(rename_map))
+    }
+
+    /// Lower each `value.length` read of a `String`, `List<T>` or `Array<T, N>`
+    /// to the call of the runtime function that reports the length
+    /// (`string_length`, `list_length`, `array_length`), so that every later
+    /// stage sees the one call that already exists and no second
+    /// implementation is emitted.
+    ///
+    /// Whether an access is a fact or a record field is read from the type the
+    /// checker recorded for the object, never guessed: an object without a
+    /// recorded type (the legacy path, or a node the checker did not see) stays
+    /// a field access. A record with a field named `length` has the record
+    /// type, so it stays a field access. The function names are the plain
+    /// runtime names: a program function of the same name has been renamed by
+    /// `plan_builtin_shadow_renames` before this runs.
+    fn lower_scalar_facts(&mut self, program: &Program) -> Result<Program, CodeGenError> {
+        self.scalar_fact_nodes.clear();
+        let Some(table) = self.checked_expr_types.clone() else {
+            return Ok(program.clone());
+        };
+        let mut lowered_ids = Vec::new();
+        let lowered = try_lower_field_accesses(program, &mut |access_id, object, field| {
+            if field != "length" || object.id == NodeId::DUMMY {
+                return Ok(None);
+            }
+            let Some(fact) = table.get(&object.id) else {
+                return Ok(None);
+            };
+            let function = match fact.as_typed_type() {
+                TypedType::String => "string_length",
+                TypedType::List(_) => "list_length",
+                TypedType::Array(_, _) => "array_length",
+                _ => return Ok(None),
+            };
+            lowered_ids.push(access_id);
+            Ok::<_, CodeGenError>(Some(function.to_string()))
+        })?;
+        self.scalar_fact_nodes.extend(lowered_ids);
+        Ok(lowered)
     }
 
     /// The name a function has in the source, which is the name a host sees.

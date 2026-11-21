@@ -1515,6 +1515,45 @@ fun describe: (text: String) -> String = {
 payload-free enums) may be used any number of times through any name. A
 `mut val` binding may be read any number of times.
 
+**Scalar facts.** A scalar fact of a value is read without using the name.
+The one fact is `length`, of type `Int32`, on `String`, `List<T>`, and
+`Array<T, N>`. `text.length` equals `text |> string_length` (the number of
+UTF-8 bytes), `items.length` equals `items |> list_length`, and an array's
+`length` is its element count.
+
+```rust
+fun describe: (text: String) -> String = {
+    (text.length > 80) then { "long: " + text } else { text }
+}
+
+fun any_of: <T>(items: List<T>, pred: T -> Boolean) -> Boolean = {
+    val len = items.length
+    mut val i = 0
+    mut val found = false
+    (i < len) && (found |> not) while {
+        val item = items[i]
+        (item |> pred) then { found = true } else { i = i + 1 }
+    }
+    found
+}
+```
+
+- Reading `name.length` is not a place where `name` is written, and it does
+  not consume the name. It may be written any number of times.
+- It is valid while the name has not yet been used on that path. After the
+  name's one use the value is gone and `name.length` is an affine violation.
+  Evaluation order decides inside one expression: `(text.length, text) f` is
+  valid, and `items[items.length - 1]` is not, because the index is evaluated
+  after `items`. Take the fact first: `val last = items.length - 1`, then
+  `items[last]`.
+- The same holds through record fields: `user.name.length` consumes neither
+  `user` nor its field.
+- On an expression that is not a name, such as `(a + b).length`, the expression
+  is evaluated once and its length is the result.
+- A record with a field named `length` is unaffected, and `length` is not a
+  keyword.
+- A type that has no fact `length` gives a type error that names the type.
+
 **Function values.** A function value held in a name follows the same rule: it
 can be called, or passed on, at one place, and that place may be inside a loop
 or a repeated scope. A scope or lambda reads outer names as described in

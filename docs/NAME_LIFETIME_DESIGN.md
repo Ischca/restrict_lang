@@ -115,9 +115,9 @@ These points were decided by the language author during the discussion.
     `LANGUAGE_SPECIFICATION.md` Section 5.4 and in Decision 8 of
     `NAMING_AND_SYNTAX_DECISIONS.md`.
 
-Points 12 to 18 were decided on 2026-11-21. Points 12 and 13 are implemented
-and specified in `LANGUAGE_SPECIFICATION.md` Sections 5.9 and 7.4; the others
-are not.
+Points 12 to 18 were decided on 2026-11-21. Points 12, 13, and 17 are
+implemented and specified in `LANGUAGE_SPECIFICATION.md` Sections 5.9 and 7.4;
+the others are not.
 
 12. **A name is counted by where it is written.** A name can be written at one
     place in the source. How often that place runs is not counted. A name
@@ -379,8 +379,17 @@ be called.
 - **`Option` and `Result` of scalars.** `Option<Int32>` is Copy today and can
   be used through a name any number of times. Point 15 of Section 2 covers
   program-defined enums only. These two are types the language provides.
-- **Which scalar facts.** Point 17 of Section 2 fixes the spelling. Which facts
-  each type offers, and whether the type author declares them, is open.
+- **Which scalar facts.** Point 17 of Section 2 fixes the spelling. Implemented
+  so far: `length` on `String`, `List<T>`, and `Array<T, N>`, which is what the
+  functions that wrapped their whole body needed. `String.length` counts UTF-8
+  bytes, as `string_length` does. Whether other facts exist (`is_empty`, the
+  size of the library maps), and whether a type author declares them, is open.
+- **A fact of a name that the same expression uses.** A fact is readable while
+  the name has not yet been used, and inside one expression that follows
+  evaluation order. `items[items.length - 1]` is therefore rejected for a `val`
+  or a parameter, because the index is evaluated after `items`; the length has
+  to be taken in an earlier statement. Whether a fact read should be allowed
+  alongside the use of the same name in one expression is open.
 - **A `mut val` read inside a loop.** Under point 14 of Section 2 each read
   moves the value, so a loop that reads without assigning is an error. The
   check has to follow the flow of the program. Whether a never-reassigned

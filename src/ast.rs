@@ -1403,6 +1403,47 @@ pub fn lower_bare_variants(program: &Program) -> Program {
     lowered
 }
 
+/// Rewrite selected field accesses `object.field` into the one-argument call
+/// `(object) function`, keeping the id and span of the access.
+///
+/// `choose` receives the id of the access, the object and the field name and returns the name of the
+/// function that replaces the access, or `None` to leave it as a field access.
+/// The object keeps its own id, so facts recorded for it stay valid, and the
+/// synthesized callee has no id. The first error stops the rewrite.
+pub fn try_lower_field_accesses<E>(
+    program: &Program,
+    choose: &mut impl FnMut(NodeId, &Expr, &str) -> Result<Option<String>, E>,
+) -> Result<Program, E> {
+    let mut lowered = program.clone();
+    let mut result: Result<(), E> = Ok(());
+    for decl in &mut lowered.declarations {
+        visit_top_decl_exprs_mut(decl, &mut |expr, _| {
+            if result.is_err() {
+                return;
+            }
+            let ExprKind::FieldAccess(object, field) = &expr.kind else {
+                return;
+            };
+            match choose(expr.id, object, field) {
+                Ok(Some(function)) => {
+                    let ExprKind::FieldAccess(object, _) =
+                        std::mem::replace(&mut expr.kind, ExprKind::Unit)
+                    else {
+                        unreachable!("the node was matched as a field access above");
+                    };
+                    expr.kind = ExprKind::Call(CallExpr {
+                        function: Box::new(Expr::new(ExprKind::Ident(function))),
+                        args: vec![object],
+                    });
+                }
+                Ok(None) => {}
+                Err(error) => result = Err(error),
+            }
+        });
+    }
+    result.map(|()| lowered)
+}
+
 fn visit_top_decl_exprs_mut(decl: &mut TopDecl, f: &mut impl FnMut(&mut Expr, bool)) {
     match decl {
         TopDecl::Function(func) => visit_block_exprs_mut(&mut func.body, f),

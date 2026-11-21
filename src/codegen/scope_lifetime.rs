@@ -412,6 +412,9 @@ impl WasmCodeGen {
                         && self.expr_is_scalar(&binary.right, bound)
                 }
             },
+            // `value.length` was lowered to a call of a runtime function; the
+            // read is an `Int32` whatever the value is.
+            ExprKind::Call(_) if self.scalar_fact_nodes.contains(&expr.id) => true,
             ExprKind::Call(call) => match &call.function.kind {
                 ExprKind::Ident(name) => self.returns_scalar(name, bound),
                 _ => false,
@@ -472,6 +475,12 @@ impl WasmCodeGen {
             // A program function with a scalar result leaves nothing in the
             // arena: the callee reclaims its own scope, and no heap value
             // comes back. The arguments are evaluated in the caller.
+            // A fact read allocates nothing itself: the runtime function only
+            // loads the length. Its argument is evaluated in the caller.
+            ExprKind::Call(call) if self.scalar_fact_nodes.contains(&expr.id) => call
+                .args
+                .iter()
+                .any(|arg| self.expr_may_allocate_in(arg, bound)),
             ExprKind::Call(call) => match &call.function.kind {
                 ExprKind::Ident(name) => {
                     !self.returns_scalar(name, bound)

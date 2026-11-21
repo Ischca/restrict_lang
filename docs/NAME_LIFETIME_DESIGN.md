@@ -1,7 +1,7 @@
 # Name Lifetime Design
 
-**Status**: Sections 2 and 3 are decided. Section 4 lists what is still open. The rule of Section 3 is implemented and specified in `LANGUAGE_SPECIFICATION.md` Sections 5.9 and 7.4, including opening one scope from several values. Nothing else in this document is implemented.
-**Discussion date**: 2026-11-20
+**Status**: Sections 2 and 3 are decided. Section 4 lists what is still open. The rule of Section 3 is implemented and specified in `LANGUAGE_SPECIFICATION.md` Sections 5.9 and 7.4, including opening one scope from several values. Points 12 to 18 of Section 2 were decided on 2026-11-21 and are not implemented; Section 7 lists how they differ from the implementation. Nothing else in this document is implemented.
+**Discussion date**: 2026-11-20 and 2026-11-21
 **Scope**: How long a name stays usable, how the same value is read more than once, shared and mutable data, and where copying is reduced
 
 This document records a design discussion about the affine rule.
@@ -115,6 +115,43 @@ These points were decided by the language author during the discussion.
     `LANGUAGE_SPECIFICATION.md` Section 5.4 and in Decision 8 of
     `NAMING_AND_SYNTAX_DECISIONS.md`.
 
+Points 12 to 18 were decided on 2026-11-21. None is implemented.
+
+12. **A name is counted by where it is written.** A name can be written at one
+    place in the source. How often that place runs is not counted. A name
+    written once inside a loop, or inside a block that runs repeatedly, is read
+    on every pass. The rule that a repeated region may capture only immutable
+    Copy values is removed, except for resources (point 18).
+13. **The meaning is a copy and the implementation is sharing.** A value is
+    used at most once. Where a name appears to be used several times, each use
+    receives a copy. Copies arise at three places only: when a scalar is used,
+    when a received name is used a second or later time inside its block, and
+    when a name written inside a loop is used on the next pass. A copy of an
+    immutable value allocates nothing; it refers to the same storage. The
+    specification is to state this as a guarantee.
+14. **A `mut val` that is not a scalar moves when it is read.** It cannot be
+    read again until it is assigned. `acc = (acc, x) list_append` stays valid,
+    because the read is followed by an assignment. Two names can no longer
+    refer to one value through `mut val`.
+15. **A program-defined enum is an ordinary value.** A name bound to one can be
+    written at one place. The exemption of point 2 covers scalars, which exist
+    independently of any program; an enum that a program defines does not fit
+    that reason.
+16. **Arrays are immutable values.** An operation that changes an array returns
+    a new array. This removes the defect of point 3.
+17. **A scalar fact of a value can be read without using the name.**
+    `text.length` is the spelling. Which facts each type offers is open
+    (Section 4).
+18. **Resources are received by blocks and cannot leave them.** A resource,
+    such as a file or a connection, cannot be copied. The function that opens a
+    resource takes a block, and that block opens a span of time, as a `with`
+    block does. The block receives the resource and can use it any number of
+    times, inside loops too. A function called from inside the block inherits
+    the time; the resource reaches it as an argument or through a context. The
+    time of a nested block is contained in the time of the outer one. Leaving
+    the block runs the cleanup. A resource cannot leave the block that received
+    it. `~` is not written at a call site.
+
 Notation that was shown and rejected: a quote suffix for facts (`text'len`)
 and a ruled line between stages (`━━`). Notation that was set aside for now: a
 fan-out operator (`x |< a, b >| p, q`), `tap { }`, and an unnamed output sink
@@ -123,8 +160,13 @@ first.
 
 ## 3. The rule
 
-> A name can be used once. A name that a block receives can be used any number
-> of times inside that block.
+> A name can be written at one place. A name that a block receives can be
+> written any number of times inside that block.
+
+The count is of places in the source, taken along each path of execution
+(Section 2, point 12). `LANGUAGE_SPECIFICATION.md` Section 7.4 still words the
+rule as "used once" and still restricts what a repeated region may capture;
+that is the implemented state.
 
 Three kinds of block receive names:
 
@@ -169,13 +211,74 @@ Of the 56 re-binds in Section 1, 15 disappear with no added scope: the 14 that
 re-bind a `match` arm name and the one that re-binds a scope binder. The other
 41 need an opened scope or a scalar field.
 
-A scalar fact of a value should be readable without using the name, in the way
-a scalar field of a record already is. `text.length` is the proposed spelling.
-With that, the common case of "check the length, then use the contents" needs
-no scope.
+A scalar fact of a value is readable without using the name, in the way a
+scalar field of a record already is (Section 2, point 17). `text.length` is the
+spelling. With that, the common case of "check the length, then use the
+contents" needs no scope.
 
 Long-lived shared things, such as configuration, a connection pool, or a
 logger, live in a `with` context and not in local names.
+
+### Names inside loops
+
+A name written at one place may sit inside a loop or inside a block given to a
+verb. It is then read on every pass (Section 2, point 12). Not implemented; the
+compiler rejects all three examples today.
+
+```rust
+lines filter { (it, prefix) string_starts_with }
+
+(items, 0) fold { |sum, item| sum + ((prices, item) smap_get ?? 0) }
+
+(i < times) while {
+    total = total + (text |> string_length)
+    i = i + 1
+}
+```
+
+`prefix`, `prices`, and `text` are each written once. After the loop the name
+is gone, as after any other use. Writing the name at a second place, inside the
+same block or after the loop, is still an error; that needs an opened scope.
+
+The meaning is that each pass receives a copy of the value. The copy allocates
+nothing (Section 2, point 13). The rule therefore stays "a value is used at
+most once", and the places where a copy arises are fixed by the specification.
+
+Other languages with linear or unique values reject an outer value inside a
+loop body. Austral and OCaml with modes both document this. Their reason is
+that a use consumes the value, so a second pass would free or overwrite it
+twice. Values here are immutable and storage is reclaimed by scope, so a use
+consumes nothing. Resources are the exception and are handled by point 18.
+
+### Resources
+
+A resource is received by a block (Section 2, point 18). Not implemented.
+
+```rust
+"data.txt" file_open { |file|
+    val header = file |> read_line
+    val body = file |> read_rest
+    (header, body) parse
+}
+
+with Database { url: db_url } {
+    db transaction { |tx|
+        (tx, order) insert_order
+        (tx, order) insert_items
+    }
+}
+```
+
+`file_open` plays the part of `with`: its block opens the time in which the
+file exists. `tx` exists inside the block of `transaction`, whose time is
+contained in the time of `with Database`. Nothing here writes `~`. Opening a
+file inside a loop opens and closes it on each pass, because each pass runs
+the block of `file_open` once.
+
+The temporal rules in `TEMPORAL_CONSTRAINT_RULES.md` already state three of
+these points: a `with` context creates a temporal scope (rule 3), a value with
+a temporal cannot escape the scope that defines it (rule 5), and nested scopes
+give nested temporals (rule 6).
 
 ### Example
 
@@ -268,21 +371,25 @@ be called.
   compiler expands in place this is a jump. For a function the program defines
   and passes a block to, the call has to be unwound, and WebAssembly as used
   here has no exception mechanism. The runtime protocol is not designed.
-- **Captures by repeated scopes.** A received name whose type is not Copy
-  cannot be captured by a nested `map`, `filter`, or `fold` scope, because a
-  scope that may run more than once may capture only immutable Copy bindings.
-  `text { |t| users map { |u| u.name + t } }` is rejected. The rule on received
-  names did not change this.
-- **`mut val`.** Whether it is limited to scalars, and whether a `mut val` that
-  is never reassigned becomes an error.
-- **Arrays.** Whether arrays become immutable values or a separate type that
-  only one name can hold.
-- **Resources.** A file or a connection must not be used twice inside an opened
-  scope, for example closed twice. The type author would declare such a type
-  as not duplicable. The mechanism is not designed.
-- **Program-defined enums.** They are Copy by structure today. Whether a name
-  bound to a program-defined enum value should be used once by default is
-  undecided.
+- **Captured values and loop reclamation.** Point 12 of Section 2 lets a
+  repeated block hold an outer list or string. A loop reclaims storage on every
+  pass. Whether a held value survives that reclamation in the current code
+  generation has not been checked. `text { |t| users map { |u| u.name + t } }`
+  is rejected today.
+- **`Option` and `Result` of scalars.** `Option<Int32>` is Copy today and can
+  be used through a name any number of times. Point 15 of Section 2 covers
+  program-defined enums only. These two are types the language provides.
+- **Which scalar facts.** Point 17 of Section 2 fixes the spelling. Which facts
+  each type offers, and whether the type author declares them, is open.
+- **A `mut val` read inside a loop.** Under point 14 of Section 2 each read
+  moves the value, so a loop that reads without assigning is an error. The
+  check has to follow the flow of the program. Whether a never-reassigned
+  `mut val` is itself an error is also open.
+- **Resource details.** Whether a function may return a resource it received,
+  what happens when cleanup fails, who writes the opening functions, and how
+  this relates to the resource declarations of the Component manifest. Cleanup
+  for temporal types is not implemented; the specification says the destructor
+  path fails closed.
 - **Closures.** A closure that captures a shared value has not been exercised.
   The checker rejects such captures today.
 - **State inside a context.** A connection pool holds mutable state and is
@@ -291,7 +398,9 @@ be called.
 ## 5. Reducing copies
 
 The rule gives the compiler the fact it needs. Outside an opened scope a value
-has exactly one name, so updating it in place cannot be observed.
+has exactly one name, so updating it in place cannot be observed. A value that
+has been copied (Section 2, point 13) is shared in the implementation, so it is
+not a candidate for update in place; an update of it builds a new value.
 
 Candidates, in the order they are expected to matter:
 
@@ -329,6 +438,9 @@ options. None is designed.
 | Reads allowed inside one statement | Dropped by the author. |
 | Many uses only inside an explicitly opened scope | Not chosen. See below. |
 | Function parameters as scope binders | Not chosen. See below. |
+| A keyword on a parameter that allows many reads | Rejected. A handler would put it on its request as a matter of course, and the request would stay readable to the end of the function. |
+| Copying the value on every pass of a loop | Not chosen as an implementation. The cost is the number of passes times the size of the value. It is kept as the meaning (Section 2, point 13). |
+| Resources that live on when returned, as memory does | Not chosen. When a resource is cleaned up would depend on who returned it and would not show in the shape of the blocks. |
 
 ### Many uses only inside an explicitly opened scope
 
@@ -448,16 +560,66 @@ Observations:
   values. A program calling every rewritten helper went from 438,747 to
   418,219 bytes in a release build.
 
+### The decisions of 2026-11-21 against the implementation
+
+Twenty-seven small programs were type-checked with the compiler at `71a8c55`,
+one for each rule.
+
+Sixteen situations give the same result under the decisions as today. They
+include a `val`, a parameter, or a lambda parameter written at two places
+(rejected), a received name used twice in a scope, a `match` arm, or a `fold`
+block (accepted), a function value written once inside a `fold` block
+(accepted), and a stored function value called from two places (rejected).
+
+Four situations are rejected today and accepted under point 12 of Section 2.
+The message is the same in each: a repeated region may capture only immutable
+Copy values.
+
+| Situation | Today |
+|---|---|
+| an outer `val` String written once in a `while` body | rejected |
+| an outer `val` String written once in a `while` condition | rejected |
+| an outer `val` String written once in a `filter` block | rejected |
+| a received name used inside a nested `map` block | rejected |
+
+Points 14 to 17 change these:
+
+| Situation | Today | After |
+|---|---|---|
+| a `mut val` String read twice without an assignment | accepted | rejected |
+| `b = a` on a `mut val`, then `a` read again | accepted | rejected |
+| `acc = (acc, x) list_append` | accepted | accepted |
+| a Copy array changed through one name and read through another | accepted, and the change is visible (run to confirm) | the operation returns a new array |
+| a payload-free program-defined enum written at two places | accepted | rejected |
+| `text.length` | rejected: "expected record, found String" | accepted |
+
+The functions that wrap their whole body in a scope were also examined. A
+regular expression finds fifteen. Ten use an index loop: they take a length
+and then read by index on every pass. Three check a length and then use the
+contents. One looks a map up and then stores into it. Five of them were
+rewritten without an index loop, as a `fold` or as a split and join, and
+type-checked and ran with correct results under the current compiler; none
+needs a wrapper. What that style gives up is leaving early, and, where a result
+list is built, a copy on each append. `fold`, `map`, and `filter` are compiler
+builtins and are not written in Restrict.
+
 ## 8. Order of work
 
 This is a proposal, not a commitment.
 
 1. Put the rule in: immutable values, one use per name, any number of uses of a
-   received name inside its block. Copying stays as it is today.
-2. Measure where copying costs, with the existing benchmark tooling.
-3. Add the guaranteed optimizations, starting with in-place append to
+   received name inside its block. Copying stays as it is today. Done.
+2. Count names by where they are written: remove the restriction on what a
+   repeated region may capture, and state the copy meaning in the
+   specification (Section 2, points 12 and 13).
+3. Close the remaining exceptions: arrays, `mut val`, program-defined enums,
+   and scalar facts (Section 2, points 14 to 17).
+4. Rewrite the index loops of the standard library with verbs.
+5. Measure where copying costs, with the existing benchmark tooling.
+6. Add the guaranteed optimizations, starting with in-place append to
    accumulators.
-4. Consider a builder type if that is not enough.
+7. Resources (Section 2, point 18).
+8. Consider a builder type if that is not enough.
 
 The optimizations need checked type information to reach code generation, so
 they follow the typed IR work in `TYPED_IR_DESIGN.md`.

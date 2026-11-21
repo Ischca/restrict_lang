@@ -857,6 +857,17 @@ struct Variable {
     repeated_capture_hazard: Option<CaptureHazard>,
 }
 
+/// The one use of a name by an operand that is directly the name or a field
+/// path rooted in it. The use takes effect when the application that receives
+/// the operand runs, which is after all of its operands have been checked
+/// (see `TypeChecker::with_operands`).
+#[derive(Debug, Clone)]
+struct DeferredUse {
+    scope_idx: usize,
+    name: String,
+    span: Option<Span>,
+}
+
 /// What a closure holds that a verb may not run more than once.
 #[derive(Debug, Clone)]
 enum CaptureHazard {
@@ -1152,6 +1163,9 @@ pub struct TypeChecker {
     // failure that a caller swallowed and recovered from (a probe, a retry)
     // can never be attached to a later, unrelated error.
     error_span: Option<Span>,
+    /// One frame per application whose operands are being checked. Each holds
+    /// the direct uses of names that wait for the end of that application.
+    operand_frames: Vec<Vec<DeferredUse>>,
     // Methods whose signatures were registered with a provisional return type.
     provisional_method_returns: HashSet<(String, String)>,
     // Prototype metadata: record_name -> (hash, parent_hash, sealed)
@@ -1230,6 +1244,7 @@ impl TypeChecker {
             methods: HashMap::new(),
             provisional_function_returns: HashSet::new(),
             error_span: None,
+            operand_frames: Vec::new(),
             provisional_method_returns: HashSet::new(),
             prototypes: HashMap::new(),
             _contexts: Vec::new(),
@@ -3521,8 +3536,10 @@ impl TypeChecker {
                 return Ok(var.ty.clone());
             }
 
-            // For non-copyable, immutable types: enforce affine constraint
-            if var.used || var.pending_inference_uses > 0 {
+            // For non-copyable, immutable types: enforce affine constraint. A
+            // name that an operand of an enclosing application will use is
+            // used too: that use runs after this one.
+            if var.used || var.pending_inference_uses > 0 || self.is_use_deferred(scope_idx, name) {
                 return Err(TypeError::AffineViolation(name.to_string()));
             }
 
@@ -3532,6 +3549,115 @@ impl TypeChecker {
         }
 
         Err(TypeError::UndefinedVariable(name.to_string()))
+    }
+
+    fn is_use_deferred(&self, scope_idx: usize, name: &str) -> bool {
+        self.operand_frames
+            .iter()
+            .flatten()
+            .any(|deferred| deferred.scope_idx == scope_idx && deferred.name == name)
+    }
+
+    /// The name at the root of an operand that is directly a name or a field
+    /// path rooted in a name, such as `text` or `user.tags`.
+    fn name_path_root(expr: &Expr) -> Option<&str> {
+        match &expr.kind {
+            ExprKind::Ident(name) => Some(name),
+            ExprKind::FieldAccess(inner, _) => Self::name_path_root(inner),
+            _ => None,
+        }
+    }
+
+    /// Check the operands of one application. A name is used when the
+    /// operation that receives it runs, and an operation runs after all of its
+    /// operands have been evaluated. An operand checked with `check_operand`
+    /// therefore takes its use only when `check` has finished, so a scalar fact
+    /// of the same name read in any operand, `items[items.length - 1]` for one,
+    /// is before the use wherever it is written.
+    ///
+    /// A failure drops the pending uses: the check is over.
+    fn with_operands<T>(
+        &mut self,
+        check: impl FnOnce(&mut Self) -> Result<T, TypeError>,
+    ) -> Result<T, TypeError> {
+        self.operand_frames.push(Vec::new());
+        let result = check(self);
+        let Some(frame) = self.operand_frames.pop() else {
+            return Err(TypeError::UnsupportedFeature(
+                "internal type checker operand frame missing after checking operands".to_string(),
+            ));
+        };
+        let value = result?;
+        for deferred in frame {
+            let var = self
+                .var_env
+                .get_mut(deferred.scope_idx)
+                .and_then(|scope| scope.get_mut(&deferred.name))
+                .ok_or_else(|| TypeError::UndefinedVariable(deferred.name.clone()))?;
+            if var.used {
+                self.error_span = deferred.span;
+                return Err(TypeError::AffineViolation(deferred.name));
+            }
+            var.used = true;
+        }
+        Ok(value)
+    }
+
+    /// Check one operand of the application that `with_operands` is checking.
+    /// An operand that is directly a name or a field path rooted in a name is
+    /// checked as usual, then its use of the name is held back until the
+    /// application has checked all its operands. Any other operand, a nested
+    /// application included, uses its own names when it runs, which is now.
+    ///
+    /// A name whose type is still being inferred keeps its pending-use
+    /// accounting, which resolves when the type does, so its use is not held
+    /// back.
+    fn check_operand(
+        &mut self,
+        expr: &Expr,
+        expected: Option<&TypedType>,
+    ) -> Result<TypedType, TypeError> {
+        let Some(root) = Self::name_path_root(expr) else {
+            return self.check_expr_with_expected(expr, expected);
+        };
+        if self.operand_frames.is_empty() {
+            return self.check_expr_with_expected(expr, expected);
+        }
+        let before = self
+            .var_env
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(scope_idx, scope)| scope.get(root).map(|var| (scope_idx, var)))
+            .map(|(scope_idx, var)| (scope_idx, var.used, var.pending_inference_uses));
+
+        let ty = self.check_expr_with_expected(expr, expected)?;
+
+        let Some((scope_idx, used_before, pending_before)) = before else {
+            return Ok(ty);
+        };
+        let Some(var) = self
+            .var_env
+            .get_mut(scope_idx)
+            .and_then(|scope| scope.get_mut(root))
+        else {
+            return Ok(ty);
+        };
+        if !used_before && var.used && var.pending_inference_uses == pending_before {
+            let Some(frame) = self.operand_frames.last_mut() else {
+                return Err(TypeError::UnsupportedFeature(
+                    "internal type checker operand frame missing while holding back a use"
+                        .to_string(),
+                ));
+            };
+            var.used = false;
+            frame.push(DeferredUse {
+                scope_idx,
+                name: root.to_string(),
+                span: expr.span,
+            });
+        }
+        Ok(ty)
     }
 
     fn mark_var_used(&mut self, scope_idx: usize, name: &str) -> Result<(), TypeError> {
@@ -4805,13 +4931,16 @@ impl TypeChecker {
             return self.check_function_call_with_inference(method_info, &call, None);
         }
 
-        for (i, arg) in args.iter().enumerate() {
-            let expected_ty = &method_info.params[i].1;
-            let actual_ty = self.check_expr_with_expected(arg, Some(expected_ty))?;
-            if !self.type_matches_expected(expected_ty, &actual_ty) {
-                return Err(typed_type_mismatch(expected_ty, &actual_ty));
+        self.with_operands(|this| {
+            for (i, arg) in args.iter().enumerate() {
+                let expected_ty = &method_info.params[i].1;
+                let actual_ty = this.check_operand(arg, Some(expected_ty))?;
+                if !this.type_matches_expected(expected_ty, &actual_ty) {
+                    return Err(typed_type_mismatch(expected_ty, &actual_ty));
+                }
             }
-        }
+            Ok(())
+        })?;
 
         Ok(method_info.return_type.clone())
     }
@@ -8542,64 +8671,71 @@ impl TypeChecker {
         let mut final_field_sources: HashMap<String, bool> = HashMap::new();
         let mut field_substitution = ConstraintSubstitution::new();
 
-        // Check that all provided fields exist and have correct types.
-        for field_init in &record_lit.fields {
-            match field_init {
-                FieldInit::Field { name, value } => {
-                    provided_fields.insert(name.clone());
-                    final_field_sources.insert(name.clone(), true);
-                    let expected_ty = instantiated_field_types.get(name).ok_or_else(|| {
-                        TypeError::UnknownField {
-                            record: record_lit.name.clone(),
-                            field: name.clone(),
-                        }
-                    })?;
-                    let expected_ty = field_substitution.apply(expected_ty)?;
-
-                    let actual_ty = self.check_expr_with_expected(value, Some(&expected_ty))?;
-                    if Self::contains_inference_internal_type(&expected_ty) {
-                        unify_constraint(&expected_ty, &actual_ty, &mut field_substitution)?;
-                    } else if !self.type_matches_expected(&expected_ty, &actual_ty) {
-                        return Err(typed_type_mismatch(&expected_ty, &actual_ty));
-                    }
-                }
-                FieldInit::Spread(expr) => {
-                    has_spread = true;
-                    let expr_ty = self.check_expr(expr)?;
-                    let expected_record_ty = field_substitution.apply(&TypedType::Record {
-                        name: record_lit.name.clone(),
-                        type_args: type_args.clone(),
-                        frozen: false,
-                        hash: record_hash.clone(),
-                        parent_hash: parent_hash.clone(),
-                    })?;
-
-                    if let TypedType::Record { name, .. } = &expr_ty {
-                        if name == &record_lit.name {
-                            if Self::contains_inference_internal_type(&expected_record_ty) {
-                                unify_constraint(
-                                    &expected_record_ty,
-                                    &expr_ty,
-                                    &mut field_substitution,
-                                )?;
-                            } else if !self.type_matches_expected(&expected_record_ty, &expr_ty) {
-                                return Err(typed_type_mismatch(&expected_record_ty, &expr_ty));
+        // Check that all provided fields exist and have correct types. The
+        // record is built after every field has been checked, so the uses of
+        // names that fields directly are wait for the end of the loop.
+        self.with_operands(|this| {
+            for field_init in &record_lit.fields {
+                match field_init {
+                    FieldInit::Field { name, value } => {
+                        provided_fields.insert(name.clone());
+                        final_field_sources.insert(name.clone(), true);
+                        let expected_ty = instantiated_field_types.get(name).ok_or_else(|| {
+                            TypeError::UnknownField {
+                                record: record_lit.name.clone(),
+                                field: name.clone(),
                             }
-                            let (_, spread_fields) = self.instantiated_record_fields(&expr_ty)?;
-                            for field_name in spread_fields.keys() {
-                                final_field_sources.insert(field_name.clone(), false);
-                            }
-                            continue;
+                        })?;
+                        let expected_ty = field_substitution.apply(expected_ty)?;
+
+                        let actual_ty = this.check_operand(value, Some(&expected_ty))?;
+                        if Self::contains_inference_internal_type(&expected_ty) {
+                            unify_constraint(&expected_ty, &actual_ty, &mut field_substitution)?;
+                        } else if !this.type_matches_expected(&expected_ty, &actual_ty) {
+                            return Err(typed_type_mismatch(&expected_ty, &actual_ty));
                         }
                     }
+                    FieldInit::Spread(expr) => {
+                        has_spread = true;
+                        let expr_ty = this.check_operand(expr, None)?;
+                        let expected_record_ty = field_substitution.apply(&TypedType::Record {
+                            name: record_lit.name.clone(),
+                            type_args: type_args.clone(),
+                            frozen: false,
+                            hash: record_hash.clone(),
+                            parent_hash: parent_hash.clone(),
+                        })?;
 
-                    return Err(expected_type_mismatch(
-                        format!("record {}", record_lit.name),
-                        &expr_ty,
-                    ));
+                        if let TypedType::Record { name, .. } = &expr_ty {
+                            if name == &record_lit.name {
+                                if Self::contains_inference_internal_type(&expected_record_ty) {
+                                    unify_constraint(
+                                        &expected_record_ty,
+                                        &expr_ty,
+                                        &mut field_substitution,
+                                    )?;
+                                } else if !this.type_matches_expected(&expected_record_ty, &expr_ty)
+                                {
+                                    return Err(typed_type_mismatch(&expected_record_ty, &expr_ty));
+                                }
+                                let (_, spread_fields) =
+                                    this.instantiated_record_fields(&expr_ty)?;
+                                for field_name in spread_fields.keys() {
+                                    final_field_sources.insert(field_name.clone(), false);
+                                }
+                                continue;
+                            }
+                        }
+
+                        return Err(expected_type_mismatch(
+                            format!("record {}", record_lit.name),
+                            &expr_ty,
+                        ));
+                    }
                 }
             }
-        }
+            Ok(())
+        })?;
         let allow_unresolved_type_args =
             expected.is_none_or(Self::contains_inference_internal_type);
         type_args = type_args
@@ -9311,14 +9447,17 @@ impl TypeChecker {
     ) -> Result<Vec<TypedType>, TypeError> {
         let mut checked_arg_types = Vec::with_capacity(args.len());
 
-        for (arg, expected_ty) in args.iter().zip(param_types.iter()) {
-            let actual_ty = self.check_expr_with_expected(arg, Some(expected_ty))?;
-            if !self.type_matches_expected(expected_ty, &actual_ty) {
-                let mismatch = Err(typed_type_mismatch(expected_ty, &actual_ty));
-                return self.blame(arg, mismatch);
+        self.with_operands(|this| {
+            for (arg, expected_ty) in args.iter().zip(param_types.iter()) {
+                let actual_ty = this.check_operand(arg, Some(expected_ty))?;
+                if !this.type_matches_expected(expected_ty, &actual_ty) {
+                    let mismatch = Err(typed_type_mismatch(expected_ty, &actual_ty));
+                    return this.blame(arg, mismatch);
+                }
+                checked_arg_types.push(actual_ty);
             }
-            checked_arg_types.push(actual_ty);
-        }
+            Ok(())
+        })?;
 
         Ok(checked_arg_types)
     }
@@ -9336,55 +9475,61 @@ impl TypeChecker {
         // Non-lambda arguments are checked first in source order. This preserves
         // B-layer affine effects while letting their concrete types feed A-layer
         // constraints before lambda bodies are checked.
-        for (i, arg) in args.iter().enumerate() {
-            if matches!(&arg.kind, ExprKind::Lambda(_)) {
-                continue;
-            }
-
-            let param_type = substitution.apply(&param_types[i])?;
-            let actual_ty = self.check_expr_with_expected(arg, Some(&param_type))?;
-            let solved = self.solve_apply_argument_constraint(
-                constraints,
-                substitution,
-                param_type,
-                actual_ty.clone(),
-                func_name,
-                i,
-            );
-            self.blame(arg, solved)?;
-            checked_arg_types[i] = Some(actual_ty);
-        }
-
-        // Lambdas are checked after ordinary arguments so parameter and return
-        // context collected from sibling arguments can flow into their bodies.
-        for (i, arg) in args.iter().enumerate() {
-            let param_type = substitution.apply(&param_types[i])?;
-            let callback_may_repeat =
-                self.inline_callback_may_repeat(func_name, i, &checked_arg_types);
-            if callback_may_repeat && !matches!(&arg.kind, ExprKind::Lambda(_)) {
-                self.reject_unsafe_repeated_callable_argument(arg, func_name)?;
-            }
-            let actual_ty = if let Some(actual_ty) = checked_arg_types[i].clone() {
-                actual_ty
-            } else if let ExprKind::Lambda(lambda) = &arg.kind {
-                if callback_may_repeat {
-                    self.reject_unsafe_repeated_lambda_captures(lambda, func_name)?;
+        //
+        // The uses of names that the arguments directly are wait for the end of
+        // both passes: the call runs after every argument has been checked.
+        self.with_operands(|this| {
+            for (i, arg) in args.iter().enumerate() {
+                if matches!(&arg.kind, ExprKind::Lambda(_)) {
+                    continue;
                 }
-                self.check_generic_lambda_arg(lambda, &param_type, substitution)?
-            } else {
-                self.check_expr_with_expected(arg, Some(&param_type))?
-            };
 
-            self.solve_apply_argument_constraint(
-                constraints,
-                substitution,
-                param_type,
-                actual_ty.clone(),
-                func_name,
-                i,
-            )?;
-            checked_arg_types[i] = Some(actual_ty);
-        }
+                let param_type = substitution.apply(&param_types[i])?;
+                let actual_ty = this.check_operand(arg, Some(&param_type))?;
+                let solved = this.solve_apply_argument_constraint(
+                    constraints,
+                    substitution,
+                    param_type,
+                    actual_ty.clone(),
+                    func_name,
+                    i,
+                );
+                this.blame(arg, solved)?;
+                checked_arg_types[i] = Some(actual_ty);
+            }
+
+            // Lambdas are checked after ordinary arguments so parameter and return
+            // context collected from sibling arguments can flow into their bodies.
+            for (i, arg) in args.iter().enumerate() {
+                let param_type = substitution.apply(&param_types[i])?;
+                let callback_may_repeat =
+                    this.inline_callback_may_repeat(func_name, i, &checked_arg_types);
+                if callback_may_repeat && !matches!(&arg.kind, ExprKind::Lambda(_)) {
+                    this.reject_unsafe_repeated_callable_argument(arg, func_name)?;
+                }
+                let actual_ty = if let Some(actual_ty) = checked_arg_types[i].clone() {
+                    actual_ty
+                } else if let ExprKind::Lambda(lambda) = &arg.kind {
+                    if callback_may_repeat {
+                        this.reject_unsafe_repeated_lambda_captures(lambda, func_name)?;
+                    }
+                    this.check_generic_lambda_arg(lambda, &param_type, substitution)?
+                } else {
+                    this.check_operand(arg, Some(&param_type))?
+                };
+
+                this.solve_apply_argument_constraint(
+                    constraints,
+                    substitution,
+                    param_type,
+                    actual_ty.clone(),
+                    func_name,
+                    i,
+                )?;
+                checked_arg_types[i] = Some(actual_ty);
+            }
+            Ok(())
+        })?;
 
         checked_arg_types
             .into_iter()
@@ -9768,9 +9913,12 @@ impl TypeChecker {
         }
 
         let mut arg_types = Vec::with_capacity(args.len());
-        for arg in args {
-            arg_types.push(self.check_expr(arg)?);
-        }
+        self.with_operands(|this| {
+            for arg in args {
+                arg_types.push(this.check_operand(arg, None)?);
+            }
+            Ok(())
+        })?;
 
         let return_type = expected_return
             .cloned()
@@ -9816,11 +9964,14 @@ impl TypeChecker {
             lambda.block_form,
         )?;
 
-        for (arg, param_type) in args.iter().zip(param_types.iter()) {
-            let expected_param = substitution.apply(param_type)?;
-            let actual_ty = self.check_expr_with_expected(arg, Some(&expected_param))?;
-            unify_constraint(&expected_param, &actual_ty, &mut substitution)?;
-        }
+        self.with_operands(|this| {
+            for (arg, param_type) in args.iter().zip(param_types.iter()) {
+                let expected_param = substitution.apply(param_type)?;
+                let actual_ty = this.check_operand(arg, Some(&expected_param))?;
+                unify_constraint(&expected_param, &actual_ty, &mut substitution)?;
+            }
+            Ok(())
+        })?;
 
         for param_type in &param_types {
             finalize_type(param_type, &substitution)?;
@@ -11504,22 +11655,29 @@ impl TypeChecker {
             _ => (None, None),
         };
 
-        let (mut left_ty, mut right_ty) = if expected_left.is_none()
-            && expected_right.is_none()
-            && Self::is_int_literal_expr(&binary.left)
-            && !Self::is_int_literal_expr(&binary.right)
-        {
-            let right_ty = self.check_expr_with_expected(&binary.right, None)?;
-            let left_expected = Self::contextual_binary_operand_type(&binary.op, &right_ty);
-            let left_ty = self.check_expr_with_expected(&binary.left, left_expected)?;
-            (left_ty, right_ty)
-        } else {
-            let left_ty = self.check_expr_with_expected(&binary.left, expected_left)?;
-            let right_expected = expected_right
-                .or_else(|| Self::contextual_binary_operand_type(&binary.op, &left_ty));
-            let right_ty = self.check_expr_with_expected(&binary.right, right_expected)?;
-            (left_ty, right_ty)
-        };
+        // The operator runs after both operands have been checked, so the uses
+        // of names that the operands directly are wait until then. `&&` and
+        // `||` take Boolean operands, which are Copy, and each of their
+        // operands is an application that runs on its own, so they have
+        // nothing to wait for.
+        let (mut left_ty, mut right_ty) = self.with_operands(|this| {
+            if expected_left.is_none()
+                && expected_right.is_none()
+                && Self::is_int_literal_expr(&binary.left)
+                && !Self::is_int_literal_expr(&binary.right)
+            {
+                let right_ty = this.check_operand(&binary.right, None)?;
+                let left_expected = Self::contextual_binary_operand_type(&binary.op, &right_ty);
+                let left_ty = this.check_operand(&binary.left, left_expected)?;
+                Ok((left_ty, right_ty))
+            } else {
+                let left_ty = this.check_operand(&binary.left, expected_left)?;
+                let right_expected = expected_right
+                    .or_else(|| Self::contextual_binary_operand_type(&binary.op, &left_ty));
+                let right_ty = this.check_operand(&binary.right, right_expected)?;
+                Ok((left_ty, right_ty))
+            }
+        })?;
 
         if Self::contains_inference_internal_type(&left_ty)
             || Self::contains_inference_internal_type(&right_ty)
@@ -13788,21 +13946,24 @@ impl TypeChecker {
         let mut substitution = ConstraintSubstitution::new();
         let mut constraints = Vec::new();
 
-        for (index, element) in elements.iter().enumerate() {
-            let expected_for_element = substitution.apply(&element_type)?;
-            let actual_type =
-                self.check_expr_with_expected(element, Some(&expected_for_element))?;
-            self.solve_type_constraint(
-                &mut constraints,
-                &mut substitution,
-                expected_for_element,
-                actual_type,
-                Self::constraint_origin(ConstraintKind::Argument {
-                    func_name: format!("{} literal", collection_name),
-                    arg_index: index,
-                }),
-            )?;
-        }
+        // The collection is built after every element has been checked.
+        self.with_operands(|this| {
+            for (index, element) in elements.iter().enumerate() {
+                let expected_for_element = substitution.apply(&element_type)?;
+                let actual_type = this.check_operand(element, Some(&expected_for_element))?;
+                this.solve_type_constraint(
+                    &mut constraints,
+                    &mut substitution,
+                    expected_for_element,
+                    actual_type,
+                    Self::constraint_origin(ConstraintKind::Argument {
+                        func_name: format!("{} literal", collection_name),
+                        arg_index: index,
+                    }),
+                )?;
+            }
+            Ok(())
+        })?;
 
         finalize_type(&element_type, &substitution)
     }

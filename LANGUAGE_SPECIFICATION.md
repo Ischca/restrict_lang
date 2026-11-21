@@ -1575,10 +1575,14 @@ fun any_of: <T>(items: List<T>, pred: T -> Boolean) -> Boolean = {
   not consume the name. It may be written any number of times.
 - It is valid while the name has not yet been used on that path. After the
   name's one use the value is gone and `name.length` is an affine violation.
-  Evaluation order decides inside one expression: `(text.length, text) f` is
-  valid, and `items[items.length - 1]` is not, because the index is evaluated
-  after `items`. Take the fact first: `val last = items.length - 1`, then
-  `items[last]`.
+  A name is used when the operation that receives it runs, and an operation
+  runs after all of its operands are evaluated. A fact may therefore be read
+  in an operand of the same operation, wherever it is written:
+  `items[items.length - 1]` and `(text, text.length) f` are valid. A nested
+  operation runs first and uses its operands then: `(items |> g, items.length) f`
+  is an affine violation, because `items |> g` has used `items` before
+  `items.length` is read. Two direct uses in one operation, `(s, s) f`, remain
+  two uses.
 - The same holds through record fields: `user.name.length` consumes neither
   `user` nor its field.
 - On an expression that is not a name, such as `(a + b).length`, the expression

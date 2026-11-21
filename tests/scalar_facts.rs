@@ -1184,3 +1184,494 @@ fn the_formatter_prints_a_fact_back_unchanged() {
         "formatting is idempotent"
     );
 }
+
+// ---------------------------------------------------------------------------
+// A fact read beside the use of the same name in one operation
+//
+// A name is used when the operation that receives it runs, and an operation
+// runs after all of its operands have been evaluated. An operand that is
+// directly a name, or a field path rooted in one, is used by the application;
+// a fact read anywhere inside an operand of that application is before the
+// use. An operand that is a complete nested application uses its own names
+// when it runs, which is before the outer application runs.
+// ---------------------------------------------------------------------------
+
+const OPERAND_HELPERS: &str = r#"
+record Tagged { tags: List<Int32>, label: String }
+record Boxed { body: String, size: Int32 }
+
+fun keep: (xs: List<Int32>) -> List<Int32> = { xs }
+fun with_len: (xs: List<Int32>, n: Int32) -> Int32 = { n + (xs |> list_length) }
+fun len_first: (n: Int32, xs: List<Int32>) -> Int32 = { n + (xs |> list_length) }
+fun n_of: (s: String, n: Int32) -> Int32 = { n + (s |> string_length) }
+fun n_of_rev: (n: Int32, s: String) -> Int32 = { n + (s |> string_length) }
+fun same: (a: String, b: String) -> Int32 = { (a |> string_length) + (b |> string_length) }
+"#;
+
+fn run_o(body: &str) -> i32 {
+    run_p(&format!("{OPERAND_HELPERS}\n{body}"))
+}
+
+fn check_o(body: &str) -> Result<(), TypeError> {
+    check_p(&format!("{OPERAND_HELPERS}\n{body}"))
+}
+
+#[test]
+fn the_last_element_is_taken_from_a_val() {
+    let result = run_o(
+        r#"
+export fun run: () -> Int32 = {
+    val items = [10, 20, 30]
+    items[items.length - 1]
+}
+"#,
+    );
+    assert_eq!(result, 30);
+}
+
+#[test]
+fn the_last_element_is_taken_from_a_parameter() {
+    let result = run_o(
+        r#"
+fun last_of: (items: List<Int32>) -> Int32 = { items[items.length - 1] }
+
+export fun run: () -> Int32 = { [10, 20, 30, 40] last_of }
+"#,
+    );
+    assert_eq!(result, 40);
+}
+
+#[test]
+fn the_last_element_is_taken_from_a_received_name() {
+    let result = run_o(
+        r#"
+export fun run: () -> Int32 = {
+    val xs = [10, 20, 30]
+    xs { |items| items[items.length - 1] }
+}
+"#,
+    );
+    assert_eq!(result, 30);
+    let result = run_o(
+        r#"
+export fun run: () -> Int32 = {
+    val xs = [10, 20, 30]
+    xs { it[it.length - 1] }
+}
+"#,
+    );
+    assert_eq!(result, 30);
+}
+
+#[test]
+fn the_last_element_is_taken_from_a_mut_val() {
+    let result = run_o(
+        r#"
+export fun run: () -> Int32 = {
+    mut val items = [10, 20, 30]
+    items[items.length - 1]
+}
+"#,
+    );
+    assert_eq!(result, 30);
+}
+
+#[test]
+fn the_last_element_is_taken_from_an_array() {
+    let result = run_o(
+        r#"
+export fun run: () -> Int32 = {
+    val items: Array<Int32, 3> = [10, 20, 30]
+    items[items.length - 1]
+}
+"#,
+    );
+    assert_eq!(result, 30);
+}
+
+#[test]
+fn the_last_element_is_taken_through_a_record_field_path() {
+    let result = run_o(
+        r#"
+export fun run: () -> Int32 = {
+    val user = Tagged { tags: [10, 20, 30], label: "a" + "b" }
+    user.tags[user.tags.length - 1]
+}
+"#,
+    );
+    assert_eq!(result, 30);
+}
+
+#[test]
+fn a_fact_beside_the_name_is_valid_wherever_it_is_written_in_a_call() {
+    let before = run_o(
+        r#"
+export fun run: () -> Int32 = {
+    val text = "abc" + "de"
+    (text.length, text) n_of_rev
+}
+"#,
+    );
+    let after = run_o(
+        r#"
+export fun run: () -> Int32 = {
+    val text = "abc" + "de"
+    (text, text.length) n_of
+}
+"#,
+    );
+    assert_eq!(before, 10);
+    assert_eq!(after, 10);
+    // The fact may also sit inside arithmetic in an operand.
+    let nested = run_o(
+        r#"
+export fun run: () -> Int32 = {
+    val text = "abc" + "de"
+    (text, text.length * 2 + 1) n_of
+}
+"#,
+    );
+    assert_eq!(nested, 16);
+}
+
+#[test]
+fn a_fact_beside_the_name_is_valid_in_a_call_of_a_parameter() {
+    let result = run_o(
+        r#"
+fun measure: (text: String) -> Int32 = { (text, text.length) n_of }
+
+export fun run: () -> Int32 = { ("abc" + "d") measure }
+"#,
+    );
+    assert_eq!(result, 8);
+}
+
+#[test]
+fn a_fact_beside_a_function_value_call_is_valid() {
+    let result = run_o(
+        r#"
+export fun run: () -> Int32 = {
+    val f: (String, Int32) -> Int32 = |s: String, n: Int32| { n + (s |> string_length) }
+    val text = "abc" + "de"
+    (text, text.length) f
+}
+"#,
+    );
+    assert_eq!(result, 10);
+}
+
+#[test]
+fn a_fact_beside_a_scope_opened_from_values_is_valid() {
+    let result = run_o(
+        r#"
+export fun run: () -> Int32 = {
+    val text = "abc" + "de"
+    (text, text.length) { |s, n| n + (s |> string_length) }
+}
+"#,
+    );
+    assert_eq!(result, 10);
+}
+
+#[test]
+fn a_fact_beside_the_name_in_a_binary_operator_is_valid() {
+    let result = run_o(
+        r#"
+export fun run: () -> Int32 = {
+    val text = "ab" + "c"
+    val joined = text + (text.length |> make_text)
+    joined |> string_length
+}
+"#,
+    );
+    // `text.length` is 3, and `3 make_text` is the five-letter text.
+    assert_eq!(result, 3 + 5);
+}
+
+#[test]
+fn facts_alone_in_one_operation_do_not_use_the_name() {
+    let result = run_o(
+        r#"
+export fun run: () -> Int32 = {
+    val text = "abc" + "de"
+    val n = text.length + text.length
+    n + (text |> string_length)
+}
+"#,
+    );
+    assert_eq!(result, 15);
+}
+
+#[test]
+fn a_fact_beside_the_name_in_a_record_literal_is_valid() {
+    let after = run_o(
+        r#"
+export fun run: () -> Int32 = {
+    val text = "abc" + "de"
+    val boxed = Boxed { body: text, size: text.length }
+    boxed.size + (boxed.body |> string_length)
+}
+"#,
+    );
+    let before = run_o(
+        r#"
+export fun run: () -> Int32 = {
+    val text = "abc" + "de"
+    val boxed = Boxed { size: text.length, body: text }
+    boxed.size + (boxed.body |> string_length)
+}
+"#,
+    );
+    assert_eq!(after, 10);
+    assert_eq!(before, 10);
+}
+
+#[test]
+fn a_fact_beside_the_name_in_a_list_literal_is_valid() {
+    let result = run_o(
+        r#"
+export fun run: () -> Int32 = {
+    val items = [10, 20, 30]
+    val both = [items, [items.length]]
+    both |> list_length
+}
+"#,
+    );
+    assert_eq!(result, 2);
+}
+
+#[test]
+fn a_fact_beside_the_name_in_an_array_literal_is_valid() {
+    let result = run_o(
+        r#"
+export fun run: () -> Int32 = {
+    val items = [10, 20, 30]
+    val both: Array<List<Int32>, 2> = [items, [items.length]]
+    both.length
+}
+"#,
+    );
+    assert_eq!(result, 2);
+}
+
+#[test]
+fn a_fact_in_a_then_condition_is_before_the_use_in_a_branch() {
+    let result = run_o(
+        r#"
+export fun run: () -> Int32 = {
+    val text = "abc" + "de"
+    (text.length > 3) then { text |> string_length } else { 0 }
+}
+"#,
+    );
+    assert_eq!(result, 5);
+}
+
+#[test]
+fn a_fact_in_the_left_operand_of_and_is_before_the_use_in_the_right_one() {
+    // `&&` short-circuits, and its operands are applications that run on
+    // their own, left to right.
+    let result = run_o(
+        r#"
+export fun run: () -> Int32 = {
+    val text = "abc" + "de"
+    ((text.length > 0) && (text == "abcde")) then { 1 } else { 0 }
+}
+"#,
+    );
+    assert_eq!(result, 1);
+}
+
+#[test]
+fn a_fact_in_the_right_operand_of_and_is_after_the_use_in_the_left_one() {
+    assert_affine_violation(
+        check_o(
+            r#"
+export fun run: () -> Int32 = {
+    val text = "abc" + "de"
+    ((text == "abcde") && (text.length > 0)) then { 1 } else { 0 }
+}
+"#,
+        ),
+        "text",
+    );
+}
+
+#[test]
+fn a_fact_beside_a_nested_application_that_uses_the_name_is_an_error() {
+    // The nested pipe runs, and uses `items`, before the call runs, and the
+    // fact is read after it.
+    assert_affine_violation(
+        check_o(
+            r#"
+export fun run: () -> Int32 = {
+    val items = [10, 20, 30]
+    (items |> keep, items.length) with_len
+}
+"#,
+        ),
+        "items",
+    );
+    assert_affine_violation(
+        check_o(
+            r#"
+export fun run: () -> Int32 = {
+    val items = [10, 20, 30]
+    ((items) keep)[items.length - 1]
+}
+"#,
+        ),
+        "items",
+    );
+}
+
+#[test]
+fn a_fact_before_a_nested_application_that_uses_the_name_is_valid() {
+    // The fact is read before the nested pipe runs, left to right.
+    let result = run_o(
+        r#"
+export fun run: () -> Int32 = {
+    val items = [10, 20, 30]
+    (items.length, items |> keep) len_first
+}
+"#,
+    );
+    assert_eq!(result, 6);
+}
+
+#[test]
+fn a_direct_use_and_a_nested_use_of_one_name_are_two_uses() {
+    assert_affine_violation(
+        check_o(
+            r#"
+export fun run: () -> Int32 = {
+    val items = [10, 20, 30]
+    (items, items |> keep) same_list
+}
+
+fun same_list: (a: List<Int32>, b: List<Int32>) -> Int32 = { 0 }
+"#,
+        ),
+        "items",
+    );
+}
+
+#[test]
+fn two_direct_uses_of_one_name_in_one_application_are_two_uses() {
+    assert_affine_violation(
+        check_o(
+            r#"
+export fun run: () -> Int32 = {
+    val s = "abc" + "de"
+    (s, s) same
+}
+"#,
+        ),
+        "s",
+    );
+    assert_affine_violation(
+        check_o(
+            r#"
+export fun run: () -> Int32 = {
+    val s = "abc" + "de"
+    val joined = s + s
+    joined |> string_length
+}
+"#,
+        ),
+        "s",
+    );
+    assert_affine_violation(
+        check_o(
+            r#"
+export fun run: () -> Int32 = {
+    val user = Boxed { body: "abc" + "de", size: 3 }
+    (user.body, user.body) same
+}
+"#,
+        ),
+        "user",
+    );
+}
+
+#[test]
+fn a_fact_after_the_name_was_used_in_an_earlier_statement_is_an_error() {
+    assert_affine_violation(
+        check_o(
+            r#"
+export fun run: () -> Int32 = {
+    val items = [10, 20, 30]
+    val moved = items |> keep
+    items[items.length - 1]
+}
+"#,
+        ),
+        "items",
+    );
+    assert_affine_violation(
+        check_o(
+            r#"
+export fun run: () -> Int32 = {
+    val text = "abc" + "de"
+    val first = (text, 0) n_of
+    (text, text.length) n_of
+}
+"#,
+        ),
+        "text",
+    );
+}
+
+#[test]
+fn the_name_is_used_after_a_call_that_read_a_fact_beside_it() {
+    assert_affine_violation(
+        check_o(
+            r#"
+export fun run: () -> Int32 = {
+    val text = "abc" + "de"
+    val n = (text, text.length) n_of
+    n + text.length
+}
+"#,
+        ),
+        "text",
+    );
+}
+
+#[test]
+fn a_name_that_is_written_once_inside_a_loop_may_have_a_fact_beside_it() {
+    // The repeated-region rule is unchanged: the name is written at one place
+    // inside the loop, read on every pass by the same call.
+    let result = run_o(
+        r#"
+export fun run: () -> Int32 = {
+    val text = "abc" + "de"
+    mut val i = 0
+    mut val total = 0
+    (i < 3) while {
+        total = total + ((text, text.length) n_of)
+        i = i + 1
+    }
+    total
+}
+"#,
+    );
+    assert_eq!(result, 30);
+}
+
+#[test]
+fn an_error_for_two_direct_uses_points_at_the_second_use() {
+    let source = format!(
+        "{}\n{}",
+        with_prelude(OPERAND_HELPERS),
+        "export fun run: () -> Int32 = {\n    val s = \"abc\" + \"de\"\n    (s, s) same\n}\n"
+    );
+    let program = parse(&source);
+    let mut checker = TypeChecker::new();
+    let result = checker.check_program(&program);
+    assert_affine_violation(result, "s");
+    let span = checker.error_span().expect("the error has a location");
+    let second = source.rfind("s) same").expect("second use");
+    let (start, _) = span.offsets(&source).expect("the span fits the source");
+    assert_eq!(start, second, "the second use of `s`");
+}

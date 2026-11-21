@@ -396,12 +396,11 @@ be called.
   functions that wrapped their whole body needed. `String.length` counts UTF-8
   bytes, as `string_length` does. Whether other facts exist (`is_empty`, the
   size of the library maps), and whether a type author declares them, is open.
-- **A fact of a name that the same expression uses.** A fact is readable while
-  the name has not yet been used, and inside one expression that follows
-  evaluation order. `items[items.length - 1]` is therefore rejected for a `val`
-  or a parameter, because the index is evaluated after `items`; the length has
-  to be taken in an earlier statement. Whether a fact read should be allowed
-  alongside the use of the same name in one expression is open.
+- **A fact of a name that the same expression uses.** Settled: a name is used
+  when the operation that receives it runs, after all of its operands are
+  evaluated, so `items[items.length - 1]` is valid. One order dependence remains
+  in the implementation: a name whose type is still being inferred is used
+  where it is checked.
 - **A `mut val` read inside a loop.** Under point 14 of Section 2 each read
   moves the value, so a loop that reads without assigning is an error. The
   check has to follow the flow of the program. Whether a never-reassigned

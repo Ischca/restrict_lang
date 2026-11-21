@@ -108,6 +108,14 @@ pub enum TypeError {
     /// Attempt to use a value that has already been consumed
     AffineViolation(String),
 
+    /// A read of a `mut val` that is not Copy, after an earlier read moved its
+    /// value and before it was assigned again. `next_pass` is true when the
+    /// earlier read is the one a loop makes on its previous pass.
+    MovedMutVal {
+        name: String,
+        next_pass: bool,
+    },
+
     /// A block or lambda given to a verb that may run it more than once reads
     /// an outer `mut val` that is not a scalar.
     RepeatedMutableCapture {
@@ -329,13 +337,27 @@ impl fmt::Display for TypeError {
                     "Variable {name} has already been used (affine type violation)"
                 )
             }
+            TypeError::MovedMutVal { name, next_pass } => {
+                let name = sanitize_diagnostic_text(name);
+                if *next_pass {
+                    write!(
+                        f,
+                        "Binding {name} is a `mut val` whose value is not Copy, so reading it moves the value; this read happens again on the next pass of the loop before {name} is assigned. Assign it again before the next pass (`{name} = ...`), or open a scope to read it several times (`{name} {{ ... }}`)"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "Binding {name} is a `mut val` whose value is not Copy, so reading it moves the value; it was read (moved) at an earlier place and must be assigned before it is read again. Assign it again (`{name} = ...`), or open a scope to read it several times (`{name} {{ ... }}`)"
+                    )
+                }
+            }
             TypeError::RepeatedMutableCapture {
                 binding,
                 context,
                 found,
             } => write!(
                 f,
-                "Binding {binding} is a mutable {found} and cannot be read inside {context}, which may execute more than once; only a mutable Int32, Int64, Float64, Boolean or Char can be read there (the block takes the value the binding has when the block is created), so copy the value into an immutable `val` before the block"
+                "Binding {binding} is a mutable {found} and cannot be read inside {context}, which may execute more than once; only a mutable Int32, Int64, Float64, Boolean or Char can be read there (the block takes the value the binding has when the block is created), so bind the value to an immutable `val` before the block and read that `val` inside (reading a `mut val` that is not Copy moves its value, so assign it again before reading it afterwards)"
             ),
             TypeError::RepeatedResourceCapture {
                 binding,
@@ -857,6 +879,35 @@ struct Variable {
     repeated_capture_hazard: Option<CaptureHazard>,
 }
 
+/// The `mut val`s that are moved at one point of a path: (scope index, name).
+/// A `mut val` whose value is not Copy is moved by a read and readable again
+/// after an assignment (Section 2, point 14 of `docs/NAME_LIFETIME_DESIGN.md`).
+type MoveSet = std::collections::BTreeSet<(usize, String)>;
+
+/// The moves a `while` loop under check has seen leave it by `break` and
+/// return to its condition by `continue`.
+#[derive(Debug, Clone)]
+struct LoopMoves {
+    /// Scopes that exist outside the loop; its own names are not recorded.
+    depth: usize,
+    breaks: Vec<MoveSet>,
+    continues: Vec<MoveSet>,
+}
+
+/// The moves at each `return@label` that leaves a labelled block under check.
+#[derive(Debug, Clone)]
+struct LabelMoves {
+    label: String,
+    depth: usize,
+    exits: Vec<MoveSet>,
+}
+
+/// Key of the scope sentinel that marks the current path as ended by
+/// `return`, `break`, `continue` or `return@label`. It lives in the scope that
+/// carries `$return_type` (the function body or lambda expression), so branch
+/// snapshots of the environment carry it and a lambda expression keeps its own.
+const PATH_ENDED_SENTINEL: &str = "$path_ended";
+
 /// The one use of a name by an operand that is directly the name or a field
 /// path rooted in it. The use takes effect when the application that receives
 /// the operand runs, which is after all of its operands have been checked
@@ -1166,6 +1217,15 @@ pub struct TypeChecker {
     /// One frame per application whose operands are being checked. Each holds
     /// the direct uses of names that wait for the end of that application.
     operand_frames: Vec<Vec<DeferredUse>>,
+    /// One entry per `while` loop being checked, innermost last.
+    loop_moves: Vec<LoopMoves>,
+    /// One entry per labelled block (`match` arms, `name@{ ... }`) being
+    /// checked that runs in place, innermost last.
+    label_moves: Vec<LabelMoves>,
+    /// For each `while` loop being checked, the moves its condition sees at
+    /// the start of a pass that only the previous pass created. A read that
+    /// fails because of one of them happens on the next pass.
+    loop_carried_moves: Vec<MoveSet>,
     // Methods whose signatures were registered with a provisional return type.
     provisional_method_returns: HashSet<(String, String)>,
     // Prototype metadata: record_name -> (hash, parent_hash, sealed)
@@ -1245,6 +1305,9 @@ impl TypeChecker {
             provisional_function_returns: HashSet::new(),
             error_span: None,
             operand_frames: Vec::new(),
+            loop_moves: Vec::new(),
+            label_moves: Vec::new(),
+            loop_carried_moves: Vec::new(),
             provisional_method_returns: HashSet::new(),
             prototypes: HashMap::new(),
             _contexts: Vec::new(),
@@ -3151,7 +3214,7 @@ impl TypeChecker {
                 if Self::contains_inference_internal_type(&var.ty)
                     && !Self::contains_inference_internal_type(&merged_ty)
                 {
-                    if var.mutable || self.is_copyable(&merged_ty) {
+                    if self.is_copyable(&merged_ty) {
                         used = false;
                         pending_inference_uses = 0;
                     } else {
@@ -3159,7 +3222,7 @@ impl TypeChecker {
                             if branch_var.pending_inference_uses > 1
                                 || (branch_var.used && branch_var.pending_inference_uses > 0)
                             {
-                                return Err(TypeError::AffineViolation(name.clone()));
+                                return Err(self.second_use_error(scope_idx, name, var.mutable));
                             }
                         }
                         if used || pending_inference_uses > 0 {
@@ -3505,6 +3568,30 @@ impl TypeChecker {
         }
     }
 
+    /// Whether reading a `mut val` of type `ty` moves its value. This is the
+    /// one place that draws the boundary (Section 2, point 14 of
+    /// `docs/NAME_LIFETIME_DESIGN.md`): a `mut val` moves when it is read
+    /// exactly when a `val` of the type can be written at one place, which is
+    /// every type that is not Copy.
+    fn mut_val_moves_when_read(&self, ty: &TypedType) -> bool {
+        !self.is_copyable(ty)
+    }
+
+    /// The error for a second use of the name at `scope_idx`. A `mut val`
+    /// reports the move rule; any other name reports the affine rule.
+    fn second_use_error(&self, scope_idx: usize, name: &str, mutable: bool) -> TypeError {
+        if !mutable {
+            return TypeError::AffineViolation(name.to_string());
+        }
+        TypeError::MovedMutVal {
+            name: name.to_string(),
+            next_pass: self
+                .loop_carried_moves
+                .iter()
+                .any(|carried| carried.contains(&(scope_idx, name.to_string()))),
+        }
+    }
+
     fn lookup_var(&mut self, name: &str) -> Result<TypedType, TypeError> {
         // First, find the variable and extract needed info
         let mut found_var = None;
@@ -3516,8 +3603,10 @@ impl TypeChecker {
         }
 
         if let Some((scope_idx, var)) = found_var {
-            // Mutable variables can be used multiple times
-            if var.mutable {
+            // A `mut val` whose value is Copy can be read any number of times.
+            // Any other `mut val` moves when it is read, like a `val`, and
+            // becomes readable again when it is assigned.
+            if var.mutable && !self.mut_val_moves_when_read(&var.ty) {
                 return Ok(var.ty.clone());
             }
 
@@ -3536,11 +3625,11 @@ impl TypeChecker {
                 return Ok(var.ty.clone());
             }
 
-            // For non-copyable, immutable types: enforce affine constraint. A
-            // name that an operand of an enclosing application will use is
-            // used too: that use runs after this one.
+            // For non-copyable names: enforce the affine constraint. A name
+            // that an operand of an enclosing application will use is used
+            // too: that use runs after this one.
             if var.used || var.pending_inference_uses > 0 || self.is_use_deferred(scope_idx, name) {
-                return Err(TypeError::AffineViolation(name.to_string()));
+                return Err(self.second_use_error(scope_idx, name, var.mutable));
             }
 
             // Mark as used for affine types
@@ -3549,6 +3638,117 @@ impl TypeChecker {
         }
 
         Err(TypeError::UndefinedVariable(name.to_string()))
+    }
+
+    /// The `mut val`s of the scopes below `depth` that are moved in `env`.
+    fn move_state_of(env: &[HashMap<String, Variable>], depth: usize) -> MoveSet {
+        let mut state = MoveSet::new();
+        for (scope_idx, scope) in env.iter().enumerate().take(depth) {
+            for (name, var) in scope {
+                if var.mutable && var.used {
+                    state.insert((scope_idx, name.clone()));
+                }
+            }
+        }
+        state
+    }
+
+    fn move_state(&self, depth: usize) -> MoveSet {
+        Self::move_state_of(&self.var_env, depth)
+    }
+
+    /// Make exactly the `mut val`s in `state` moved, in the scopes below `depth`.
+    fn set_move_state(&mut self, depth: usize, state: &MoveSet) {
+        for (scope_idx, scope) in self.var_env.iter_mut().enumerate().take(depth) {
+            for (name, var) in scope.iter_mut() {
+                if var.mutable {
+                    var.used = state.contains(&(scope_idx, name.clone()));
+                }
+            }
+        }
+    }
+
+    /// Index of the scope that holds the end-of-path sentinel for the code
+    /// being checked: the nearest function body or lambda expression.
+    fn path_scope_index(env: &[HashMap<String, Variable>]) -> usize {
+        env.iter()
+            .rposition(|scope| scope.contains_key("$return_type"))
+            .unwrap_or(0)
+    }
+
+    fn path_ended_in(env: &[HashMap<String, Variable>]) -> bool {
+        env.get(Self::path_scope_index(env))
+            .is_some_and(|scope| scope.contains_key(PATH_ENDED_SENTINEL))
+    }
+
+    fn is_path_ended(&self) -> bool {
+        Self::path_ended_in(&self.var_env)
+    }
+
+    /// The current path leaves the code being checked (`return`, `break`,
+    /// `continue`) or ends at a labelled block (`return@label`). What follows
+    /// on that path is not reached.
+    fn set_path_ended(&mut self, ended: bool) {
+        let index = Self::path_scope_index(&self.var_env);
+        let Some(scope) = self.var_env.get_mut(index) else {
+            return;
+        };
+        if !ended {
+            scope.remove(PATH_ENDED_SENTINEL);
+            return;
+        }
+        scope.insert(
+            PATH_ENDED_SENTINEL.to_string(),
+            Variable {
+                ty: TypedType::Unit,
+                mutable: false,
+                used: false,
+                received: false,
+                pending_inference_uses: 0,
+                deferred: None,
+                deferred_alias_group_id: None,
+                was_deferred_callable: false,
+                flexible_collection_literal: false,
+                repeated_capture_hazard: None,
+            },
+        );
+    }
+
+    /// Join the moves of the paths that meet after a branching construct. A
+    /// path that ended in `return`, `break`, `continue` or `return@label` does
+    /// not continue past the construct; `exits` are the states at the
+    /// `return@label`s that leave it to just after it. The call follows
+    /// `merge_branch_var_usage`, which restored the environment from before the
+    /// construct.
+    fn merge_branch_moves(
+        &mut self,
+        branch_envs: &[Vec<HashMap<String, Variable>>],
+        exits: &[MoveSet],
+    ) {
+        let depth = self.var_env.len();
+        let mut continuing = 0usize;
+        let mut joined = MoveSet::new();
+        let mut every_path = MoveSet::new();
+        for env in branch_envs {
+            let state = Self::move_state_of(env, depth);
+            every_path.extend(state.iter().cloned());
+            if !Self::path_ended_in(env) {
+                continuing += 1;
+                joined.extend(state);
+            }
+        }
+        for exit in exits {
+            continuing += 1;
+            joined.extend(exit.iter().cloned());
+        }
+        if continuing > 0 {
+            self.set_move_state(depth, &joined);
+        } else {
+            // Nothing continues: what follows is not reached, so keep the
+            // moves of every path rather than guess which one matters.
+            self.set_move_state(depth, &every_path);
+            self.set_path_ended(true);
+        }
     }
 
     fn is_use_deferred(&self, scope_idx: usize, name: &str) -> bool {
@@ -3589,16 +3789,24 @@ impl TypeChecker {
         };
         let value = result?;
         for deferred in frame {
-            let var = self
+            let (used, mutable) = self
+                .var_env
+                .get(deferred.scope_idx)
+                .and_then(|scope| scope.get(&deferred.name))
+                .map(|var| (var.used, var.mutable))
+                .ok_or_else(|| TypeError::UndefinedVariable(deferred.name.clone()))?;
+            if used {
+                let error = self.second_use_error(deferred.scope_idx, &deferred.name, mutable);
+                self.error_span = deferred.span;
+                return Err(error);
+            }
+            if let Some(var) = self
                 .var_env
                 .get_mut(deferred.scope_idx)
                 .and_then(|scope| scope.get_mut(&deferred.name))
-                .ok_or_else(|| TypeError::UndefinedVariable(deferred.name.clone()))?;
-            if var.used {
-                self.error_span = deferred.span;
-                return Err(TypeError::AffineViolation(deferred.name));
+            {
+                var.used = true;
             }
-            var.used = true;
         }
         Ok(value)
     }
@@ -3857,11 +4065,11 @@ impl TypeChecker {
                 let mut pending_inference_uses = var.pending_inference_uses;
 
                 if !Self::contains_inference_internal_type(&resolved) {
-                    if var.mutable || self.is_copyable(&resolved) {
+                    if self.is_copyable(&resolved) {
                         pending_inference_uses = 0;
                     } else if var.pending_inference_uses > 0 {
                         if var.pending_inference_uses > 1 || var.used {
-                            return Err(TypeError::AffineViolation(name.clone()));
+                            return Err(self.second_use_error(scope_idx, name, var.mutable));
                         }
                         mark_used = true;
                         pending_inference_uses = 0;
@@ -4059,11 +4267,10 @@ impl TypeChecker {
                 .get(*scope_idx)
                 .and_then(|scope| scope.get(member_name))
                 .ok_or_else(|| TypeError::UndefinedVariable(member_name.clone()))?;
-            if !var.mutable
-                && !resolved_is_copyable
+            if !resolved_is_copyable
                 && (var.pending_inference_uses > 1 || (var.used && var.pending_inference_uses > 0))
             {
-                return Err(TypeError::AffineViolation(member_name.clone()));
+                return Err(self.second_use_error(*scope_idx, member_name, var.mutable));
             }
         }
 
@@ -4073,7 +4280,7 @@ impl TypeChecker {
                 .get_mut(scope_idx)
                 .and_then(|scope| scope.get_mut(&member_name))
                 .ok_or_else(|| TypeError::UndefinedVariable(member_name.clone()))?;
-            if var.mutable || resolved_is_copyable {
+            if resolved_is_copyable {
                 var.pending_inference_uses = 0;
             } else if var.pending_inference_uses == 1 {
                 var.used = true;
@@ -4634,7 +4841,10 @@ impl TypeChecker {
                 // alias metadata left by earlier lowering phases.
                 var.deferred = None;
                 var.deferred_alias_group_id = None;
-                // Don't mark as used for reassignment
+                // The assignment gives the name a new value, which no read has
+                // moved. A `mut val` whose value is not Copy is readable again.
+                var.used = false;
+                var.pending_inference_uses = 0;
                 return Ok(());
             }
         }
@@ -7502,6 +7712,7 @@ impl TypeChecker {
 
         let ty = self.placeholder_for_deferred_candidates(&candidates)?;
         self.merge_branch_var_usage(branch_base, &branch_envs)?;
+        self.merge_branch_moves(&branch_envs, &[]);
 
         if let Some(anchored_ty) = self.resolve_anchored_deferred_candidates(&candidates)? {
             return Ok((anchored_ty, None));
@@ -7567,6 +7778,7 @@ impl TypeChecker {
 
         let ty = self.placeholder_for_deferred_candidates(&candidates)?;
         self.merge_branch_var_usage(branch_base, &branch_envs)?;
+        self.merge_branch_moves(&branch_envs, &[]);
 
         if let Some(anchored_ty) = self.resolve_anchored_deferred_candidates(&candidates)? {
             return Ok((anchored_ty, None));
@@ -8460,6 +8672,9 @@ impl TypeChecker {
     ) -> Result<TypedType, TypeError> {
         // Starting a new expression means any earlier failure was handled.
         self.error_span = None;
+        let loop_moves_len = self.loop_moves.len();
+        let label_moves_len = self.label_moves.len();
+        let loop_carried_len = self.loop_carried_moves.len();
         let result = (|| -> Result<TypedType, TypeError> {
             match &expr.kind {
                 ExprKind::IntLit(value) => self.check_int_lit(*value, expected),
@@ -8498,6 +8713,10 @@ impl TypeChecker {
 
                             Ok(ty)
                         }
+                        // A read of a moved `mut val` is reported as itself: the
+                        // name is a variable, so the function and constructor
+                        // fallbacks below do not apply.
+                        Err(moved @ TypeError::MovedMutVal { .. }) => Err(moved),
                         Err(e) => {
                             // If not a variable, check if it's a function. In expression
                             // position a function identifier is a function value. A
@@ -8575,6 +8794,12 @@ impl TypeChecker {
                 ExprKind::Spawn(expr) => self.check_spawn_expr(expr),
             }
         })();
+
+        // A failure leaves the loops and labelled blocks under check in the
+        // middle of their work; their records end with them.
+        self.loop_moves.truncate(loop_moves_len);
+        self.label_moves.truncate(label_moves_len);
+        self.loop_carried_moves.truncate(loop_carried_len);
 
         match &result {
             Ok(ty) => {
@@ -9803,6 +10028,18 @@ impl TypeChecker {
             }
         }
 
+        let outer_depth = self.var_env.len();
+        let outer_ended = self.is_path_ended();
+        // A scope that runs in place and carries a label of its own continues
+        // after it with the moves at each `return@label` that leaves it.
+        let scope_label = lambda.label.as_ref().filter(|_| as_scope);
+        if let Some(label) = scope_label {
+            self.label_moves.push(LabelMoves {
+                label: label.clone(),
+                depth: outer_depth,
+                exits: Vec::new(),
+            });
+        }
         self.push_scope();
         if !as_scope {
             self.insert_scope_sentinel("$lambda_boundary", TypedType::Unit);
@@ -9819,6 +10056,24 @@ impl TypeChecker {
         }
 
         let body_result = self.check_expr_with_expected(&lambda.body, Some(return_type.as_ref()));
+        if scope_label.is_some() {
+            let exits = self
+                .label_moves
+                .pop()
+                .map(|moves| moves.exits)
+                .unwrap_or_default();
+            if body_result.is_ok() && !exits.is_empty() {
+                let mut after = MoveSet::new();
+                if !self.is_path_ended() {
+                    after.extend(self.move_state(outer_depth));
+                }
+                for exit in exits {
+                    after.extend(exit);
+                }
+                self.set_move_state(outer_depth, &after);
+                self.set_path_ended(outer_ended);
+            }
+        }
         // A scope has no return type of its own: its `return` targets the
         // enclosing function.
         let tracked_return_after = if as_scope {
@@ -10178,12 +10433,17 @@ impl TypeChecker {
                 };
             }
 
-            if var.mutable || var.received {
+            if var.received || (var.mutable && !self.mut_val_moves_when_read(&var.ty)) {
                 return Ok(cur_ty);
             }
 
             if var.used || var.pending_inference_uses > 0 {
-                return Err(TypeError::AffineViolation(name.clone()));
+                let scope_idx = self
+                    .var_env
+                    .iter()
+                    .rposition(|scope| scope.contains_key(name))
+                    .unwrap_or(0);
+                return Err(self.second_use_error(scope_idx, name, var.mutable));
             }
 
             if self.is_copyable(&cur_ty) {
@@ -12452,6 +12712,7 @@ impl TypeChecker {
         }
 
         self.merge_branch_var_usage(branch_base, &branch_envs)?;
+        self.merge_branch_moves(&branch_envs, &[]);
         self.apply_substitution_to_var_env(&branch_substitution)?;
         Ok(result_ty)
     }
@@ -12569,12 +12830,26 @@ impl TypeChecker {
     }
 
     fn check_loop_control(
-        &self,
+        &mut self,
         keyword: &str,
         expected: Option<&TypedType>,
     ) -> Result<TypedType, TypeError> {
         for scope in self.var_env.iter().rev() {
             if scope.contains_key("$while_loop") {
+                // The loop continues with the moves it has here: after the
+                // loop for `break`, at the next pass for `continue`. The path
+                // itself ends.
+                if let Some(depth) = self.loop_moves.last().map(|moves| moves.depth) {
+                    let state = self.move_state(depth);
+                    if let Some(moves) = self.loop_moves.last_mut() {
+                        if keyword == "break" {
+                            moves.breaks.push(state);
+                        } else {
+                            moves.continues.push(state);
+                        }
+                    }
+                }
+                self.set_path_ended(true);
                 return Ok(expected.cloned().unwrap_or(TypedType::Unit));
             }
             if scope.contains_key("$lambda_boundary") {
@@ -12642,6 +12917,7 @@ impl TypeChecker {
             return Err(typed_type_mismatch(&expected_return, &actual_return));
         }
 
+        self.set_path_ended(true);
         Ok(expected.cloned().unwrap_or(TypedType::Unit))
     }
 
@@ -12750,6 +13026,26 @@ impl TypeChecker {
             return Err(typed_type_mismatch(&target_type, &actual));
         }
 
+        // The labelled block continues with the moves it has here. The path
+        // that returns ends.
+        if let Some(depth) = self
+            .label_moves
+            .iter()
+            .rev()
+            .find(|moves| moves.label == label)
+            .map(|moves| moves.depth)
+        {
+            let state = self.move_state(depth);
+            if let Some(moves) = self
+                .label_moves
+                .iter_mut()
+                .rev()
+                .find(|moves| moves.label == label)
+            {
+                moves.exits.push(state);
+            }
+        }
+        self.set_path_ended(true);
         Ok(expected.cloned().unwrap_or(TypedType::Unit))
     }
 
@@ -12807,12 +13103,84 @@ impl TypeChecker {
 
     fn check_while_expr(&mut self, while_expr: &WhileExpr) -> Result<TypedType, TypeError> {
         let repeated_region_base = self.var_env.clone();
+        let depth = self.var_env.len();
+        let entry = self.move_state(depth);
+        let outer_ended = self.is_path_ended();
+
+        // A pass starts with the moves from before the loop joined with the
+        // moves at the end of the body and at every `continue` of the pass
+        // before it. The first pass starts with the moves from before the
+        // loop; when a pass leaves more moves than it started with, the pass
+        // is checked again from the joined state, which is the state at the
+        // start of every later pass. A read that fails in that second check
+        // happens on the next pass.
+        let mut start = entry.clone();
+        let (exit, breaks) = loop {
+            let carried = start.difference(&entry).cloned().collect::<MoveSet>();
+            self.loop_carried_moves.push(carried);
+            self.loop_moves.push(LoopMoves {
+                depth,
+                breaks: Vec::new(),
+                continues: Vec::new(),
+            });
+            let pass = self.check_while_pass(while_expr, depth);
+            let moves = self.loop_moves.pop();
+            self.loop_carried_moves.pop();
+            let (exit, end) = pass?;
+            let moves = moves.ok_or_else(|| {
+                TypeError::UnsupportedFeature(
+                    "internal type checker loop state missing after checking a loop".to_string(),
+                )
+            })?;
+
+            let mut next = start.clone();
+            if let Some(end) = end {
+                next.extend(end);
+            }
+            for state in &moves.continues {
+                next.extend(state.iter().cloned());
+            }
+            if next == start {
+                break (exit, moves.breaks);
+            }
+            start = next;
+            self.var_env = repeated_region_base.clone();
+            self.set_move_state(depth, &start);
+            self.set_path_ended(outer_ended);
+        };
+
+        // After the loop the moves are those after the condition that ended
+        // it, joined with those at every `break`.
+        let mut after = exit;
+        for state in breaks {
+            after.extend(state);
+        }
+        self.set_move_state(depth, &after);
+        self.set_path_ended(outer_ended);
+
+        self.reject_repeated_resource_consumption(&repeated_region_base, "while loop")?;
+
+        // While loops always return Unit
+        Ok(TypedType::Unit)
+    }
+
+    /// One pass of a `while` loop: its condition, then its body. Returns the
+    /// moves after the condition (the state if the loop ends here) and the
+    /// moves at the end of the body, or `None` when the body ends in `return`,
+    /// `break` or `continue`.
+    fn check_while_pass(
+        &mut self,
+        while_expr: &WhileExpr,
+        depth: usize,
+    ) -> Result<(MoveSet, Option<MoveSet>), TypeError> {
+        self.set_path_ended(false);
 
         // Check condition is boolean
         let cond_type = self.check_expr(&while_expr.condition)?;
         if cond_type != TypedType::Boolean {
             return Err(expected_type_mismatch("Boolean", &cond_type));
         }
+        let exit = self.move_state(depth);
 
         // Check body in new scope with loop marker for `break`/`continue`
         self.push_scope();
@@ -12824,11 +13192,8 @@ impl TypeChecker {
         if let Some(tail) = while_expr.body.expr.as_deref() {
             self.reject_discarded_array_update(tail)?;
         }
-
-        self.reject_repeated_resource_consumption(&repeated_region_base, "while loop")?;
-
-        // While loops always return Unit
-        Ok(TypedType::Unit)
+        let end = (!self.is_path_ended()).then(|| self.move_state(depth));
+        Ok((exit, end))
     }
 
     /// A name written once inside a loop is read on every pass, which is
@@ -12955,6 +13320,16 @@ impl TypeChecker {
             .flatten();
         let match_label_key = Self::label_sentinel_key("match");
         let mut label_result_types = Vec::new();
+        // A `return@match` leaves an arm to just after the match, with the
+        // moves it has there.
+        let match_label_marked = match_label_type.is_some();
+        if match_label_marked {
+            self.label_moves.push(LabelMoves {
+                label: "match".to_string(),
+                depth: self.var_env.len(),
+                exits: Vec::new(),
+            });
+        }
 
         for (arm_index, arm) in match_expr.arms.iter().enumerate() {
             // Check pattern compatibility with scrutinee
@@ -13011,6 +13386,15 @@ impl TypeChecker {
             branch_envs.push(arm_env);
             branch_types.push(arm_type);
         }
+
+        let match_exits = if match_label_marked {
+            self.label_moves
+                .pop()
+                .map(|moves| moves.exits)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         // Check exhaustiveness with detailed error reporting
         if !self.is_pattern_exhaustive(&match_expr.arms, &scrutinee_type) {
@@ -13074,6 +13458,7 @@ impl TypeChecker {
         }
 
         self.merge_branch_var_usage(branch_base, &branch_envs)?;
+        self.merge_branch_moves(&branch_envs, &match_exits);
         self.apply_substitution_to_var_env(&branch_substitution)?;
         Ok(result_type)
     }
@@ -14246,17 +14631,19 @@ fun main: () -> Int32 = {{
         // Deferred use-site re-checks happen on stored clones. With ids
         // stripped from the clones, branch specialization must not record
         // instantiation-specific facts under the source lambda body's node ids.
+        // The name is read on each path and not after the branch: a read moves
+        // a deferred callable, so a later use is no longer possible.
         let source = r#"
 fun main: () -> Int32 = {
-    mut val emit = |x| [];
+    val emit = |x| [];
     val r = true then {
         val a: Int32 -> List<Int32> = emit;
         val xs: List<Int32> = 1 |> a;
         0
     } else {
+        val c: Int32 -> List<Int32> = emit;
         0
     };
-    val b: Int32 -> List<Int32> = emit;
     42
 }
 "#;
@@ -14264,7 +14651,7 @@ fun main: () -> Int32 = {
         let mut checker = TypeChecker::new();
         checker
             .check_program(&program)
-            .expect("later uses at the merged concrete specialization are accepted");
+            .expect("each branch may use the deferred lambda at the same concrete specialization");
 
         let TopDecl::Function(func) = &program.declarations[0] else {
             panic!("first declaration should be main");

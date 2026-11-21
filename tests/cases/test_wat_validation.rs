@@ -1183,25 +1183,27 @@ fun main: () -> () = {
 fn std_list_access_functions_generate_valid_wat() {
     let source = r#"
 fun main: () -> Int32 = {
-    mut val numbers = [1, 2, 3];
-    val empty = numbers |> list_is_empty;
-    val first = numbers |> list_head;
-    val rest = numbers |> list_tail;
-    val reversed = numbers |> list_reverse;
-    val first_value = first match {
-        Some(value) => { value }
-        None => { 0 }
-    };
-    val rest_count = rest match {
-        Some(items) => { items |> list_count }
-        None => { 0 }
-    };
-    val reversed_first = (reversed, 0) list_get;
+    val numbers = [1, 2, 3];
+    numbers { |numbers|
+        val empty = numbers |> list_is_empty;
+        val first = numbers |> list_head;
+        val rest = numbers |> list_tail;
+        val reversed = numbers |> list_reverse;
+        val first_value = first match {
+            Some(value) => { value }
+            None => { 0 }
+        };
+        val rest_count = rest match {
+            Some(items) => { items |> list_count }
+            None => { 0 }
+        };
+        val reversed_first = (reversed, 0) list_get;
 
-    empty then {
-        0
-    } else {
-        first_value + rest_count + reversed_first
+        empty then {
+            0
+        } else {
+            first_value + rest_count + reversed_first
+        }
     }
 }
 "#;
@@ -1227,24 +1229,26 @@ fun main: () -> Float64 = {
 fn float_std_list_access_functions_use_f64_helpers() {
     let source = r#"
 fun main: () -> Float64 = {
-    mut val readings = [1.5, 2.5, 3.5];
-    val maybe_head = readings |> list_head;
-    val maybe_tail = readings |> list_tail;
-    val reversed = readings |> list_reverse;
-    val head_value = maybe_head match {
-        Some(value) => { value }
-        None => { 0.0 }
-    };
-    val tail_count = maybe_tail match {
-        Some(rest) => { rest |> list_count }
-        None => { 0 }
-    };
-    val first_reversed = (reversed, 0) list_get;
+    val readings = [1.5, 2.5, 3.5];
+    readings { |readings|
+        val maybe_head = readings |> list_head;
+        val maybe_tail = readings |> list_tail;
+        val reversed = readings |> list_reverse;
+        val head_value = maybe_head match {
+            Some(value) => { value }
+            None => { 0.0 }
+        };
+        val tail_count = maybe_tail match {
+            Some(rest) => { rest |> list_count }
+            None => { 0 }
+        };
+        val first_reversed = (reversed, 0) list_get;
 
-    tail_count > 0 then {
-        head_value + first_reversed
-    } else {
-        head_value
+        tail_count > 0 then {
+            head_value + first_reversed
+        } else {
+            head_value
+        }
     }
 }
 "#;
@@ -2147,7 +2151,7 @@ fn mutable_float_list_length_and_get_generate_valid_wat() {
     let source = r#"
 fun main: () -> Float64 = {
     mut val readings: List<Float64> = [1.0, 2.0, 3.5];
-    val count = readings |> list_length;
+    val count = readings.length;
     val second = (readings, 1) list_get;
     val has_samples = count > 0;
     has_samples then {

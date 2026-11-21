@@ -131,9 +131,11 @@ fn chains_and_mixed_operators_stop_once_decided() {
     // `xs[i]` with i = 5 traps if it is evaluated.
     let source = r#"
 export fun and_chain_stops_at_first: () -> Int32 = {
-    mut val xs = [1, 2, 3]
-    val i = 5
-    ((i < 3) && (xs[i] > 0) && (xs[i] > 1)) then { 1 } else { 2 }
+    val xs = [1, 2, 3]
+    xs { |xs|
+        val i = 5
+        ((i < 3) && (xs[i] > 0) && (xs[i] > 1)) then { 1 } else { 2 }
+    }
 }
 export fun and_chain_stops_at_second: () -> Int32 = {
     mut val xs = [1, 2, 3]
@@ -146,9 +148,11 @@ export fun and_chain_all_true: () -> Int32 = {
     ((i > 0) && (i < 3) && (xs[i] > 1)) then { 1 } else { 2 }
 }
 export fun or_chain_stops_at_first: () -> Int32 = {
-    mut val xs = [1, 2, 3]
-    val i = 5
-    ((i > 3) || (xs[i] > 0) || (xs[i] > 1)) then { 1 } else { 2 }
+    val xs = [1, 2, 3]
+    xs { |xs|
+        val i = 5
+        ((i > 3) || (xs[i] > 0) || (xs[i] > 1)) then { 1 } else { 2 }
+    }
 }
 export fun or_chain_stops_at_second: () -> Int32 = {
     mut val xs = [1, 2, 3]
@@ -197,7 +201,7 @@ export fun or_and_left_true: () -> Int32 = {
 fn while_condition_sentinel_stops_at_bounds() {
     let source = r#"
 fun find_index: (xs: List<Int32>, target: Int32) -> Int32 = {
-    mut val items = xs
+    val items = xs
     mut val i = 0
     val len = 3
     (i < len) && (items[i] != target) while {

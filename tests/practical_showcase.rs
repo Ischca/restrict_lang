@@ -253,13 +253,15 @@ export fun run_scoped_std_combinators: () -> Int32 = {
     val err_step: Result<Int32, Int32> = res_err result_map_err { |e| e + 1 };
     val mapped_err = err_step result_unwrap_or_else { |e| e * 10 };
 
-    mut val xs = [3, 8, 15, 22];
-    val any_big = xs list_any { it > 10 };
-    val all_pos = xs list_all { it > 0 };
-    val first_big = xs list_find { it > 10 } option_unwrap_or_else { || 0 };
+    val xs = [3, 8, 15, 22];
+    xs { |xs|
+        val any_big = xs list_any { it > 10 };
+        val all_pos = xs list_all { it > 0 };
+        val first_big = xs list_find { it > 10 } option_unwrap_or_else { || 0 };
 
-    val flags = (any_big && all_pos) then { 1 } else { 0 };
-    opt_val + mapped_res + mapped_err + first_big + flags
+        val flags = (any_big && all_pos) then { 1 } else { 0 };
+        opt_val + mapped_res + mapped_err + first_big + flags
+    }
 }
 "#;
 

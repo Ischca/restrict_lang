@@ -729,7 +729,35 @@ fun main: (flag: Boolean) -> () = {
 }
 
 #[test]
-fn branch_merge_fixes_mutable_lambda_to_concrete_specialization() {
+fn branch_merge_fixes_deferred_lambda_to_concrete_specialization() {
+    // A read moves the name, so the two paths of a branch are where one
+    // deferred lambda is asked for two specializations.
+    let input = r#"
+fun main: (flag: Boolean) -> Boolean = {
+    val id = |value| value;
+    flag then {
+        val as_int: Int32 -> Int32 = id;
+        ()
+    } else {
+        val as_bool: Boolean -> Boolean = id;
+        ()
+    };
+    true
+}
+"#;
+
+    let err = type_check(input)
+        .expect_err("branch specialization must fix a deferred lambda's concrete type");
+    assert!(
+        err.contains("Cannot infer type for binding 'id'"),
+        "the two paths ask for different specializations, so the lambda has no single concrete type, got: {err}"
+    );
+}
+
+#[test]
+fn a_mutable_deferred_lambda_read_after_a_branch_that_read_it_is_a_moved_read() {
+    // Before decision 14 a `mut val` could be read again after the branch and
+    // the later specialization was checked against the merged one.
     let input = r#"
 fun main: (flag: Boolean) -> Boolean = {
     mut val id = |value| value;
@@ -744,11 +772,10 @@ fun main: (flag: Boolean) -> Boolean = {
 }
 "#;
 
-    let err = type_check(input)
-        .expect_err("branch specialization must fix a mutable deferred lambda's concrete type");
+    let err = type_check(input).expect_err("the branch read moved the lambda");
     assert!(
-        err.contains("Type mismatch"),
-        "the incompatible post-merge specialization should be rejected, got: {err}"
+        err.contains("Binding id is a `mut val`") && err.contains("moves the value"),
+        "the later read is a moved read, got: {err}"
     );
 }
 
@@ -920,6 +947,29 @@ fun plain: (value: Int32) -> Int32 = {
     value
 }
 
+fun main: () -> Int32 = {
+    mut val id = identity;
+    val picked = (id, plain) choose_first;
+    41 |> picked
+}
+"#;
+
+    type_check(input).expect("generic-sink inference fixes a mutable alias's concrete type");
+}
+
+#[test]
+fn a_mutable_alias_read_by_a_generic_sink_cannot_be_specialized_again() {
+    // Before decision 14 the second read below was checked against the type
+    // that the sink fixed, and rejected as a type mismatch.
+    let input = r#"
+fun choose_first: <T>(value: T, fallback: T) -> T = {
+    value
+}
+
+fun plain: (value: Int32) -> Int32 = {
+    value
+}
+
 fun main: () -> Boolean = {
     mut val id = identity;
     val picked = (id, plain) choose_first;
@@ -928,11 +978,10 @@ fun main: () -> Boolean = {
 }
 "#;
 
-    let err = type_check(input)
-        .expect_err("generic-sink inference must fix a mutable alias's concrete type");
+    let err = type_check(input).expect_err("the sink read moved the alias");
     assert!(
-        err.contains("Type mismatch"),
-        "the incompatible later specialization should be rejected, got: {err}"
+        err.contains("Binding id is a `mut val`") && err.contains("moves the value"),
+        "the second read is a moved read, got: {err}"
     );
 }
 
@@ -1027,9 +1076,8 @@ fun main: (flag: Boolean) -> List<Int32> = {
 fn independent_deferred_lambda_groups_do_not_cross_resolve() {
     let input = r#"
 fun main: () -> List<String> = {
-    mut val a = |x| [];
-    mut val b = |x| () Option::None;
-    val same = a == b;
+    val a = |x| [];
+    val b = |x| () Option::None;
     val maker: Int32 -> List<String> = a;
     1 |> b
 }
@@ -1039,7 +1087,7 @@ fun main: () -> List<String> = {
         .expect_err("resolving one deferred lambda must not resolve an independent lambda");
     assert!(
         !err.contains("affine type violation"),
-        "independent mutable lambdas should not share affine state, got: {err}"
+        "independent lambdas should not share affine state, got: {err}"
     );
     assert!(
         err.contains("Type mismatch")
@@ -1083,9 +1131,9 @@ fun main: () -> Int32 = {
     mut val base = identity;
     mut val keep = base;
     val read = |keep: Int32| {
-        val picked = (base, plain) choose_first;
         keep
     };
+    val picked = (keep, plain) choose_first;
     1 |> read
 }
 "#;
@@ -1230,8 +1278,8 @@ fun replacement: (value: Int32) -> Int32 = {
 
 fun main: (flag: Boolean) -> Int32 = {
     mut val source = identity;
-    val typed: Int32 -> Int32 = source;
     mut val alias = source;
+    val typed: Int32 -> Int32 = alias;
     flag then {
         alias = replacement;
         ()

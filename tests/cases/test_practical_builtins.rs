@@ -314,12 +314,14 @@ export fun test_lengths: () -> Int32 = {
 }
 
 export fun test_byte_at: () -> Int32 = {
-    mut val s = "ABあ";
-    val b0 = ((s, 0) string_byte_at, -1) option_unwrap_or;
-    val b2 = ((s, 2) string_byte_at, -1) option_unwrap_or;
-    val neg = ((s, -1) string_byte_at, -2) option_unwrap_or;
-    val oob = ((s, 5) string_byte_at, -3) option_unwrap_or;
-    b0 + b2 + neg + oob
+    val s = "ABあ";
+    s { |s|
+        val b0 = ((s, 0) string_byte_at, -1) option_unwrap_or;
+        val b2 = ((s, 2) string_byte_at, -1) option_unwrap_or;
+        val neg = ((s, -1) string_byte_at, -2) option_unwrap_or;
+        val oob = ((s, 5) string_byte_at, -3) option_unwrap_or;
+        b0 + b2 + neg + oob
+    }
 }
 
 export fun test_slice_valid_jp: () -> Boolean = {
@@ -335,41 +337,45 @@ export fun test_slice_tail_jp: () -> Boolean = {
 }
 
 export fun test_slice_invalid_boundaries: () -> Int32 = {
-    mut val s = "あいう";
-    val mid_start = (s, 1, 3) string_slice |> option_is_none;
-    val mid_end = (s, 0, 2) string_slice |> option_is_none;
-    val neg = (s, -1, 3) string_slice |> option_is_none;
-    val inverted = (s, 6, 3) string_slice |> option_is_none;
-    val past_end = (s, 0, 10) string_slice |> option_is_none;
-    val empty_end = ((s, 9, 9) string_slice, "err") option_unwrap_or;
-    (mid_start then { 1 } else { 0 })
-        + (mid_end then { 2 } else { 0 })
-        + (neg then { 4 } else { 0 })
-        + (inverted then { 8 } else { 0 })
-        + (past_end then { 16 } else { 0 })
-        + (empty_end == "" then { 32 } else { 0 })
+    val s = "あいう";
+    s { |s|
+        val mid_start = (s, 1, 3) string_slice |> option_is_none;
+        val mid_end = (s, 0, 2) string_slice |> option_is_none;
+        val neg = (s, -1, 3) string_slice |> option_is_none;
+        val inverted = (s, 6, 3) string_slice |> option_is_none;
+        val past_end = (s, 0, 10) string_slice |> option_is_none;
+        val empty_end = ((s, 9, 9) string_slice, "err") option_unwrap_or;
+        (mid_start then { 1 } else { 0 })
+            + (mid_end then { 2 } else { 0 })
+            + (neg then { 4 } else { 0 })
+            + (inverted then { 8 } else { 0 })
+            + (past_end then { 16 } else { 0 })
+            + (empty_end == "" then { 32 } else { 0 })
+    }
 }
 
 export fun test_search_and_predicates: () -> Int32 = {
-    mut val text = "東京-大阪-京都";
-    val idx1 = ((text, "大阪") string_index_of, -1) option_unwrap_or;
-    val idx_empty = ((text, "") string_index_of, -1) option_unwrap_or;
-    val idx_missing = ((text, "札幌") string_index_of, -9) option_unwrap_or;
-    val has = (text, "大阪") string_contains;
-    val not_has = (text, "福岡") string_contains;
-    val sw = (text, "東京") string_starts_with;
-    val ew = (text, "京都") string_ends_with;
-    val bad_sw = ("a", "ab") string_starts_with;
-    val bad_ew = ("a", "ab") string_ends_with;
-    idx1 * 100
-        + idx_empty * 10
-        + (idx_missing == -9 then { 1 } else { 0 })
-        + (has then { 2 } else { 0 })
-        + (not_has then { 0 } else { 4 })
-        + (sw then { 8 } else { 0 })
-        + (ew then { 16 } else { 0 })
-        + (bad_sw then { 0 } else { 32 })
-        + (bad_ew then { 0 } else { 64 })
+    val text = "東京-大阪-京都";
+    text { |text|
+        val idx1 = ((text, "大阪") string_index_of, -1) option_unwrap_or;
+        val idx_empty = ((text, "") string_index_of, -1) option_unwrap_or;
+        val idx_missing = ((text, "札幌") string_index_of, -9) option_unwrap_or;
+        val has = (text, "大阪") string_contains;
+        val not_has = (text, "福岡") string_contains;
+        val sw = (text, "東京") string_starts_with;
+        val ew = (text, "京都") string_ends_with;
+        val bad_sw = ("a", "ab") string_starts_with;
+        val bad_ew = ("a", "ab") string_ends_with;
+        idx1 * 100
+            + idx_empty * 10
+            + (idx_missing == -9 then { 1 } else { 0 })
+            + (has then { 2 } else { 0 })
+            + (not_has then { 0 } else { 4 })
+            + (sw then { 8 } else { 0 })
+            + (ew then { 16 } else { 0 })
+            + (bad_sw then { 0 } else { 32 })
+            + (bad_ew then { 0 } else { 64 })
+    }
 }
 "#;
 

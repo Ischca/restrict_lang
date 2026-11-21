@@ -735,16 +735,18 @@ export fun run: (n: Int32) -> Int32 = {
         names = (names, "n" + (i |> display)) list_append
         i = i + 1
         (i == 30) then {
-            midway = names |> list_length
+            midway = names.length
         }
     }
     mut val j = 0
     mut val intact = 0
-    (j <= n) while {
-        val item = (names, j) list_get
-        val wanted = (j == 0) then { "seed" } else { "n" + ((j - 1) |> display) }
-        (item == wanted) then { intact = intact + 1 }
-        j = j + 1
+    names { |names|
+        (j <= n) while {
+            val item = (names, j) list_get
+            val wanted = (j == 0) then { "seed" } else { "n" + ((j - 1) |> display) }
+            (item == wanted) then { intact = intact + 1 }
+            j = j + 1
+        }
     }
     intact * 1000 + midway
 }
@@ -764,10 +766,10 @@ export fun run: (n: Int32) -> Int32 = {
     mut val i = 0
     (i < n) while {
         latest = "v" + (i |> display)
-        window = ((window |> list_length) < 8) then { (window, i) list_append } else { [i] }
+        window = (window.length < 8) then { (window, i) list_append } else { [i] }
         i = i + 1
     }
-    ((latest == "v4999") then { 10 } else { 0 }) + (window |> list_length)
+    ((latest == "v4999") then { 10 } else { 0 }) + window.length
 }
 "#,
         5000,
@@ -834,8 +836,8 @@ fun gather_until: (n: Int32, stop: Int32) -> List<String> = {
 }
 
 fun score: (items: List<String>, length: Int32, last: String) -> Int32 = {
-    mut val kept = items
-    val count = kept |> list_length
+    val kept = items
+    val count = kept.length
     val tail = (kept, count - 1) list_get
     ((count == length) && (tail == last)) then { count } else { 0 }
 }
@@ -871,11 +873,13 @@ export fun run: (n: Int32) -> Int32 = {
     }
     mut val k = 0
     mut val intact = 0
-    (k <= n) while {
-        val item = (outer, k) list_get
-        val wanted = (k == 0) then { "o" } else { "r11" }
-        (item == wanted) then { intact = intact + 1 }
-        k = k + 1
+    outer { |outer|
+        (k <= n) while {
+            val item = (outer, k) list_get
+            val wanted = (k == 0) then { "o" } else { "r11" }
+            (item == wanted) then { intact = intact + 1 }
+            k = k + 1
+        }
     }
     intact
 }
@@ -951,11 +955,12 @@ export fun run: (n: Int32) -> Int32 = {
         arr = (arr, i % 2, "s" + (i |> display)) array_set
         acc = (acc, "a" + (i |> display)) list_append
     }
+    val size = acc.length
     val tail = (acc, n) list_get
     arr { |cells|
         val zero = (cells, 0) array_get
         val one = (cells, 1) array_get
-        ((zero == "s200") && (one == "s199") && (tail == "a200")) then { acc |> list_length } else { 0 }
+        ((zero == "s200") && (one == "s199") && (tail == "a200")) then { size } else { 0 }
     }
 }
 "#,

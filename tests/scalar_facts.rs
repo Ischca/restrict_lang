@@ -548,7 +548,7 @@ fn a_fact_read_does_not_make_a_loop_allocate() {
     let with_fact = wat_of(
         r#"
 export fun run: () -> Int32 = {
-    mut val xs = [1, 2, 3]
+    val xs = [1, 2, 3]
     mut val i = 0
     (i < xs.length) while { i = i + 1 }
     i
@@ -558,7 +558,7 @@ export fun run: () -> Int32 = {
     let with_call = wat_of(
         r#"
 export fun run: () -> Int32 = {
-    mut val xs = [1, 2, 3]
+    val xs = [1, 2, 3]
     mut val i = 0
     (i < (xs |> list_length)) while { i = i + 1 }
     i
@@ -1014,18 +1014,20 @@ export fun run: () -> String = {
 fn a_fact_takes_part_in_expressions_like_any_int32() {
     let source = r#"
 export fun run: () -> Int32 = {
-    mut val xs = [10, 20, 30]
-    val a = "abc" + "de"
-    val b = "xy"
-    val last = xs[xs.length - 1]
-    val mid = (xs.length > 2) then { 100 } else { 0 }
-    mut val i = 0
-    mut val acc = 0
-    (i < xs.length) while {
-        acc = acc + xs[i]
-        i = i + 1
+    val xs = [10, 20, 30]
+    xs { |xs|
+        val a = "abc" + "de"
+        val b = "xy"
+        val last = xs[xs.length - 1]
+        val mid = (xs.length > 2) then { 100 } else { 0 }
+        mut val i = 0
+        mut val acc = 0
+        (i < xs.length) while {
+            acc = acc + xs[i]
+            i = i + 1
+        }
+        last + mid + acc + a.length + b.length
     }
-    last + mid + acc + a.length + b.length
 }
 "#;
     assert_eq!(run_p(source), 30 + 100 + 60 + 5 + 2);

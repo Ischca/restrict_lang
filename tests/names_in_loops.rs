@@ -906,10 +906,10 @@ export fun run: () -> Int32 = {
     (i < 300) while {
         val first = base { |b| b[1] }
         acc = (acc, first) list_append
-        read = read + (acc |> list_length)
+        read = read + acc.length
         i = i + 1
     }
-    (read * 1000) + (acc |> list_length)
+    (read * 1000) + acc.length
 }
 "#,
         16384,
@@ -1128,7 +1128,10 @@ export fun run: () -> Int32 = {
         val garbage = ("garbage-" + "payload-") + ("padding-" + "text")
         val stored = arr { |a| (((a, 0) array_get) + "-") + "x" }
         cur = (cur, 1, stored) array_set
-        total = total + 3 + (((cur, 1) array_get) |> string_length) + ((garbage |> string_length) - 28)
+        cur = cur { |c|
+            total = total + 3 + (((c, 1) array_get) |> string_length) + ((garbage |> string_length) - 28)
+            c
+        }
         i = i + 1
     }
     total + (((cur, 0) array_get) |> string_length)
@@ -1154,7 +1157,10 @@ export fun run: () -> Int32 = {
         val src2 = (40) words
         val lens = src2 map { |w| (w + ((arr, 1) array_get)) |> string_length }
         cur = (cur, 0, ("n" + "ew") + "!") array_set
-        total = total + ((lens, 0) fold { |acc, n| acc + n }) + (((cur, 0) array_get) |> string_length)
+        cur = cur { |c|
+            total = total + ((lens, 0) fold { |acc, n| acc + n }) + (((c, 0) array_get) |> string_length)
+            c
+        }
         round = round + 1
     }
     total

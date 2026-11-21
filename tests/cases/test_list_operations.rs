@@ -63,12 +63,14 @@ fn test_list_operations_combined() {
     let source = r#"
         fun main: () = {
             with Arena {
-                mut val nums = [5, 10, 15, 20];
-                val len = nums |> list_length;
-                val first = (nums, 0) list_get;
-                val last_idx = len - 1;
-                mut val last = (nums, last_idx) list_get;
-                first + last
+                val nums = [5, 10, 15, 20];
+                nums {
+                    val len = it |> list_length;
+                    val first = (it, 0) list_get;
+                    val last_idx = len - 1;
+                    mut val last = (it, last_idx) list_get;
+                    first + last
+                }
             }
         }
     "#;

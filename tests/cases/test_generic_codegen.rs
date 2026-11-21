@@ -961,8 +961,7 @@ fun main: (flag: Boolean) -> Int32 = {
 fn then_callable_mixes_lambda_and_resolved_local_callable() {
     let source = r#"
 fun main: (flag: Boolean) -> Int32 = {
-    mut val source = |value| value;
-    val typed: Int32 -> Int32 = source;
+    val source: Int32 -> Int32 = |value| value;
     val choose = flag then {
         |value| value + 1
     } else {

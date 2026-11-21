@@ -96,6 +96,12 @@ fn type_error_label(error: &TypeError) -> &'static str {
         TypeError::UndefinedRecord(_) => "unknown record type",
         TypeError::UnknownField { .. } => "unknown field",
         TypeError::ImmutableReassignment(_) => "cannot reassign immutable binding",
+        TypeError::MovedMutVal {
+            next_pass: false, ..
+        } => "this read follows a read that moved the value",
+        TypeError::MovedMutVal {
+            next_pass: true, ..
+        } => "this read happens again on the next pass",
         TypeError::UnknownType(_) => "unknown type",
         TypeError::UndefinedMethod { .. } => "undefined method",
         TypeError::TypeMismatch { .. } => "type mismatch in this expression",

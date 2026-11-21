@@ -32,13 +32,15 @@ fun test_math: () -> Int32 = {
 fn std_list_functions_use_affine_aware_bindings() {
     let input = r#"
 fun test_list: () -> Int32 = {
-    mut val numbers = [1, 2, 3, 4, 5];
-    val empty = numbers |> list_is_empty;
-    val head = numbers |> list_head;
-    val tail = numbers |> list_tail;
-    val reversed = numbers |> list_reverse;
-    val count = numbers |> list_count;
-    count
+    val numbers = [1, 2, 3, 4, 5];
+    numbers { |numbers|
+        val empty = numbers |> list_is_empty;
+        val head = numbers |> list_head;
+        val tail = numbers |> list_tail;
+        val reversed = numbers |> list_reverse;
+        val count = numbers |> list_count;
+        count
+    }
 }
 "#;
 
@@ -95,14 +97,18 @@ fun test_prelude: () -> Boolean = {
 fn generic_list_functions_infer_element_types() {
     let input = r#"
 fun test_generic_lists: () -> Int32 = {
-    mut val strings = ["hello", "world"];
-    val string_count = strings |> list_count;
-    val string_head = strings |> list_head;
+    val strings = ["hello", "world"];
+    strings { |strings|
+        val string_count = strings |> list_count;
+        val string_head = strings |> list_head;
 
-    mut val numbers = [1, 2, 3];
-    val number_count = numbers |> list_count;
-    val number_head = numbers |> list_head;
-    string_count + number_count
+        val numbers = [1, 2, 3];
+        numbers { |numbers|
+            val number_count = numbers |> list_count;
+            val number_head = numbers |> list_head;
+            string_count + number_count
+        }
+    }
 }
 "#;
 
@@ -166,22 +172,24 @@ fun comprehensive_test: () -> Boolean = {
     val abs_result = -42 |> abs;
     val max_result = (abs_result, 50) max;
 
-    mut val my_list = [1, 2, 3, 4, 5];
-    val list_size = my_list |> list_count;
-    val maybe_first = my_list |> list_head;
-    val rest_elements = my_list |> list_tail;
+    val my_list = [1, 2, 3, 4, 5];
+    my_list { |my_list|
+        val list_size = my_list |> list_count;
+        val maybe_first = my_list |> list_head;
+        val rest_elements = my_list |> list_tail;
 
-    val first_or_zero = (maybe_first, 0) option_unwrap_or;
-    val has_value = maybe_first |> option_is_some;
+        val first_or_zero = (maybe_first, 0) option_unwrap_or;
+        val has_value = maybe_first |> option_is_some;
 
-    val above_threshold = max_result > 40;
-    val condition = (has_value, above_threshold) and;
-    val result = (condition, false) or;
+        val above_threshold = max_result > 40;
+        val condition = (has_value, above_threshold) and;
+        val result = (condition, false) or;
 
-    first_or_zero |> print_int;
-    list_size |> print_int;
-    (result, "Test should pass") assert;
-    result
+        first_or_zero |> print_int;
+        list_size |> print_int;
+        (result, "Test should pass") assert;
+        result
+    }
 }
 "#;
 

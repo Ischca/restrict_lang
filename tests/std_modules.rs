@@ -368,28 +368,30 @@ fn std_list_module_executes_in_wasm() {
 import std.list.*
 
 export fun main: () -> Int32 = {
-    mut val rng = (1, 6) list_range;
-    val sum_all = rng |> list_sum;
-    val prod_first3 = (rng, 3) list_take |> list_product;
-    val dropped_sum = (rng, 3) list_drop |> list_sum;
+    val rng = (1, 6) list_range;
+    rng { |rng|
+        val sum_all = rng |> list_sum;
+        val prod_first3 = (rng, 3) list_take |> list_product;
+        val dropped_sum = (rng, 3) list_drop |> list_sum;
 
-    val has_four = ([1, 2, 3, 4], |x| x == 4) list_any;
-    val all_pos = ([1, 2, 3, 4], |x| x > 0) list_all;
-    val found = ([3, 8, 12], |x| x > 5) list_find;
-    val found_val = (found, 0) option_unwrap_or;
-    val not_found = ([1, 2, 3], |x| x > 10) list_find;
-    val not_found_val = (not_found, 7) option_unwrap_or;
+        val has_four = ([1, 2, 3, 4], |x| x == 4) list_any;
+        val all_pos = ([1, 2, 3, 4], |x| x > 0) list_all;
+        val found = ([3, 8, 12], |x| x > 5) list_find;
+        val found_val = (found, 0) option_unwrap_or;
+        val not_found = ([1, 2, 3], |x| x > 10) list_find;
+        val not_found_val = (not_found, 7) option_unwrap_or;
 
-    val add_pair: (Int32, Int32) -> Int32 = |a, b| a + b;
-    val zipped: List<Int32> = ([1, 2, 3], [10, 20], add_pair) list_zip_with;
-    val zipped_sum = zipped |> list_sum;
+        val add_pair: (Int32, Int32) -> Int32 = |a, b| a + b;
+        val zipped: List<Int32> = ([1, 2, 3], [10, 20], add_pair) list_zip_with;
+        val zipped_sum = zipped |> list_sum;
 
-    val enumerated = ([100, 200], 5) list_enumerate_from;
-    val second_entry = (enumerated, 1) list_get;
-    val enum_score = second_entry.index + second_entry.value;
+        val enumerated = ([100, 200], 5) list_enumerate_from;
+        val second_entry = (enumerated, 1) list_get;
+        val enum_score = second_entry.index + second_entry.value;
 
-    val flags = (has_four && all_pos) then { 1 } else { 0 };
-    sum_all + prod_first3 + dropped_sum + found_val + not_found_val + zipped_sum + enum_score + flags
+        val flags = (has_four && all_pos) then { 1 } else { 0 };
+        sum_all + prod_first3 + dropped_sum + found_val + not_found_val + zipped_sum + enum_score + flags
+    }
 }
 "#,
     );
@@ -408,14 +410,18 @@ export fun main: () -> Int32 = {
     val empty_ok = "" |> string_is_empty;
     val non_empty_ok = "ok" |> string_non_empty;
     val rep = ("ab", 3) string_repeat;
-    mut val padded = ("x", 4, "0") string_pad_left;
-    mut val joined = (["a", "b", "c"], "-") string_join_simple;
+    val padded = ("x", 4, "0") string_pad_left;
+    padded { |padded|
+        val joined = (["a", "b", "c"], "-") string_join_simple;
+        joined { |joined|
 
-    ("joined", joined) println_kv;
-    ("padded", padded) eprintln_labeled;
+            ("joined", joined) println_kv;
+            ("padded", padded) eprintln_labeled;
 
-    val ok = empty_ok && non_empty_ok && (rep == "ababab") && (padded == "000x") && (joined == "a-b-c");
-    ok then { 42 } else { 0 }
+            val ok = empty_ok && non_empty_ok && (rep == "ababab") && (padded == "000x") && (joined == "a-b-c");
+            ok then { 42 } else { 0 }
+        }
+    }
 }
 "#,
     );
@@ -654,70 +660,72 @@ import std.list.{list_any, list_all, list_find, list_take, list_drop, list_range
 import std.string.{string_repeat, string_join_simple}
 
 export fun main: () -> Int32 = {
-    mut val empty_ints: List<Int32> = [];
-    val empty_any = (empty_ints, |x| x > 0) list_any;
-    val empty_all = (empty_ints, |x| x > 0) list_all;
-    val empty_find = ((empty_ints, |x| x > 0) list_find, 11) option_unwrap_or;
-    val empty_take = ([1, 2], 0) list_take |> list_length;
-    val neg_drop = ([1, 2], -3) list_drop |> list_length;
-    val empty_range = (5, 5) list_range |> list_length;
-    val add_pair: (Int32, Int32) -> Int32 = |a, b| a + b;
-    val empty_zip: List<Int32> = (empty_ints, [1, 2], add_pair) list_zip_with;
-    val empty_zip_len = empty_zip |> list_length;
+    val empty_ints: List<Int32> = [];
+    empty_ints { |empty_ints|
+        val empty_any = (empty_ints, |x| x > 0) list_any;
+        val empty_all = (empty_ints, |x| x > 0) list_all;
+        val empty_find = ((empty_ints, |x| x > 0) list_find, 11) option_unwrap_or;
+        val empty_take = ([1, 2], 0) list_take |> list_length;
+        val neg_drop = ([1, 2], -3) list_drop |> list_length;
+        val empty_range = (5, 5) list_range |> list_length;
+        val add_pair: (Int32, Int32) -> Int32 = |a, b| a + b;
+        val empty_zip: List<Int32> = (empty_ints, [1, 2], add_pair) list_zip_with;
+        val empty_zip_len = empty_zip |> list_length;
 
-    val zero_rep = ("x", 0) string_repeat;
-    val empty_parts: List<String> = [];
-    val empty_join = (empty_parts, ",") string_join_simple;
-    val single_join = (["solo"], ",") string_join_simple;
-    val str_ok = (zero_rep == "") && (empty_join == "") && (single_join == "solo");
+        val zero_rep = ("x", 0) string_repeat;
+        val empty_parts: List<String> = [];
+        val empty_join = (empty_parts, ",") string_join_simple;
+        val single_join = (["solo"], ",") string_join_simple;
+        val str_ok = (zero_rep == "") && (empty_join == "") && (single_join == "solo");
 
-    val none_i: Option<Int32> = () Option::None;
-    val opt_none_and = ((none_i, |x| (x + 1) Option::Some) option_and_then, 13) option_unwrap_or;
-    val opt_some_else = ((17) Option::Some, || 99) option_unwrap_or_else;
-    val opt_some_ok = ((19) Option::Some, 0) option_ok_or;
-    val opt_ok_val = (opt_some_ok, 0) result_unwrap_or;
-    val opt_flat_none: Option<Option<Int32>> = (() Option::None) Option::Some;
-    val flat_val = (opt_flat_none |> option_flatten, 23) option_unwrap_or;
-    val add_pair_opt: (Int32, Int32) -> Int32 = |a, b| a + b;
-    val zip_none: Option<Int32> = ((1) Option::Some, () Option::None, add_pair_opt) option_zip_with;
-    val zip_none_val = (zip_none, 29) option_unwrap_or;
+        val none_i: Option<Int32> = () Option::None;
+        val opt_none_and = ((none_i, |x| (x + 1) Option::Some) option_and_then, 13) option_unwrap_or;
+        val opt_some_else = ((17) Option::Some, || 99) option_unwrap_or_else;
+        val opt_some_ok = ((19) Option::Some, 0) option_ok_or;
+        val opt_ok_val = (opt_some_ok, 0) result_unwrap_or;
+        val opt_flat_none: Option<Option<Int32>> = (() Option::None) Option::Some;
+        val flat_val = (opt_flat_none |> option_flatten, 23) option_unwrap_or;
+        val add_pair_opt: (Int32, Int32) -> Int32 = |a, b| a + b;
+        val zip_none: Option<Int32> = ((1) Option::Some, () Option::None, add_pair_opt) option_zip_with;
+        val zip_none_val = (zip_none, 29) option_unwrap_or;
 
-    val err_res: Result<Int32, Int32> = (31) Result::Err;
-    val err_unwrap = (err_res, 37) result_unwrap_or;
-    val ok_res: Result<Int32, Int32> = (41) Result::Ok;
-    val ok_else = (ok_res, |e| e) result_unwrap_or_else;
-    val err_map_val = ((err_res, |x| x + 1) result_map, 43) result_unwrap_or;
-    val ok_map_err: Result<Int32, Int32> = (ok_res |> result_is_ok) then { (47) Result::Ok } else { (0) Result::Err };
-    val mapped_ok_err = (ok_map_err, |e| e + 1) result_map_err;
-    val ok_map_err_val = (mapped_ok_err, 0) result_unwrap_or;
-    val chain_fn: Int32 -> Result<Int32, Int32> = |x| (x + 1) Result::Ok;
-    val err_chain: Result<Int32, Int32> = (err_res, chain_fn) result_and_then;
-    val err_chain_val = (err_chain |> result_err, 0) option_unwrap_or;
-    val err_ok_none = (err_res |> result_ok, 53) option_unwrap_or;
-    val ok_err_none = (ok_res |> result_err, 59) option_unwrap_or;
+        val err_res: Result<Int32, Int32> = (31) Result::Err;
+        val err_unwrap = (err_res, 37) result_unwrap_or;
+        val ok_res: Result<Int32, Int32> = (41) Result::Ok;
+        val ok_else = (ok_res, |e| e) result_unwrap_or_else;
+        val err_map_val = ((err_res, |x| x + 1) result_map, 43) result_unwrap_or;
+        val ok_map_err: Result<Int32, Int32> = (ok_res |> result_is_ok) then { (47) Result::Ok } else { (0) Result::Err };
+        val mapped_ok_err = (ok_map_err, |e| e + 1) result_map_err;
+        val ok_map_err_val = (mapped_ok_err, 0) result_unwrap_or;
+        val chain_fn: Int32 -> Result<Int32, Int32> = |x| (x + 1) Result::Ok;
+        val err_chain: Result<Int32, Int32> = (err_res, chain_fn) result_and_then;
+        val err_chain_val = (err_chain |> result_err, 0) option_unwrap_or;
+        val err_ok_none = (err_res |> result_ok, 53) option_unwrap_or;
+        val ok_err_none = (ok_res |> result_err, 59) option_unwrap_or;
 
-    val bool_sum = ((empty_any |> not) && empty_all && str_ok && (err_res |> result_is_err)) then { 1 } else { 0 };
-    val bare_import_clamp = (12, 0, 5) clamp;
+        val bool_sum = ((empty_any |> not) && empty_all && str_ok && (err_res |> result_is_err)) then { 1 } else { 0 };
+        val bare_import_clamp = (12, 0, 5) clamp;
 
-    bool_sum
-        + bare_import_clamp
-        + empty_find
-        + empty_take
-        + neg_drop
-        + empty_range
-        + empty_zip_len
-        + opt_none_and
-        + opt_some_else
-        + opt_ok_val
-        + flat_val
-        + zip_none_val
-        + err_unwrap
-        + ok_else
-        + err_map_val
-        + ok_map_err_val
-        + err_chain_val
-        + err_ok_none
-        + ok_err_none
+        bool_sum
+            + bare_import_clamp
+            + empty_find
+            + empty_take
+            + neg_drop
+            + empty_range
+            + empty_zip_len
+            + opt_none_and
+            + opt_some_else
+            + opt_ok_val
+            + flat_val
+            + zip_none_val
+            + err_unwrap
+            + ok_else
+            + err_map_val
+            + ok_map_err_val
+            + err_chain_val
+            + err_ok_none
+            + ok_err_none
+    }
 }
 "#;
 
@@ -791,46 +799,54 @@ export fun main: () -> Int32 = {
     val m4 = (m3, "beta", 25) smap_put;
     val m4b = (m4, "gamma", 35) smap_put;
     val m4c = (m4b, "nonexistent") smap_remove;
-    mut val m5 = (m4c, "alpha", 15) smap_put;
+    val m5 = (m4c, "alpha", 15) smap_put;
+    m5 { |m5|
 
-    val len_ok = (m5 |> smap_len) == 3;
-    val has_beta = (m5, "beta") smap_contains;
-    val missing_delta = ((m5, "delta") smap_contains) |> not;
-    val beta_val = ((m5, "beta") smap_get, 0) option_unwrap_or;
-    val alpha_val = ((m5, "alpha") smap_get, 0) option_unwrap_or;
-    val miss_val = ((m5, "delta") smap_get, 7) option_unwrap_or;
+        val len_ok = (m5 |> smap_len) == 3;
+        val has_beta = (m5, "beta") smap_contains;
+        val missing_delta = ((m5, "delta") smap_contains) |> not;
+        val beta_val = ((m5, "beta") smap_get, 0) option_unwrap_or;
+        val alpha_val = ((m5, "alpha") smap_get, 0) option_unwrap_or;
+        val miss_val = ((m5, "delta") smap_get, 7) option_unwrap_or;
 
-    val keys_len = (m5 |> smap_keys) |> list_length;
-    val vals_sum = (m5 |> smap_values, 0, |acc, x| acc + x) fold;
+        val keys_len = (m5 |> smap_keys) |> list_length;
+        val vals_sum = (m5 |> smap_values, 0, |acc, x| acc + x) fold;
 
-    val m6 = (m5, "beta") smap_remove;
-    val m7 = (m6, "alpha") smap_remove;
-    mut val m8 = (m7, "gamma") smap_remove;
-    val emptied = ((m8 |> smap_len) == 0) && (((m8, "alpha") smap_contains) |> not);
+        val m6 = (m5, "beta") smap_remove;
+        val m7 = (m6, "alpha") smap_remove;
+        val m8 = (m7, "gamma") smap_remove;
+        m8 { |m8|
+            val emptied = ((m8 |> smap_len) == 0) && (((m8, "alpha") smap_contains) |> not);
 
-    // Non-Copy String values in StringMap<String> and IntMap<String>
-    val sm0: StringMap<String> = () smap_empty;
-    val sm1 = (sm0, "host", "localhost") smap_put;
-    val sm2 = (sm1, "port", "8080") smap_put;
-    val sm3 = (sm2, "host", "127.0.0.1") smap_put;
-    val host_val = ((sm3, "host") smap_get, "") option_unwrap_or;
-    val sm_ok = host_val == "127.0.0.1";
+            // Non-Copy String values in StringMap<String> and IntMap<String>
+            val sm0: StringMap<String> = () smap_empty;
+            val sm1 = (sm0, "host", "localhost") smap_put;
+            val sm2 = (sm1, "port", "8080") smap_put;
+            val sm3 = (sm2, "host", "127.0.0.1") smap_put;
+            val host_val = ((sm3, "host") smap_get, "") option_unwrap_or;
+            val sm_ok = host_val == "127.0.0.1";
 
-    // IntMap<Int32>
-    val im0: IntMap<Int32> = () imap_empty;
-    val im1 = (im0, 100, 3) imap_put;
-    val im2 = (im1, 200, 4) imap_put;
-    mut val im3 = (im2, 100, 9) imap_put;
-    val im_hit = ((im3, 100) imap_get, 0) option_unwrap_or;
-    val im_miss = ((im3, 999) imap_get, 2) option_unwrap_or;
-    mut val im4 = (im3, 200) imap_remove;
-    val im_ok = ((im4 |> imap_len) == 1) && ((im4, 100) imap_contains) && (((im4, 200) imap_contains) |> not);
-    val im_keys_len = (im4 |> imap_keys) |> list_length;
-    val im_vals_len = (im4 |> imap_values) |> list_length;
+            // IntMap<Int32>
+            val im0: IntMap<Int32> = () imap_empty;
+            val im1 = (im0, 100, 3) imap_put;
+            val im2 = (im1, 200, 4) imap_put;
+            val im3 = (im2, 100, 9) imap_put;
+            im3 { |im3|
+                val im_hit = ((im3, 100) imap_get, 0) option_unwrap_or;
+                val im_miss = ((im3, 999) imap_get, 2) option_unwrap_or;
+                val im4 = (im3, 200) imap_remove;
+                im4 { |im4|
+                    val im_ok = ((im4 |> imap_len) == 1) && ((im4, 100) imap_contains) && (((im4, 200) imap_contains) |> not);
+                    val im_keys_len = (im4 |> imap_keys) |> list_length;
+                    val im_vals_len = (im4 |> imap_values) |> list_length;
 
-    val ok = len_ok && has_beta && missing_delta && emptied && sm_ok && im_ok;
-    val bonus = ok then { 1000 } else { 0 };
-    bonus + beta_val + alpha_val + miss_val + keys_len + vals_sum + im_hit + im_miss + im_keys_len + im_vals_len
+                    val ok = len_ok && has_beta && missing_delta && emptied && sm_ok && im_ok;
+                    val bonus = ok then { 1000 } else { 0 };
+                    bonus + beta_val + alpha_val + miss_val + keys_len + vals_sum + im_hit + im_miss + im_keys_len + im_vals_len
+                }
+            }
+        }
+    }
 }
 "#,
     );
@@ -845,38 +861,44 @@ fn std_string_upgraded_helpers_execute_in_wasm() {
 import std.string.*
 
 export fun main: () -> Int32 = {
-    mut val lines_unix = "one\ntwo\n" |> string_lines;
-    mut val lines_crlf = "a\r\nb\r\nc" |> string_lines;
-    val lines_empty = "" |> string_lines;
-    val lines_ok = ((lines_unix |> list_length) == 2)
-        && (((lines_unix, 1) list_get) == "two")
-        && ((lines_crlf |> list_length) == 3)
-        && (((lines_crlf, 0) list_get) == "a")
-        && (((lines_crlf, 2) list_get) == "c")
-        && ((lines_empty |> list_length) == 0);
+    val lines_unix = "one\ntwo\n" |> string_lines;
+    lines_unix { |lines_unix|
+        val lines_crlf = "a\r\nb\r\nc" |> string_lines;
+        lines_crlf { |lines_crlf|
+            val lines_empty = "" |> string_lines;
+            val lines_ok = ((lines_unix |> list_length) == 2)
+                && (((lines_unix, 1) list_get) == "two")
+                && ((lines_crlf |> list_length) == 3)
+                && (((lines_crlf, 0) list_get) == "a")
+                && (((lines_crlf, 2) list_get) == "c")
+                && ((lines_empty |> list_length) == 0);
 
-    mut val words = "  hello\tworld \n restrict  " |> string_words;
-    val words_empty = "   \t\n " |> string_words;
-    val words_ok = ((words |> list_length) == 3)
-        && (((words, 0) list_get) == "hello")
-        && (((words, 1) list_get) == "world")
-        && (((words, 2) list_get) == "restrict")
-        && ((words_empty |> list_length) == 0);
+            val words = "  hello\tworld \n restrict  " |> string_words;
+            words { |words|
+                val words_empty = "   \t\n " |> string_words;
+                val words_ok = ((words |> list_length) == 3)
+                    && (((words, 0) list_get) == "hello")
+                    && (((words, 1) list_get) == "world")
+                    && (((words, 2) list_get) == "restrict")
+                    && ((words_empty |> list_length) == 0);
 
-    val rep_sub = ("foo-bar-foo", "foo", "baz") string_replace;
-    val rep_noop = ("abc", "", "x") string_replace;
-    val rep_ok = (rep_sub == "baz-bar-baz") && (rep_noop == "abc");
+                val rep_sub = ("foo-bar-foo", "foo", "baz") string_replace;
+                val rep_noop = ("abc", "", "x") string_replace;
+                val rep_ok = (rep_sub == "baz-bar-baz") && (rep_noop == "abc");
 
-    val pl = ("42", 5, "0") string_pad_left;
-    val pl_multi = ("x", 4, "ab") string_pad_left;
-    val pl_wide = ("hello", 3, "0") string_pad_left;
-    val pr = ("ok", 5, ".") string_pad_right;
-    val pad_ok = (pl == "00042") && (pl_multi == "abax") && (pl_wide == "hello") && (pr == "ok...");
+                val pl = ("42", 5, "0") string_pad_left;
+                val pl_multi = ("x", 4, "ab") string_pad_left;
+                val pl_wide = ("hello", 3, "0") string_pad_left;
+                val pr = ("ok", 5, ".") string_pad_right;
+                val pad_ok = (pl == "00042") && (pl_multi == "abax") && (pl_wide == "hello") && (pr == "ok...");
 
-    val up = ("Hello, Rust-123 日本語!" |> string_to_upper_ascii) == "HELLO, RUST-123 日本語!";
-    val lo = ("HeLLo, RUST-123 日本語!" |> string_to_lower_ascii) == "hello, rust-123 日本語!";
+                val up = ("Hello, Rust-123 日本語!" |> string_to_upper_ascii) == "HELLO, RUST-123 日本語!";
+                val lo = ("HeLLo, RUST-123 日本語!" |> string_to_lower_ascii) == "hello, rust-123 日本語!";
 
-    (lines_ok && words_ok && rep_ok && pad_ok && up && lo) then { 1 } else { 0 }
+                (lines_ok && words_ok && rep_ok && pad_ok && up && lo) then { 1 } else { 0 }
+            }
+        }
+    }
 }
 "#,
     );
@@ -892,23 +914,29 @@ import std.map.*
 export fun main: () -> Int32 = {
     val m0: StringMap<Int32> = () smap_empty
     val m1 = (m0, "alpha", 10) smap_put
-    mut val m2 = (m1, "beta", 20) smap_put
-    val hit = m2["beta"] ?? 0
-    val miss = m2["delta"] ?? 7
-    val first = m2["alpha"] ?? 0
+    val m2 = (m1, "beta", 20) smap_put
+    m2 { |m2|
+        val hit = m2["beta"] ?? 0
+        val miss = m2["delta"] ?? 7
+        val first = m2["alpha"] ?? 0
 
-    val sm0: StringMap<String> = () smap_empty
-    mut val sm1 = (sm0, "host", "localhost") smap_put
-    val host = sm1["host"] ?? ""
-    val port = sm1["port"] ?? "80"
+        val sm0: StringMap<String> = () smap_empty
+        val sm1 = (sm0, "host", "localhost") smap_put
+        sm1 { |sm1|
+            val host = sm1["host"] ?? ""
+            val port = sm1["port"] ?? "80"
 
-    val im0: IntMap<Int32> = () imap_empty
-    val im1 = (im0, 100, 3) imap_put
-    mut val im2 = (im1, 200, 4) imap_put
-    val im_hit = im2[200] ?? 0
-    val im_miss = im2[999] ?? 2
+            val im0: IntMap<Int32> = () imap_empty
+            val im1 = (im0, 100, 3) imap_put
+            val im2 = (im1, 200, 4) imap_put
+            im2 { |im2|
+                val im_hit = im2[200] ?? 0
+                val im_miss = im2[999] ?? 2
 
-    hit + miss + first + (host string_length) + (port string_length) + im_hit + im_miss
+                hit + miss + first + (host string_length) + (port string_length) + im_hit + im_miss
+            }
+        }
+    }
 }
 "#,
     );
@@ -931,11 +959,13 @@ fun payload: (found: Option<Int32>) -> Int32 = {
 
 export fun main: () -> Int32 = {
     val m0: StringMap<Int32> = () smap_empty
-    mut val m1 = (m0, "k", 5) smap_put
-    val by_index = m1["k"] payload
-    val by_call = ((m1, "k") smap_get) payload
-    val missing = m1["z"] payload
-    (by_index == by_call) then { 100 + missing } else { 0 }
+    val m1 = (m0, "k", 5) smap_put
+    m1 { |m1|
+        val by_index = m1["k"] payload
+        val by_call = ((m1, "k") smap_get) payload
+        val missing = m1["z"] payload
+        (by_index == by_call) then { 100 + missing } else { 0 }
+    }
 }
 "#,
     );
@@ -969,10 +999,14 @@ import std.map.*
 export fun lookup_score: (n: Int32) -> Int32 = {
     val m0: StringMap<Int32> = () smap_empty
     val m1 = (m0, "auth", 4) smap_put
-    mut val m2 = (m1, "db", 6) smap_put
-    val i0: IntMap<Int32> = () imap_empty
-    mut val i1 = (i0, n, 100) imap_put
-    (m2["auth"] ?? 0) + (m2["db"] ?? 0) + (m2["none"] ?? 1) + (i1[n] ?? 0) + (i1[0 - 1] ?? 2)
+    val m2 = (m1, "db", 6) smap_put
+    m2 { |m2|
+        val i0: IntMap<Int32> = () imap_empty
+        val i1 = (i0, n, 100) imap_put
+        i1 { |i1|
+            (m2["auth"] ?? 0) + (m2["db"] ?? 0) + (m2["none"] ?? 1) + (i1[n] ?? 0) + (i1[0 - 1] ?? 2)
+        }
+    }
 }
 "#,
     )
@@ -1057,8 +1091,10 @@ import maps.{make_map}
 import std.map.{smap_get}
 
 export fun main: () -> Int32 = {
-    mut val m = () make_map
-    (m["k"] ?? 0) + (m["z"] ?? 10)
+    val m = () make_map
+    m { |table|
+        (table["k"] ?? 0) + (table["z"] ?? 10)
+    }
 }
 "#;
     let wasm = compile_with_std_to_wasm_profile(source, Some(&temp_dir), WasmTargetProfile::WasiP1)

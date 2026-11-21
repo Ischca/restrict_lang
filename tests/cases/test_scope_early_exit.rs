@@ -592,11 +592,13 @@ export fun run: (n: Int32) -> Int32 = {
         m = (m, key, "v" + "!") smap_put
         i = i + 1
     }
-    val a = ((m, "zero") smap_get, "") option_unwrap_or
-    val b = ((m, "one") smap_get, "") option_unwrap_or
-    val c = ((m, "two") smap_get, "") option_unwrap_or
-    val d = ((m, "three") smap_get, "none") option_unwrap_or
-    ((a == "v!" && b == "v!" && c == "v!" && d == "none") then { 100 } else { 0 }) + (m |> smap_len)
+    m { |table|
+        val a = ((table, "zero") smap_get, "") option_unwrap_or
+        val b = ((table, "one") smap_get, "") option_unwrap_or
+        val c = ((table, "two") smap_get, "") option_unwrap_or
+        val d = ((table, "three") smap_get, "none") option_unwrap_or
+        ((a == "v!" && b == "v!" && c == "v!" && d == "none") then { 100 } else { 0 }) + (table |> smap_len)
+    }
 }
 "#,
         1500,
@@ -619,13 +621,17 @@ export fun run: (n: Int32) -> Int32 = {
     mut val counts: StringMap<Int32> = () smap_empty
     mut val i = 0
     (i < n) while {
-        val current = ((counts, i key_of) smap_get, 0) option_unwrap_or
-        counts = (counts, i key_of, current + 1) smap_put
+        counts = counts { |counts|
+            val current = ((counts, i key_of) smap_get, 0) option_unwrap_or
+            (counts, i key_of, current + 1) smap_put
+        }
         i = i + 1
     }
-    val evens = ((counts, "even") smap_get, 0) option_unwrap_or
-    val odds = ((counts, "odd") smap_get, 0) option_unwrap_or
-    evens * 10000 + odds
+    counts { |counts|
+        val evens = ((counts, "even") smap_get, 0) option_unwrap_or
+        val odds = ((counts, "odd") smap_get, 0) option_unwrap_or
+        evens * 10000 + odds
+    }
 }
 "#,
         1000,

@@ -881,25 +881,27 @@ export fun std_option_score: () -> Int32 = {
 }
 
 export fun std_list_access_score: () -> Int32 = {
-    mut val numbers = [1, 2, 3];
-    val empty = numbers |> list_is_empty;
-    val first = numbers |> list_head;
-    val rest = numbers |> list_tail;
-    val reversed = numbers |> list_reverse;
-    val first_value = first match {
-        Some(value) => { value }
-        None => { 0 }
-    };
-    val rest_count = rest match {
-        Some(items) => { items |> list_count }
-        None => { 0 }
-    };
-    val reversed_first = (reversed, 0) list_get;
+    val numbers = [1, 2, 3];
+    numbers { |numbers|
+        val empty = numbers |> list_is_empty;
+        val first = numbers |> list_head;
+        val rest = numbers |> list_tail;
+        val reversed = numbers |> list_reverse;
+        val first_value = first match {
+            Some(value) => { value }
+            None => { 0 }
+        };
+        val rest_count = rest match {
+            Some(items) => { items |> list_count }
+            None => { 0 }
+        };
+        val reversed_first = (reversed, 0) list_get;
 
-    empty then {
-        0
-    } else {
-        first_value + rest_count + reversed_first
+        empty then {
+            0
+        } else {
+            first_value + rest_count + reversed_first
+        }
     }
 }
 "#;
@@ -922,28 +924,30 @@ export fun std_list_access_score: () -> Int32 = {
 fn exported_float_stdlib_helpers_execute() -> Result<(), Box<dyn std::error::Error>> {
     let source = r#"
 export fun float_stdlib_score: () -> Float64 = {
-    mut val readings = [1.5, 2.5, 3.5];
-    mut val some: Option<Float64> = (1.5) Option::Some;
-    mut val none: Option<Float64> = () Option::None;
-    val maybe_head = readings |> list_head;
-    val maybe_tail = readings |> list_tail;
-    val reversed = readings |> list_reverse;
-    val head_value = maybe_head match {
-        Some(value) => { value }
-        None => { 0.0 }
-    };
-    val tail_count = maybe_tail match {
-        Some(rest) => { rest |> list_count }
-        None => { 0 }
-    };
-    val first_reversed = (reversed, 0) list_get;
-    val option_value = (some, 0.0) option_unwrap_or;
-    val option_fallback = (none, 2.5) option_unwrap_or;
+    val readings = [1.5, 2.5, 3.5];
+    readings { |readings|
+        mut val some: Option<Float64> = (1.5) Option::Some;
+        mut val none: Option<Float64> = () Option::None;
+        val maybe_head = readings |> list_head;
+        val maybe_tail = readings |> list_tail;
+        val reversed = readings |> list_reverse;
+        val head_value = maybe_head match {
+            Some(value) => { value }
+            None => { 0.0 }
+        };
+        val tail_count = maybe_tail match {
+            Some(rest) => { rest |> list_count }
+            None => { 0 }
+        };
+        val first_reversed = (reversed, 0) list_get;
+        val option_value = (some, 0.0) option_unwrap_or;
+        val option_fallback = (none, 2.5) option_unwrap_or;
 
-    tail_count > 0 then {
-        head_value + first_reversed + option_value + option_fallback
-    } else {
-        head_value
+        tail_count > 0 then {
+            head_value + first_reversed + option_value + option_fallback
+        } else {
+            head_value
+        }
     }
 }
 "#;

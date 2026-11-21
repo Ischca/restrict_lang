@@ -116,9 +116,11 @@ These points were decided by the language author during the discussion.
     `LANGUAGE_SPECIFICATION.md` Section 5.4 and in Decision 8 of
     `NAMING_AND_SYNTAX_DECISIONS.md`.
 
-Points 12 to 18 were decided on 2026-11-21. Points 12, 13, 15, 16, and 17 are
-implemented and specified in `LANGUAGE_SPECIFICATION.md` Sections 4.2, 4.5,
-5.9, and 7.4; points 14 and 18 are not. Point 16 changed what `array_set`
+Points 12 to 18 were decided on 2026-11-21. Points 12 to 17 are implemented
+and specified in `LANGUAGE_SPECIFICATION.md` Sections 4.2, 4.5, 5.9, and 7.4;
+point 18 is not. Point 14 is implemented for a `mut val` whose type is not
+Copy, which is the boundary a `val` already has; a `mut val` of
+`Option<Int32>` or `Array<Int32, N>` is read like a `val` of that type. Point 16 changed what `array_set`
 does; whether an array of Copy elements stays Copy is open (Section 4).
 
 12. **A name is counted by where it is written.** A name can be written at one
@@ -401,10 +403,16 @@ be called.
   evaluated, so `items[items.length - 1]` is valid. One order dependence remains
   in the implementation: a name whose type is still being inferred is used
   where it is checked.
-- **A `mut val` read inside a loop.** Under point 14 of Section 2 each read
-  moves the value, so a loop that reads without assigning is an error. The
-  check has to follow the flow of the program. Whether a never-reassigned
-  `mut val` is itself an error is also open.
+- **A loop condition that reads its own state.** Under points 14 and 15 the
+  common loop `(phase != Phase::Done) while { phase = phase match { ... } }` is
+  rejected: the condition reads `phase`, and the body reads it again before it
+  assigns it. So is `(text != "aaaa") while { text = text + "a" }`. The
+  workaround is `(true) while { phase = phase { |p| (p == Phase::Done) then {
+  break }; ... } }`. A comparison creates no second name for the value, which
+  is what point 14 is meant to prevent, so whether a comparison should count
+  as a read is open.
+- **A never-reassigned `mut val`.** Whether a `mut val` that is never assigned
+  is itself an error is open.
 - **Resource details.** Whether a function may return a resource it received,
   what happens when cleanup fails, who writes the opening functions, and how
   this relates to the resource declarations of the Component manifest. Cleanup

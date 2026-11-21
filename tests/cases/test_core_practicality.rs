@@ -219,14 +219,16 @@ record Outer {
 }
 
 export fun run_nested_clone: () -> Int32 = {
-    mut val base = Outer {
+    val base = Outer {
         tag: 7,
         inner: Inner { x: 10, y: 20 },
         weight: 3
     };
-    val updated = base.clone {
-        inner: base.inner.clone { x: 99 },
-        weight: 5
+    val updated = base {
+        it.clone {
+            inner: it.inner.clone { x: 99 },
+            weight: 5
+        }
     };
     updated.tag * 1000 + updated.inner.x * 10 + updated.inner.y + updated.weight
 }
@@ -955,14 +957,24 @@ fn index_reads_of_an_immutable_list_twice_are_an_affine_violation() {
 }
 
 #[test]
-fn index_reads_of_a_mutable_list_repeatedly_are_accepted() {
+fn index_reads_of_a_mutable_list_twice_are_a_moved_read() {
+    let err = index_error("    mut val xs = [1, 2, 3]\n    xs[0] + xs[1]");
+    assert!(
+        matches!(&err, TypeError::MovedMutVal { name, next_pass: false } if name == "xs"),
+        "{err:?}"
+    );
+    assert_index_error_hides_the_expansion(&err);
+}
+
+#[test]
+fn index_reads_of_a_mutable_list_in_a_scope_are_accepted() {
     let source = r#"
 export fun probe: () -> Int32 = {
     mut val xs = [1, 2, 3]
-    xs[0] + xs[1] + xs[2]
+    xs { it[0] + it[1] + it[2] }
 }
 "#;
-    check_source(source).expect("a mutable binding can be indexed repeatedly");
+    check_source(source).expect("a scope opened from a mutable binding can index it repeatedly");
 }
 
 #[test]

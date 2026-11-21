@@ -488,11 +488,14 @@ enum Phase { Start Middle Done }
 export fun run: () -> Int32 = {
     mut val phase = () Phase::Start
     mut val steps = 0
-    (phase != () Phase::Done) while {
-        phase = phase match {
-            Phase::Start => { () Phase::Middle }
-            Phase::Middle => { () Phase::Done }
-            Phase::Done => { () Phase::Done }
+    (true) while {
+        phase = phase { |p|
+            (p == () Phase::Done) then { break }
+            p match {
+                Phase::Start => { () Phase::Middle }
+                Phase::Middle => { () Phase::Done }
+                Phase::Done => { () Phase::Done }
+            }
         }
         steps = steps + 1
     }

@@ -811,7 +811,7 @@ fun mixed: (n: Int32) -> String = {
         }
         acc = acc + piece
         i = i + 1
-        (acc |> len) > 60 then { acc = "" }
+        acc.length > 60 then { acc = "" }
     }
     acc
 }

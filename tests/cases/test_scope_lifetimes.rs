@@ -578,8 +578,8 @@ fn fold_inline_shared_heap_input_is_not_changed_and_updates_survive_iteration_co
         let source = format!(
             r#"
 fun input: () -> List<Array<String, 1>> = {{
-    mut val item: Array<String, 1> = ["initial"];
-    [item, item]
+    val item: Array<String, 1> = ["initial"];
+    item {{ [it, it] }}
 }}
 export fun run: (n: Int32) -> Int32 = {{
     {binding}
@@ -638,8 +638,8 @@ fn map_and_filter_leave_shared_inline_input_unchanged_by_updates() {
         let source = format!(
             r#"
 fun input: () -> List<Array<String, 1>> = {{
-    mut val item: Array<String, 1> = ["initial"];
-    [item, item]
+    val item: Array<String, 1> = ["initial"];
+    item {{ [it, it] }}
 }}
 fun update: (item: Array<String, 1>) -> Boolean = {{
     item {{ |it|

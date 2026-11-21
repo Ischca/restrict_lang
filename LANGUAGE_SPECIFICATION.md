@@ -27,7 +27,7 @@ reduce the choices open to downstream code, not add to them. The design record
 for how long a name stays usable is `docs/NAME_LIFETIME_DESIGN.md`.
 
 - **OSV (Object-Subject-Verb)**: Natural function composition: `value |> function`
-- **Affine Types**: Each name can be written at one place. A name that a block receives can be written any number of times inside that block (Section 7.4). Copy values and `mut val` bindings are exempt.
+- **Affine Types**: Each name can be written at one place. A name that a block receives can be written any number of times inside that block (Section 7.4). Copy values are exempt; a `mut val` whose type is not Copy moves when it is read.
 - **Temporal Affine Types (TAT)**: Planned/experimental automatic resource cleanup with temporal scopes; outside the default v0.0.1 gate
 - **No Side Effects**: Expression statements must be pure
 - **Scope Lifetimes**: Each executing scope bounds temporary data; returned values survive in its enclosing execution, using compiler-managed arena storage
@@ -1256,9 +1256,9 @@ call:
 | `IntMap<V>` | `(container, key) imap_get` | `Option<V>` |
 
 ```rust
-mut val xs = [10, 20, 30]
+val xs = [10, 20, 30]
 val first = xs[0]                       // (xs, 0) list_get
-val sum = xs[0] + xs[2]
+val sum = xs { it[0] + it[2] }          // read twice inside a scope
 val cell = grid[row][col]               // chains with other indexes
 val width = shape.sides[0]              // and with `.field`
 val name = people[i].name
@@ -1545,8 +1545,41 @@ fun describe: (text: String) -> String = {
 **Exempt from the rule.** A value of a Copy type may be used any number of
 times through any name. The Copy types are the scalars (`Int32`, `Int64`,
 `Float64`, `Boolean`, `Char`), `Unit`, and an `Option`, `Result`, or `Array`
-whose contents are Copy. A program-defined enum is not Copy (Section 4.5). A
-`mut val` binding may be read any number of times.
+whose contents are Copy. A program-defined enum is not Copy (Section 4.5).
+
+**Mutable bindings.** A `mut val` whose type is Copy may be read any number of
+times. A `mut val` whose type is not Copy moves when it is read: after a read
+it cannot be read again until it is assigned. Assignment makes it readable
+again, and its right side is evaluated first, so an accumulator is written as
+usual:
+
+```rust
+mut val names: List<String> = []
+mut val i = 0
+(i < count) while {
+    names = (names, (i) label) list_append   // read, then assign
+    i = i + 1
+}
+names
+```
+
+- A read is any use of the name that is not a scalar fact and not the target
+  of an assignment: an argument, a pipe, an index, a `match`, a comparison, a
+  call of a function value held in the name, a read of a non-Copy field.
+  `names.length` is not a read.
+- The state follows each path. After `then`/`else` or a `match`, the name is
+  moved if any path that continues past the construct moved it; a path that
+  ends with `return`, `break`, `continue`, or a labelled `return` out of the
+  construct does not count.
+- In a `while` loop a read is checked against every pass: a body that reads
+  the name without assigning it before the next pass is an error, and so is a
+  condition that reads it while the body does not assign it.
+- To read the value several times, open a scope from it; the scope may assign
+  the result back: `seen = seen { |s| ... }`.
+- A lambda expression that captures such a `mut val` reads it where the lambda
+  is written.
+
+Two names can therefore never refer to one value through `mut val`.
 
 **Scalar facts.** A scalar fact of a value is read without using the name.
 The one fact is `length`, of type `Int32`, on `String`, `List<T>`, and

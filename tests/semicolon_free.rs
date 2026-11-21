@@ -523,8 +523,10 @@ export fun main: () -> Int32 = {
 fn index_access_reads_list_elements_of_every_scalar_and_string_type_in_wasm() {
     let source = r#"
 export fun run_int32: () -> Int32 = {
-    mut val xs = [10, 20, 30]
-    xs[0] + xs[2]
+    val xs = [10, 20, 30]
+    xs { |xs|
+        xs[0] + xs[2]
+    }
 }
 
 export fun run_int64: () -> Int64 = {
@@ -589,13 +591,17 @@ export fun run_string: () -> Int32 = {
 fn index_access_matches_the_explicit_get_function_in_wasm() {
     let source = r#"
 export fun run_explicit: () -> Int32 = {
-    mut val xs = [3, 5, 7]
-    ((xs, 0) list_get) + ((xs, 2) list_get)
+    val xs = [3, 5, 7]
+    xs { |xs|
+        ((xs, 0) list_get) + ((xs, 2) list_get)
+    }
 }
 
 export fun run_index: () -> Int32 = {
-    mut val xs = [3, 5, 7]
-    xs[0] + xs[2]
+    val xs = [3, 5, 7]
+    xs { |xs|
+        xs[0] + xs[2]
+    }
 }
 "#;
     assert_eq!(
@@ -605,16 +611,18 @@ export fun run_index: () -> Int32 = {
 }
 
 #[test]
-fn index_access_on_a_mutable_list_can_be_read_repeatedly_in_wasm() {
+fn index_access_on_a_list_can_be_read_repeatedly_in_a_scope_and_a_loop_in_wasm() {
     let source = r#"
 export fun run_repeat: () -> Int32 = {
-    mut val xs = [1, 2, 3, 4]
-    xs[0] + xs[1] + xs[2] + xs[3] + xs[3]
+    val xs = [1, 2, 3, 4]
+    xs { |xs|
+        xs[0] + xs[1] + xs[2] + xs[3] + xs[3]
+    }
 }
 
 export fun run_loop: () -> Int32 = {
-    mut val xs = [1, 2, 3, 4, 5]
-    val len = xs list_length
+    val xs = [1, 2, 3, 4, 5]
+    val len = xs.length
     mut val i = 0
     mut val sum = 0
     i < len while {
@@ -643,10 +651,12 @@ record Named {
 
 export fun run_grid: () -> Int32 = {
     val grid = [[1, 2, 3], [4, 5, 6]]
-    mut val rows = grid
-    val i = 1
-    val j = 2
-    rows[i][j] + rows[0][0]
+    val rows = grid
+    rows { |rows|
+        val i = 1
+        val j = 2
+        rows[i][j] + rows[0][0]
+    }
 }
 
 export fun run_field_items: () -> Int32 = {
@@ -664,9 +674,13 @@ export fun run_literal: () -> Int32 = {
 }
 
 export fun run_index_in_index: () -> Int32 = {
-    mut val order = [2, 0, 1]
-    mut val values = [10, 20, 30]
-    values[order[0]] + values[order[1]]
+    val order = [2, 0, 1]
+    order { |order|
+        val values = [10, 20, 30]
+        values { |values|
+            values[order[0]] + values[order[1]]
+        }
+    }
 }
 "#;
     assert_eq!(call_export_i32(source, "run_grid"), 7);
@@ -698,8 +712,10 @@ export fun run_pipe: () -> Int32 = {
 }
 
 export fun run_tuple: () -> Int32 = {
-    mut val xs = [4, 5]
-    (xs[0], xs[1]) add
+    val xs = [4, 5]
+    xs { |xs|
+        (xs[0], xs[1]) add
+    }
 }
 "#;
     assert_eq!(call_export_i32(source, "run_osv"), 10);
@@ -719,14 +735,16 @@ fun first_of: <T>(xs: List<T>) -> T = {
 }
 
 fun sum_to: (xs: List<Int32>, n: Int32) -> Int32 = {
-    mut val items = xs
-    mut val i = 0
-    mut val total = 0
-    (i < n) && (items[i] >= 0) while {
-        total = total + items[i]
-        i = i + 1
+    val items = xs
+    items { |items|
+        mut val i = 0
+        mut val total = 0
+        (i < n) && (items[i] >= 0) while {
+            total = total + items[i]
+            i = i + 1
+        }
+        total
     }
-    total
 }
 
 export fun run_generic_int: () -> Int32 = {
@@ -742,10 +760,12 @@ export fun run_loop_condition: () -> Int32 = {
 }
 
 export fun run_condition_and_match: () -> Int32 = {
-    mut val flags = [true, false]
-    mut val numbers = [3, 4]
-    val picked = flags[0] then { numbers[1] } else { numbers[0] }
-    flags[1] then { 0 } else { picked }
+    val flags = [true, false]
+    flags { |flags|
+        mut val numbers = [3, 4]
+        val picked = flags[0] then { numbers[1] } else { numbers[0] }
+        flags[1] then { 0 } else { picked }
+    }
 }
 
 export fun run_record_field: () -> Int32 = {
@@ -756,8 +776,10 @@ export fun run_record_field: () -> Int32 = {
 
 export fun run_option_elements: () -> Int32 = {
     val options = [1 Option::Some, () Option::None]
-    mut val items = options
-    (items[0] ?? 0) + (items[1] ?? 10)
+    val items = options
+    items { |items|
+        (items[0] ?? 0) + (items[1] ?? 10)
+    }
 }
 "#;
     assert_eq!(call_export_i32(source, "run_generic_int"), 41);
@@ -842,8 +864,10 @@ export fun run_literal: () -> Int32 = {
 }
 
 export fun run_expression: () -> Int32 = {
-    mut val xs = [10, 20]
-    (xs)[1] + (xs)[0]
+    val xs = [10, 20]
+    xs { |xs|
+        (xs)[1] + (xs)[0]
+    }
 }
 
 export fun run_chain_index: () -> Int32 = {
@@ -890,8 +914,10 @@ fun lookup: (n: Int32) -> Option<Int32> = {
 }
 
 export fun run_fallback: () -> Int32 = {
-    mut val opts = [1 lookup, 0 lookup]
-    ((opts)[0] ?? 7) + ((opts)[1] ?? 7)
+    val opts = [1 lookup, 0 lookup]
+    opts { |opts|
+        ((opts)[0] ?? 7) + ((opts)[1] ?? 7)
+    }
 }
 "#;
     assert_eq!(call_export_i32(source, "run_fallback"), 8);

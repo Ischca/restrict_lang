@@ -13,8 +13,8 @@
     "rustc": "rustc 1.94.1 (e408947bf 2026-03-25)"
   },
   "provenance": {
-    "sourceRevision": "3a0fafb2bfc9e10b6869af00b5e29ccdaa342a90",
-    "generatedAtUnixSeconds": 1795252984,
+    "sourceRevision": "4f9f1d9971cc01bfea3c73096ddeeb23ddeb1392",
+    "generatedAtUnixSeconds": 1795350996,
     "timingHost": {
       "os": "macos",
       "architecture": "aarch64",
@@ -32,9 +32,9 @@
       "expected": 599990000,
       "arenaBytes": 65536,
       "rawArtifact": {
-        "wasmSha256": "7fe2b657878da6e0676f9dc86d2a9f82c1e251fa71a48d1308cdb53aded72378",
-        "wasmBytes": 31703,
-        "zstdBytes": 7381
+        "wasmSha256": "89209eaef77cf4e21539a350ab501b66178bc3f128691447763b5ead8ce0eb0e",
+        "wasmBytes": 31691,
+        "zstdBytes": 7370
       },
       "optimizedArtifact": {
         "wasmSha256": "2a84a702df5101e501e5aa75d7ed2329a7ebe1bf55cbdc2c8306895a21ce3969",
@@ -73,9 +73,9 @@
       "expected": 75025,
       "arenaBytes": 65536,
       "rawArtifact": {
-        "wasmSha256": "7b3b8c9afc1bb5ea309bcb52cade9ba5f6a2ab17ba02c4c895729f168d6cf55b",
-        "wasmBytes": 32299,
-        "zstdBytes": 7472
+        "wasmSha256": "093940368aca5c446e310e070bad9d18ac5628a6ab5e13658e8f27d427314f19",
+        "wasmBytes": 32287,
+        "zstdBytes": 7461
       },
       "optimizedArtifact": {
         "wasmSha256": "fa23bde7911174e139311084f1e2d8d9bbe1d3465fe9d75ca1f3c933e55ea653",
@@ -114,9 +114,9 @@
       "expected": 1599850000,
       "arenaBytes": 1048576,
       "rawArtifact": {
-        "wasmSha256": "d80294cb75d63f563b7787d58e25c520100ecbee43ec8dadd9bcf0add120301d",
-        "wasmBytes": 32535,
-        "zstdBytes": 7587
+        "wasmSha256": "3fce9b5b053348780834cb71100ceb9311f7cf1ad44a2be54a6005341758145e",
+        "wasmBytes": 32523,
+        "zstdBytes": 7579
       },
       "optimizedArtifact": {
         "wasmSha256": "5d6ce283d6c62950519098e51af85e57aee47430efe665de7bc630cbe6c3b97c",
@@ -155,9 +155,9 @@
       "expected": 54400,
       "arenaBytes": 1048576,
       "rawArtifact": {
-        "wasmSha256": "580afac26ce172aa3af59c7490741a01da02034c46ce7b5d3a4d18d33cba508a",
-        "wasmBytes": 34493,
-        "zstdBytes": 8014
+        "wasmSha256": "af7a9524132c8904fb3ba847375dcc62cec698244fa08c74a9b374e59cfa74e6",
+        "wasmBytes": 34481,
+        "zstdBytes": 8001
       },
       "optimizedArtifact": {
         "wasmSha256": "50d8ece56a4b77e1d9c55d0e5a74cddc63639509b11b5e2bf23cb64578d6afe1",

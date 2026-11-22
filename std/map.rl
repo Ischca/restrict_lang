@@ -40,18 +40,16 @@ pub fun smap_contains: <V>(m: StringMap<V>, key: String) -> Boolean = {
     m match {
         StringMap { keys, values } => {
             val len = keys |> list_length
-            key { |target|
-                mut val i = 0
-                mut val found = false
-                (i < len) && (found |> not) while {
-                    (keys[i] == target) then {
-                        found = true
-                    } else {
-                        i = i + 1
-                    }
+            mut val i = 0
+            mut val found = false
+            (i < len) && (found |> not) while {
+                (keys[i] == key) then {
+                    found = true
+                } else {
+                    i = i + 1
                 }
-                found
             }
+            found
         }
     }
 }
@@ -60,17 +58,14 @@ pub fun smap_get: <V>(m: StringMap<V>, key: String) -> Option<V> = {
     m match {
         StringMap { keys, values } => {
             val len = keys |> list_length
-            val found_idx = key { |target|
-                mut val i = 0
-                mut val found_idx = -1
-                (i < len) && (found_idx < 0) while {
-                    (keys[i] == target) then {
-                        found_idx = i
-                    } else {
-                        i = i + 1
-                    }
+            mut val i = 0
+            mut val found_idx = -1
+            (i < len) && (found_idx < 0) while {
+                (keys[i] == key) then {
+                    found_idx = i
+                } else {
+                    i = i + 1
                 }
-                found_idx
             }
             found_idx >= 0 then {
                 values[found_idx] Option::Some
@@ -101,28 +96,15 @@ pub fun smap_put: <V>(m: StringMap<V>, key: String, value: V) -> StringMap<V> = 
                         values: (values, value) list_append
                     }
                 } else {
-                    found_idx == 0 then {
-                        mut val new_vs = [value]
-                        mut val j = 1
-                        j < len while {
-                            new_vs = (new_vs, values[j]) list_append
-                            j = j + 1
+                    StringMap {
+                        keys: keys,
+                        values: [0..len] map {
+                            (it == found_idx) then {
+                                value
+                            } else {
+                                values[it]
+                            }
                         }
-                        StringMap { keys: keys, values: new_vs }
-                    } else {
-                        mut val new_vs = [values[0]]
-                        mut val j = 1
-                        j < found_idx while {
-                            new_vs = (new_vs, values[j]) list_append
-                            j = j + 1
-                        }
-                        new_vs = (new_vs, value) list_append
-                        mut val k = found_idx + 1
-                        k < len while {
-                            new_vs = (new_vs, values[k]) list_append
-                            k = k + 1
-                        }
-                        StringMap { keys: keys, values: new_vs }
                     }
                 }
             }
@@ -134,36 +116,24 @@ pub fun smap_remove: <V>(m: StringMap<V>, key: String) -> StringMap<V> = {
     m match {
         StringMap { keys, values } => {
             val len = keys |> list_length
-            val found_idx = key { |target|
-                mut val i = 0
-                mut val found_idx = -1
-                (i < len) && (found_idx < 0) while {
-                    (keys[i] == target) then {
-                        found_idx = i
-                    } else {
-                        i = i + 1
-                    }
+            mut val i = 0
+            mut val found_idx = -1
+            (i < len) && (found_idx < 0) while {
+                (keys[i] == key) then {
+                    found_idx = i
+                } else {
+                    i = i + 1
                 }
-                found_idx
             }
             found_idx < 0 then {
-                StringMap { keys: keys, values: values }
+                StringMap {
+                    keys: keys,
+                    values: values
+                }
             } else {
-                len <= 1 then {
-                    StringMap { keys: [], values: [] }
-                } else {
-                    val first_i = found_idx == 0 then { 1 } else { 0 }
-                    mut val new_ks = [keys[first_i]]
-                    mut val new_vs = [values[first_i]]
-                    mut val j = first_i + 1
-                    j < len while {
-                        j != found_idx then {
-                            new_ks = (new_ks, keys[j]) list_append
-                            new_vs = (new_vs, values[j]) list_append
-                        }
-                        j = j + 1
-                    }
-                    StringMap { keys: new_ks, values: new_vs }
+                StringMap {
+                    keys: [0..len] filter { it != found_idx } map { keys[it] },
+                    values: [0..len] filter { it != found_idx } map { values[it] }
                 }
             }
         }
@@ -251,28 +221,15 @@ pub fun imap_put: <V>(m: IntMap<V>, key: Int32, value: V) -> IntMap<V> = {
                     values: (values, value) list_append
                 }
             } else {
-                found_idx == 0 then {
-                    mut val new_vs = [value]
-                    mut val j = 1
-                    j < len while {
-                        new_vs = (new_vs, values[j]) list_append
-                        j = j + 1
+                IntMap {
+                    keys: keys,
+                    values: [0..len] map {
+                        (it == found_idx) then {
+                            value
+                        } else {
+                            values[it]
+                        }
                     }
-                    IntMap { keys: keys, values: new_vs }
-                } else {
-                    mut val new_vs = [values[0]]
-                    mut val j = 1
-                    j < found_idx while {
-                        new_vs = (new_vs, values[j]) list_append
-                        j = j + 1
-                    }
-                    new_vs = (new_vs, value) list_append
-                    mut val k = found_idx + 1
-                    k < len while {
-                        new_vs = (new_vs, values[k]) list_append
-                        k = k + 1
-                    }
-                    IntMap { keys: keys, values: new_vs }
                 }
             }
         }
@@ -293,23 +250,14 @@ pub fun imap_remove: <V>(m: IntMap<V>, key: Int32) -> IntMap<V> = {
                 }
             }
             found_idx < 0 then {
-                IntMap { keys: keys, values: values }
+                IntMap {
+                    keys: keys,
+                    values: values
+                }
             } else {
-                len <= 1 then {
-                    IntMap { keys: [], values: [] }
-                } else {
-                    val first_i = found_idx == 0 then { 1 } else { 0 }
-                    mut val new_ks = [keys[first_i]]
-                    mut val new_vs = [values[first_i]]
-                    mut val j = first_i + 1
-                    j < len while {
-                        j != found_idx then {
-                            new_ks = (new_ks, keys[j]) list_append
-                            new_vs = (new_vs, values[j]) list_append
-                        }
-                        j = j + 1
-                    }
-                    IntMap { keys: new_ks, values: new_vs }
+                IntMap {
+                    keys: [0..len] filter { it != found_idx } map { keys[it] },
+                    values: [0..len] filter { it != found_idx } map { values[it] }
                 }
             }
         }

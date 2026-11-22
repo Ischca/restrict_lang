@@ -1437,6 +1437,265 @@ export fun main: () -> Int32 = {
     assert_eq!(stdout, expected);
 }
 
+// Pins what the pin test above does not reach in the std helpers that were
+// rewritten from index loops to verbs: the order of predicate calls (a helper
+// that stops at the first match must not scan the whole list), empty inputs,
+// counts at the boundary, map operations with String values, and text edge
+// cases. The expected text was recorded against the index-loop versions.
+#[test]
+fn std_loop_helpers_keep_early_exits_and_edge_cases() {
+    let (result, stdout) = run_main_i32_with_stdout(
+        r#"
+import std.list.*
+import std.string.*
+import std.map.*
+import std.option.*
+
+fun show: (label: String, body: String) -> () = {
+    ("[" + label + "] " + body) |> println
+}
+
+fun flag: (b: Boolean) -> String = {
+    b then { "t" } else { "f" }
+}
+
+fun show_ints: (xs: List<Int32>) -> String = {
+    (xs map { it |> display }, ",") string_join
+}
+
+fun show_strs: (xs: List<String>) -> String = {
+    (xs, "|") string_join
+}
+
+fun probe: (x: Int32) -> Boolean = {
+    ("probe " + (x |> display)) |> println
+    x == 2
+}
+
+fun probe_positive: (x: Int32) -> Boolean = {
+    ("positive " + (x |> display)) |> println
+    x > 0
+}
+
+fun show_smap: (m: StringMap<String>) -> String = {
+    m match {
+        StringMap { keys, values } => {
+            ((keys, ",") string_join) + "=" + ((values, ",") string_join)
+        }
+    }
+}
+
+fun show_imap: (m: IntMap<String>) -> String = {
+    m match {
+        IntMap { keys, values } => {
+            ((keys map { it |> display }, ",") string_join) + "=" + ((values, ",") string_join)
+        }
+    }
+}
+
+fun two_smap: () -> StringMap<String> = {
+    val m0: StringMap<String> = () smap_empty
+    ((m0, "a", "x") smap_put, "b", "y") smap_put
+}
+
+fun two_imap: () -> IntMap<String> = {
+    val m0: IntMap<String> = () imap_empty
+    ((m0, 1, "x") imap_put, 2, "y") imap_put
+}
+
+fun no_ints: () -> List<Int32> = {
+    []
+}
+
+fun no_smap: () -> StringMap<String> = {
+    () smap_empty
+}
+
+fun no_imap: () -> IntMap<String> = {
+    () imap_empty
+}
+
+export fun main: () -> Int32 = {
+    ("any_probe_stops", ([1, 2, 3, 4], probe) list_any |> flag) show
+    ("any_probe_none", ([5, 6], probe) list_any |> flag) show
+    ("all_probe_stops", ([3, 0, 4, 5], probe_positive) list_all |> flag) show
+    ("all_probe_full", ([3, 4], probe_positive) list_all |> flag) show
+    ("find_probe_stops", (([9, 2, 2, 7], probe) list_find, -1) option_unwrap_or |> display) show
+    ("find_probe_none", (([8, 9], probe) list_find, -1) option_unwrap_or |> display) show
+    ("any_empty", ((() no_ints), probe) list_any |> flag) show
+    ("all_empty", ((() no_ints), probe) list_all |> flag) show
+    ("find_empty", (((() no_ints), probe) list_find, -1) option_unwrap_or |> display) show
+    ("find_dup", (([4, 4, 9], |x| x > 3) list_find, -1) option_unwrap_or |> display) show
+    ("find_single_hit", (([5], |x| x > 3) list_find, -1) option_unwrap_or |> display) show
+    ("find_single_miss", (([1], |x| x > 3) list_find, -1) option_unwrap_or |> display) show
+    ("take_exact", ([1, 2, 3], 3) list_take |> show_ints) show
+    ("take_one", ([7], 1) list_take |> show_ints) show
+    ("take_empty", ((() no_ints), 2) list_take |> show_ints) show
+    ("take_one_of_many", ([1, 2, 3], 1) list_take |> show_ints) show
+    ("drop_zero", ([1, 2, 3], 0) list_drop |> show_ints) show
+    ("drop_over", ([1, 2, 3], 9) list_drop |> show_ints) show
+    ("drop_empty", ((() no_ints), 2) list_drop |> show_ints) show
+    ("drop_last", ([1, 2, 3], 2) list_drop |> show_ints) show
+    ("enum_empty", (((() no_ints), 4) list_enumerate_from, 0, |acc, e| acc + 1) fold |> display) show
+    ("enum_neg_start", (([7, 8], -3) list_enumerate_from, 0, |acc, e| acc * 100 + e.index * 10 + e.value) fold |> display) show
+    ("zip_equal", ([1, 2], ["a", "b"], |n, s| (n display) + s) list_zip_with |> show_strs) show
+    ("zip_both_empty", ((() no_ints), (() no_ints), |a, b| a + b) list_zip_with |> show_ints) show
+    ("zip_one", ([4], [5, 6], |a, b| a * b) list_zip_with |> show_ints) show
+
+    ("repeat_empty_text", ("", 3) string_repeat) show
+    ("repeat_wide", ("é", 2) string_repeat) show
+    ("replace_start", ("--a", "-", "+") string_replace) show
+    ("replace_end", ("a--", "-", "+") string_replace) show
+    ("replace_drop", ("a-b", "-", "") string_replace) show
+    ("replace_empty_source", ("", "-", "+") string_replace) show
+    ("replace_long_target", ("ab", "abc", "+") string_replace) show
+    ("replace_target_in_replacement", ("a-b", "-", "--") string_replace) show
+    ("words_empty", "" |> string_words |> show_strs) show
+    ("words_count_empty", "" |> string_words |> list_length |> display) show
+    ("words_blank", " \t\r\n " |> string_words |> list_length |> display) show
+    ("words_edges", "  a b  " |> string_words |> show_strs) show
+    ("words_crlf", "a\r\nb\r\n" |> string_words |> show_strs) show
+    ("words_tab_run", "a\t\t\tb" |> string_words |> show_strs) show
+    ("words_wide", "héllo wörld" |> string_words |> show_strs) show
+        ("words_count", " a b  c\td\n" |> string_words |> list_length |> display) show
+
+    ("pad_left_empty_text", ("", 3, "ab") string_pad_left) show
+    ("pad_left_cut", ("a", 3, "xyz") string_pad_left) show
+    ("pad_left_narrow", ("abcd", 2, "0") string_pad_left) show
+    ("pad_right_empty_text", ("", 3, "ab") string_pad_right) show
+    ("pad_right_cut", ("a", 3, "xyz") string_pad_right) show
+    ("pad_right_narrow", ("abcd", 2, "0") string_pad_right) show
+    ("pad_right_one", ("a", 2, "-") string_pad_right) show
+    ("pad_left_wide_text", ("é", 4, "-") string_pad_left) show
+
+    ("smap_empty_get", (((() no_smap), "a") smap_get, "?") option_unwrap_or) show
+    ("smap_empty_contains", ((() no_smap), "a") smap_contains |> flag) show
+    ("smap_empty_remove", ((() no_smap), "a") smap_remove |> show_smap) show
+    ("smap_empty_put", ((() no_smap), "a", "x") smap_put |> show_smap) show
+    ("smap_two_get_first", (((() two_smap), "a") smap_get, "?") option_unwrap_or) show
+    ("smap_two_get_last", (((() two_smap), "b") smap_get, "?") option_unwrap_or) show
+    ("smap_two_contains_first", ((() two_smap), "a") smap_contains |> flag) show
+    ("smap_two_remove_first", ((() two_smap), "a") smap_remove |> show_smap) show
+    ("smap_two_remove_last", ((() two_smap), "b") smap_remove |> show_smap) show
+    ("smap_two_put_first", ((() two_smap), "a", "z") smap_put |> show_smap) show
+    ("smap_two_put_last", ((() two_smap), "b", "z") smap_put |> show_smap) show
+    ("smap_two_put_new", ((() two_smap), "c", "z") smap_put |> show_smap) show
+    ("smap_one_put_same", ((((() no_smap), "a", "x") smap_put), "a", "z") smap_put |> show_smap) show
+    ("smap_one_remove_other", ((((() no_smap), "a", "x") smap_put), "b") smap_remove |> show_smap) show
+    ("imap_empty_get", (((() no_imap), 1) imap_get, "?") option_unwrap_or) show
+    ("imap_empty_contains", ((() no_imap), 1) imap_contains |> flag) show
+    ("imap_empty_remove", ((() no_imap), 1) imap_remove |> show_imap) show
+    ("imap_empty_put", ((() no_imap), 1, "x") imap_put |> show_imap) show
+    ("imap_two_get_first", (((() two_imap), 1) imap_get, "?") option_unwrap_or) show
+    ("imap_two_get_last", (((() two_imap), 2) imap_get, "?") option_unwrap_or) show
+    ("imap_two_contains_first", ((() two_imap), 1) imap_contains |> flag) show
+    ("imap_two_remove_first", ((() two_imap), 1) imap_remove |> show_imap) show
+    ("imap_two_remove_last", ((() two_imap), 2) imap_remove |> show_imap) show
+    ("imap_two_put_first", ((() two_imap), 1, "z") imap_put |> show_imap) show
+    ("imap_two_put_last", ((() two_imap), 2, "z") imap_put |> show_imap) show
+    ("imap_two_put_new", ((() two_imap), 3, "z") imap_put |> show_imap) show
+    ("imap_one_put_same", ((((() no_imap), 1, "x") imap_put), 1, "z") imap_put |> show_imap) show
+    ("imap_one_remove_other", ((((() no_imap), 1, "x") imap_put), 2) imap_remove |> show_imap) show
+    0
+}
+"#,
+    );
+    assert_eq!(result, 0);
+    let expected = [
+        "probe 1",
+        "probe 2",
+        "[any_probe_stops] t",
+        "probe 5",
+        "probe 6",
+        "[any_probe_none] f",
+        "positive 3",
+        "positive 0",
+        "[all_probe_stops] f",
+        "positive 3",
+        "positive 4",
+        "[all_probe_full] t",
+        "probe 9",
+        "probe 2",
+        "[find_probe_stops] 2",
+        "probe 8",
+        "probe 9",
+        "[find_probe_none] -1",
+        "[any_empty] f",
+        "[all_empty] t",
+        "[find_empty] -1",
+        "[find_dup] 4",
+        "[find_single_hit] 5",
+        "[find_single_miss] -1",
+        "[take_exact] 1,2,3",
+        "[take_one] 7",
+        "[take_empty] ",
+        "[take_one_of_many] 1",
+        "[drop_zero] 1,2,3",
+        "[drop_over] ",
+        "[drop_empty] ",
+        "[drop_last] 3",
+        "[enum_empty] 0",
+        "[enum_neg_start] -2312",
+        "[zip_equal] 1a|2b",
+        "[zip_both_empty] ",
+        "[zip_one] 20",
+        "[repeat_empty_text] ",
+        "[repeat_wide] éé",
+        "[replace_start] ++a",
+        "[replace_end] a++",
+        "[replace_drop] ab",
+        "[replace_empty_source] ",
+        "[replace_long_target] ab",
+        "[replace_target_in_replacement] a--b",
+        "[words_empty] ",
+        "[words_count_empty] 0",
+        "[words_blank] 0",
+        "[words_edges] a|b",
+        "[words_crlf] a|b",
+        "[words_tab_run] a|b",
+        "[words_wide] héllo|wörld",
+        "[words_count] 4",
+        "[pad_left_empty_text] aba",
+        "[pad_left_cut] xya",
+        "[pad_left_narrow] abcd",
+        "[pad_right_empty_text] aba",
+        "[pad_right_cut] axy",
+        "[pad_right_narrow] abcd",
+        "[pad_right_one] a-",
+        "[pad_left_wide_text] --é",
+        "[smap_empty_get] ?",
+        "[smap_empty_contains] f",
+        "[smap_empty_remove] =",
+        "[smap_empty_put] a=x",
+        "[smap_two_get_first] x",
+        "[smap_two_get_last] y",
+        "[smap_two_contains_first] t",
+        "[smap_two_remove_first] b=y",
+        "[smap_two_remove_last] a=x",
+        "[smap_two_put_first] a,b=z,y",
+        "[smap_two_put_last] a,b=x,z",
+        "[smap_two_put_new] a,b,c=x,y,z",
+        "[smap_one_put_same] a=z",
+        "[smap_one_remove_other] a=x",
+        "[imap_empty_get] ?",
+        "[imap_empty_contains] f",
+        "[imap_empty_remove] =",
+        "[imap_empty_put] 1=x",
+        "[imap_two_get_first] x",
+        "[imap_two_get_last] y",
+        "[imap_two_contains_first] t",
+        "[imap_two_remove_first] 2=y",
+        "[imap_two_remove_last] 1=x",
+        "[imap_two_put_first] 1,2=z,y",
+        "[imap_two_put_last] 1,2=x,z",
+        "[imap_two_put_new] 1,2,3=x,y,z",
+        "[imap_one_put_same] 1=z",
+        "[imap_one_remove_other] 1=x",
+    ];
+    let expected: String = expected.iter().map(|line| format!("{line}\n")).collect();
+    assert_eq!(stdout, expected);
+}
+
 // ---------------------------------------------------------------------------
 // std.prelude: `until`
 // ---------------------------------------------------------------------------

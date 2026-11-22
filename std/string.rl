@@ -13,19 +13,7 @@ pub fun string_non_empty: (s: String) -> Boolean = {
 }
 
 pub fun string_repeat: (s: String, count: Int32) -> String = {
-    count <= 0 then {
-        ""
-    } else {
-        s { |chunk|
-            mut val parts: List<String> = []
-            mut val i = 0
-            i < count while {
-                parts = (parts, chunk) list_append
-                i = i + 1
-            }
-            (parts, "") string_join
-        }
-    }
+    ([0..count] map { s }, "") string_join
 }
 
 pub fun string_join_simple: (parts: List<String>, sep: String) -> String = {
@@ -57,80 +45,46 @@ pub fun string_lines: (s: String) -> List<String> = {
 }
 
 pub fun string_words: (s: String) -> List<String> = {
-    s { |text|
-        val len = text |> string_length
-        mut val words: List<String> = []
-        mut val i = 0
-        i < len while {
-            mut val skipping = true
-            (i < len) && skipping while {
-                val b = (text, i) string_byte_at ?? -1
-                ((b == 32) || (b == 9) || (b == 10) || (b == 13)) then {
-                    i = i + 1
-                } else {
-                    skipping = false
-                }
-            }
-            i < len then {
-                val start = i
-                mut val scanning = true
-                (i < len) && scanning while {
-                    val b = (text, i) string_byte_at ?? -1
-                    ((b == 32) || (b == 9) || (b == 10) || (b == 13)) then {
-                        scanning = false
-                    } else {
-                        i = i + 1
-                    }
-                }
-                val word = (text, start, i) string_slice ?? ""
-                words = (words, word) list_append
-            }
-        }
-        words
+    ((((s, "\t", " ") string_replace, "\n", " ") string_replace, "\r", " ") string_replace, " ") string_split filter {
+        it.length > 0
     }
 }
 
 pub fun string_replace: (s: String, target: String, replacement: String) -> String = {
-    (s, target) { |source, needle|
-        (needle |> string_is_empty) then {
-            source
-        } else {
-            ((source, needle) string_split, replacement) string_join
-        }
+    (target.length == 0) then {
+        s
+    } else {
+        ((s, target) string_split, replacement) string_join
     }
 }
 
 pub fun string_pad_left: (s: String, width: Int32, pad: String) -> String = {
-    (s, pad) { |text, pad_str|
-        val len = text |> string_length
-        val pad_len = pad_str |> string_length
-        (len >= width) || (pad_len <= 0) then {
-            text
-        } else {
-            val needed = width - len
-            val reps = (needed + pad_len - 1) / pad_len
-            val prefix = ((pad_str, reps) string_repeat) { |full_pad|
-                (full_pad, 0, needed) string_slice ?? full_pad
-            }
-            prefix + text
+    val len = s.length
+    val pad_len = pad.length
+    (len >= width) || (pad_len <= 0) then {
+        s
+    } else {
+        val needed = width - len
+        val reps = (needed + pad_len - 1) / pad_len
+        val prefix = ((pad, reps) string_repeat) { |full_pad|
+            (full_pad, 0, needed) string_slice ?? full_pad
         }
+        prefix + s
     }
 }
 
 pub fun string_pad_right: (s: String, width: Int32, pad: String) -> String = {
-    (s, pad) { |text, pad_str|
-        val len = text |> string_length
-        val pad_len = pad_str |> string_length
-        (len >= width) || (pad_len <= 0) then {
-            text
-        } else {
-            val needed = width - len
-            val reps = (needed + pad_len - 1) / pad_len
-            val suffix = ((pad_str, reps) string_repeat) { |full_pad|
-                (full_pad, 0, needed) string_slice ?? full_pad
-            }
-            text + suffix
+    val len = s.length
+    val pad_len = pad.length
+    (len >= width) || (pad_len <= 0) then {
+        s
+    } else {
+        val needed = width - len
+        val reps = (needed + pad_len - 1) / pad_len
+        val suffix = ((pad, reps) string_repeat) { |full_pad|
+            (full_pad, 0, needed) string_slice ?? full_pad
         }
+        s + suffix
     }
 }
 

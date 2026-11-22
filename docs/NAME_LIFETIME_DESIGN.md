@@ -636,6 +636,52 @@ needs a wrapper. What that style gives up is leaving early, and, where a result
 list is built, a copy on each append. `fold`, `map`, and `filter` are compiler
 builtins and are not written in Restrict.
 
+### Rewriting the index loops of `std/` with verbs (2026-11-22)
+
+With names counted by place and `length` as a fact, the whole-body scopes were
+removed: all 7 in `std/list.rl`, 4 of the 7 in `std/string.rl`, and 3 in
+`std/map.rl`. Behavior is unchanged and pinned by two tests written against the
+old code, one of which records the order of predicate calls so that an early
+exit cannot silently become a full traversal.
+
+| Form used | Functions |
+|---|---|
+| `map` or `filter` over a `Range` | `list_take`, `list_drop`, `list_enumerate_from`, `list_zip_with`, `string_repeat`, the replace and remove branches of `smap_put`/`imap_put`/`smap_remove`/`imap_remove` |
+| a chain of verbs | `string_words` (replace the other whitespace by spaces, split, drop empty parts) |
+| the wrapper removed, `.length` facts | `string_replace`, `string_pad_left`, `string_pad_right` |
+| the `while` kept, the wrapper removed | `list_any`, `list_all`, `list_find`, the find loops of `std/map.rl` |
+| the wrapper kept | `string_lines`, `string_to_upper_ascii`, `string_to_lower_ascii`, the key in `smap_put` |
+
+Findings:
+
+- **`until` is quadratic in what its block captures.** Each pass promotes the
+  `step` closure at several scope exits, and a function value is treated as a
+  type whose contents are not visible, so the closure and everything it
+  captured are copied each time. A search with `until` over a list captured by
+  the block is O(n²): building a 50-entry map with an `until`-based find took
+  125 ms against 6 ms with a `while` loop. `until` was therefore not used in
+  `std/`. The cause is the conservative "updatable" default for function types
+  in the scope-lifetime code (`type_may_hold_updatable_pointers`); turning it
+  off passes the whole test suite.
+- **`until` cannot stop with a different value.** The block can say `None`,
+  which stops with the state it received, but it cannot hand back a value it
+  found; a search has to store the hit and run one more pass.
+- **The missing verb is an early-exit search.** A verb like Kotlin's
+  `indexOfFirst` or `firstOrNull` would make `list_find`, `list_any`,
+  `list_all`, and the eight find loops of `std/map.rl` natural. A `fold` over
+  the whole list gives the same results and the same order of predicate
+  calls, but visits every element (12 times slower for a hit at the front of
+  300 elements). `return@fold` and `return@map` were not needed anywhere.
+- **Verbs cost size and time today.** Each `map` or `filter` block is a closure
+  of its own: a program calling every rewritten helper grew from 85,316 to
+  91,082 bytes in a release build, and `take`, `drop`, and `enumerate_from`
+  became 1.2 to 1.5 times slower. `list_find` became up to 2.1 times slower,
+  because it opens a scope for each element to read it twice. `string_words`
+  became 5 times faster with a quarter of the peak memory.
+- **No verb maps over the bytes of a string.** The ASCII case conversions
+  read `text` at three places and keep their scope; a version over
+  `[0..len]` with slices changes the result for multi-byte text.
+
 ## 8. Order of work
 
 This is a proposal, not a commitment.
@@ -651,7 +697,8 @@ This is a proposal, not a commitment.
    including arrays of heap values updated in place.
 3. Close the remaining exceptions: arrays, `mut val`, program-defined enums,
    and scalar facts (Section 2, points 14 to 17).
-4. Rewrite the index loops of the standard library with verbs.
+4. Rewrite the index loops of the standard library with verbs. Done where a
+   verb fits; see Section 7 for what is missing.
 5. Measure where copying costs, with the existing benchmark tooling.
 6. Add the guaranteed optimizations, starting with in-place append to
    accumulators.

@@ -403,14 +403,19 @@ be called.
   evaluated, so `items[items.length - 1]` is valid. One order dependence remains
   in the implementation: a name whose type is still being inferred is used
   where it is checked.
-- **A loop condition that reads its own state.** Under points 14 and 15 the
-  common loop `(phase != Phase::Done) while { phase = phase match { ... } }` is
-  rejected: the condition reads `phase`, and the body reads it again before it
-  assigns it. So is `(text != "aaaa") while { text = text + "a" }`. The
-  workaround is `(true) while { phase = phase { |p| (p == Phase::Done) then {
-  break }; ... } }`. A comparison creates no second name for the value, which
-  is what point 14 is meant to prevent, so whether a comparison should count
-  as a read is open.
+- **A loop condition that reads its own state.** Settled without an exception
+  (2026-11-22). Under points 14 and 15 the loop
+  `(phase != Phase::Done) while { phase = phase match { ... } }` is rejected:
+  the condition reads `phase`, and the body reads it again before it assigns
+  it. Making a comparison not count as a read was considered and not chosen,
+  because it adds an exception to the name rule. The state is carried as a
+  received name instead, by the library verb `until` in `std.prelude`: the
+  block receives the state and returns `Some(next)` to continue or `None` to
+  stop, as Kotlin's `generateSequence` and Rust's `successors` do. A form that
+  took the stop condition as a second lambda argument was considered and not
+  chosen, because a lambda between the value and the verb breaks the OSV
+  order. Stopping a traversal of a list early, Kotlin's `for ... break`, has no
+  verb yet.
 - **A never-reassigned `mut val`.** Whether a `mut val` that is never assigned
   is itself an error is open.
 - **Resource details.** Whether a function may return a resource it received,

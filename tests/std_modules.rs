@@ -43,6 +43,16 @@ fn compile_with_std_to_wasm_options(
     profile: WasmTargetProfile,
     opt_level: WasmOptimizationLevel,
 ) -> Result<Vec<u8>, String> {
+    compile_with_std_to_wasm_sized(source, base_dir, profile, opt_level, None)
+}
+
+fn compile_with_std_to_wasm_sized(
+    source: &str,
+    base_dir: Option<&std::path::Path>,
+    profile: WasmTargetProfile,
+    opt_level: WasmOptimizationLevel,
+    arena_bytes: Option<u32>,
+) -> Result<Vec<u8>, String> {
     let program = parse_complete(source);
     let resolved = resolve_program_imports_with_base_dir(program, base_dir)
         .map_err(|err| format!("Module resolution error: {err}"))?;
@@ -58,6 +68,11 @@ fn compile_with_std_to_wasm_options(
     let mut codegen = WasmCodeGen::new()
         .with_target_profile(profile)
         .with_optimization_level(opt_level);
+    if let Some(bytes) = arena_bytes {
+        codegen = codegen
+            .with_arena_size_bytes(bytes)
+            .map_err(|err| format!("Arena size error: {err}"))?;
+    }
     let checked_ir =
         build_checked_ir(&resolved, &checker).map_err(|e| format!("Checked IR error: {e:?}"))?;
     let wat = codegen
@@ -164,6 +179,23 @@ fn instantiate_wasm(wasm: &[u8]) -> (Store<CapturedIo>, Instance) {
 
 fn run_main_i32(source: &str) -> i32 {
     let wasm = compile_with_std_to_wasm(source);
+    let (mut store, instance) = instantiate_wasm(&wasm);
+    let main_fn = instance
+        .get_typed_func::<(), i32>(&store, "main")
+        .expect("main() -> Int32 should be exported");
+    main_fn.call(&mut store, ()).expect("main should execute")
+}
+
+fn run_main_i32_arena(source: &str, arena_bytes: u32) -> i32 {
+    let outside_repo = std::env::temp_dir();
+    let wasm = compile_with_std_to_wasm_sized(
+        source,
+        Some(&outside_repo),
+        WasmTargetProfile::WasiP1,
+        WasmOptimizationLevel::None,
+        Some(arena_bytes),
+    )
+    .unwrap_or_else(|err| panic!("compilation failed: {err}\n\nsource:\n{source}"));
     let (mut store, instance) = instantiate_wasm(&wasm);
     let main_fn = instance
         .get_typed_func::<(), i32>(&store, "main")
@@ -1403,4 +1435,384 @@ export fun main: () -> Int32 = {
     ];
     let expected: String = expected.iter().map(|line| format!("{line}\n")).collect();
     assert_eq!(stdout, expected);
+}
+
+// ---------------------------------------------------------------------------
+// std.prelude: `until`
+// ---------------------------------------------------------------------------
+
+const UNTIL_DECLARATIONS: &str = r#"
+enum Phase { Start, Middle, Done }
+record Machine { phase: Phase, steps: Int32 }
+record Walk { n: Int32, steps: Int32 }
+"#;
+
+// The three programs of the design, packed into one result:
+// steps * 10000 + length * 1000 + walk steps.
+fn until_three_programs(import_line: &str) -> String {
+    format!(
+        r#"
+{import_line}
+{UNTIL_DECLARATIONS}
+export fun main: () -> Int32 = {{
+    val start = Machine {{ phase: Phase::Start, steps: 0 }}
+    val final = start until {{ |m|
+        m.phase match {{
+            Phase::Start => {{ (Machine {{ phase: Phase::Middle, steps: m.steps + 1 }}) Option::Some }}
+            Phase::Middle => {{ (Machine {{ phase: Phase::Done, steps: m.steps + 1 }}) Option::Some }}
+            Phase::Done => {{ Option::None }}
+        }}
+    }}
+    val text = "a" until {{
+        (it == "aaaa") then {{ Option::None }} else {{ (it + "a") Option::Some }}
+    }}
+    val walk = Walk {{ n: 27, steps: 0 }}
+        |> until {{ |w|
+            (w.n == 1) then {{ Option::None }} else {{
+                val next = ((w.n % 2) == 0) then {{ w.n / 2 }} else {{ w.n * 3 + 1 }}
+                (Walk {{ n: next, steps: w.steps + 1 }}) Option::Some
+            }}
+        }}
+    final.steps * 10000 + text.length * 1000 + walk.steps
+}}
+"#
+    )
+}
+
+#[test]
+fn until_runs_the_three_design_programs_through_a_glob_import() {
+    // steps 2, length 4, Collatz steps for 27 is 111.
+    assert_eq!(
+        run_main_i32(&until_three_programs("import std.prelude.*")),
+        24111
+    );
+}
+
+#[test]
+fn until_runs_the_three_design_programs_through_a_named_import() {
+    assert_eq!(
+        run_main_i32(&until_three_programs("import std.prelude.{until}")),
+        24111
+    );
+}
+
+#[test]
+fn until_carries_an_int32_state() {
+    let result = run_main_i32(
+        r#"
+import std.prelude.*
+
+export fun main: () -> Int32 = {
+    0 until {
+        (it == 10) then { Option::None } else { (it + 1) Option::Some }
+    }
+}
+"#,
+    );
+    assert_eq!(result, 10);
+}
+
+#[test]
+fn until_carries_a_string_state() {
+    let result = run_main_i32(
+        r#"
+import std.prelude.*
+
+export fun main: () -> Int32 = {
+    val text = "" until {
+        (it.length == 6) then { Option::None } else { (it + "ab") Option::Some }
+    }
+    text.length
+}
+"#,
+    );
+    assert_eq!(result, 6);
+}
+
+#[test]
+fn until_carries_a_record_state_with_a_string_field() {
+    let result = run_main_i32(
+        r#"
+import std.prelude.*
+
+record Tag { label: String, count: Int32 }
+
+export fun main: () -> Int32 = {
+    val tag = Tag { label: "t", count: 0 } until { |t|
+        (t.count == 4) then { Option::None } else {
+            (Tag { label: t.label + "x", count: t.count + 1 }) Option::Some
+        }
+    }
+    tag.count * 10 + tag.label.length
+}
+"#,
+    );
+    // count 4, label "txxxx" has 5 bytes.
+    assert_eq!(result, 45);
+}
+
+#[test]
+fn until_carries_a_list_state() {
+    let result = run_main_i32(
+        r#"
+import std.prelude.*
+import std.list.*
+
+export fun main: () -> Int32 = {
+    val numbers: List<Int32> = []
+    val grown = numbers until { |xs|
+        (xs.length == 5) then { Option::None } else {
+            ((xs, xs.length * 2) list_append) Option::Some
+        }
+    }
+    grown.length * 100 + grown[4]
+}
+"#,
+    );
+    // [0, 2, 4, 6, 8]
+    assert_eq!(result, 508);
+}
+
+#[test]
+fn until_carries_an_enum_state() {
+    let result = run_main_i32(
+        r#"
+import std.prelude.*
+
+enum Light { Red, Green, Yellow }
+
+export fun main: () -> Int32 = {
+    val light = Light::Red until { |l|
+        l match {
+            Light::Red => { (Light::Green) Option::Some }
+            Light::Green => { (Light::Yellow) Option::Some }
+            Light::Yellow => { Option::None }
+        }
+    }
+    light match {
+        Light::Red => { 1 }
+        Light::Green => { 2 }
+        Light::Yellow => { 3 }
+    }
+}
+"#,
+    );
+    assert_eq!(result, 3);
+}
+
+#[test]
+fn until_carries_an_option_string_state() {
+    let result = run_main_i32(
+        r#"
+import std.prelude.*
+
+export fun main: () -> Int32 = {
+    val empty: Option<String> = () Option::None
+    val maybe = empty until { |o|
+        o match {
+            None => { (("x") Option::Some) Option::Some }
+            Some(s) => {
+                (s.length == 3) then { Option::None } else {
+                    ((s + "x") Option::Some) Option::Some
+                }
+            }
+        }
+    }
+    maybe match {
+        Some(s) => { s.length }
+        None => { -100 }
+    }
+}
+"#,
+    );
+    assert_eq!(result, 3);
+}
+
+#[test]
+fn until_returns_the_initial_state_when_the_first_pass_ends_the_loop() {
+    let result = run_main_i32(
+        r#"
+import std.prelude.*
+
+record Counter { value: Int32 }
+
+export fun main: () -> Int32 = {
+    val initial = Counter { value: 7 }
+    val same = initial until { |c| Option::None }
+    val text = "kept" until { Option::None }
+    same.value * 100 + text.length
+}
+"#,
+    );
+    assert_eq!(result, 704);
+}
+
+#[test]
+fn until_block_reads_outer_immutable_names_on_every_pass() {
+    let result = run_main_i32(
+        r#"
+import std.prelude.*
+
+record Limits { low: Int32, high: Int32 }
+
+export fun main: () -> Int32 = {
+    val suffix = "ab"
+    val limit = 5
+    val limits = Limits { low: 1, high: 20 }
+    val text = "" until { |s|
+        (s.length >= 2 * limit) then { Option::None } else { (s + suffix) Option::Some }
+    }
+    // `limits` is a record that is read on every pass.
+    val total = limits.low until { |n|
+        (n >= limits.high) then { Option::None } else { (n + limits.low + 1) Option::Some }
+    }
+    text.length * 100 + total
+}
+"#,
+    );
+    // text grows 2 per pass until its length reaches 10; total is 1, 3, ..., 21.
+    assert_eq!(result, 1021);
+}
+
+#[test]
+fn until_state_survives_scope_reclamation_over_thousands_of_garbage_passes() {
+    // Every pass builds throwaway strings and a throwaway record, and the
+    // state is a String that must stay intact through every reclamation.
+    let result = run_main_i32_arena(
+        r#"
+import std.prelude.*
+
+record Pass { n: Int32, text: String }
+
+export fun main: () -> Int32 = {
+    val last = Pass { n: 0, text: "start" } until { |p|
+        val junk = ("garbage-" + (p.n |> display)) + "-more-garbage-text"
+        val other = Pass { n: p.n, text: junk { it + it } }
+        (p.n == 3000) then { Option::None } else {
+            (Pass { n: p.n + 1, text: (p.text.length > 40) then { "reset" } else { p.text + "." } }) Option::Some
+        }
+    }
+    last.n * 100 + last.text.length
+}
+"#,
+        4096,
+    );
+    // After 3000 transitions the text has gone through 81 full cycles of 37
+    // (5 characters, 36 appended dots, then "reset") and 3 more appends: 8.
+    assert_eq!(result, 300_008);
+}
+
+#[test]
+fn until_runs_inside_fold_and_fold_runs_inside_the_until_block() {
+    let result = run_main_i32(
+        r#"
+import std.prelude.*
+
+export fun main: () -> Int32 = {
+    // until inside fold: each element counts up to itself.
+    val outer = ([1, 2, 3], 0) fold { |sum, x|
+        val reached = 0 until { |n|
+            (n == x) then { Option::None } else { (n + 1) Option::Some }
+        }
+        sum + reached
+    }
+    // fold inside until: the state grows by the sum of a small list.
+    val inner = 0 until { |n|
+        val step = ([1, 2], 0) fold { |a, b| a + b }
+        (n >= 10) then { Option::None } else { (n + step) Option::Some }
+    }
+    outer * 100 + inner
+}
+"#,
+    );
+    // outer = 6; inner goes 0, 3, 6, 9, 12.
+    assert_eq!(result, 612);
+}
+
+#[test]
+fn until_is_callable_from_a_generic_function_at_two_types() {
+    let result = run_main_i32(
+        r#"
+import std.prelude.*
+
+fun settle: <T>(start: T, next: T -> Option<T>) -> T = {
+    (start, next) until
+}
+
+export fun main: () -> Int32 = {
+    val n = (0, { |x| (x == 6) then { Option::None } else { (x + 2) Option::Some } }) settle
+    val s = ("", { |x| (x.length == 4) then { Option::None } else { (x + "z") Option::Some } }) settle
+    n * 10 + s.length
+}
+"#,
+    );
+    assert_eq!(result, 64);
+}
+
+#[test]
+fn until_labelled_return_gives_the_block_the_next_state() {
+    // `return@until value` leaves the block with `value`, an Option<S>, exactly
+    // as the block's last expression would.
+    let result = run_main_i32(
+        r#"
+import std.prelude.*
+
+export fun main: () -> Int32 = {
+    val n = 0 until { |x|
+        (x >= 5) then { return@until Option::None }
+        (x == 2) then { return@until (10) Option::Some }
+        (x + 1) Option::Some
+    }
+    val text = "" until { |s|
+        (s.length == 3) then { return@until Option::None }
+        (s + "q") Option::Some
+    }
+    n * 10 + text.length
+}
+"#,
+    );
+    // 0 -> 1 -> 2 -> 10 by the labelled Some, then 10 ends the loop.
+    assert_eq!(result, 103);
+}
+
+fn until_rejection(source: &str) -> String {
+    let outside_repo = std::env::temp_dir();
+    match compile_with_std_to_wasm_profile(source, Some(&outside_repo), WasmTargetProfile::WasiP1) {
+        Ok(_) => panic!("program should be rejected:\n{source}"),
+        Err(err) => err,
+    }
+}
+
+#[test]
+fn until_rejects_a_block_that_returns_the_state_instead_of_an_option() {
+    let err = until_rejection(
+        r#"
+import std.prelude.*
+
+export fun main: () -> Int32 = {
+    5 until { it + 1 }
+}
+"#,
+    );
+    assert!(
+        err.contains("Type mismatch: expected Option<Int32>, found Int32"),
+        "unexpected message: {err}"
+    );
+}
+
+#[test]
+fn until_rejects_a_some_of_another_type_than_the_initial_state() {
+    let err = until_rejection(
+        r#"
+import std.prelude.*
+
+export fun main: () -> Int32 = {
+    5 until { ("x") Option::Some }
+}
+"#,
+    );
+    assert!(
+        err.contains("Type mismatch: expected Int32, found String"),
+        "unexpected message: {err}"
+    );
 }

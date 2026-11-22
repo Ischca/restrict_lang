@@ -1576,6 +1576,11 @@ names
   condition that reads it while the body does not assign it.
 - To read the value several times, open a scope from it; the scope may assign
   the result back: `seen = seen { |s| ... }`.
+- A loop that checks its state and then updates it carries the state as a
+  received name instead of in a `mut val`: `start until { |s| ... }`
+  (`std.prelude`, Section 14.4). `(text != "aaaa") while { text = text + "a" }`
+  is an error, because the condition reads `text` and the body reads it again
+  before assigning it.
 - A lambda expression that captures such a `mut val` reads it where the lambda
   is written.
 
@@ -2389,7 +2394,13 @@ as the host-visible export name. Names that the runtime uses internally
 ### 14.4 Bundled Standard Library Modules (`std.*`)
 Programs may import bundled pure-Restrict modules via `import std.<module>.*`,
 `import std.<module>.{...}`, or `import std.<module>`:
-- `std.prelude`: `identity_val`, `bool_xor`, `bool_implies`, `bool_to_int`, `eq_int`, `ne_int`, `cmp_int`, `cmp_int64`, `cmp_float`
+- `std.prelude`: `identity_val`, `bool_xor`, `bool_implies`, `bool_to_int`, `eq_int`, `ne_int`, `cmp_int`, `cmp_int64`, `cmp_float`, and the loop verb `until`: `initial until { |state| ... }` runs the block with the current state as a received name; `Some(next)` continues with `next`, and `None` ends the loop and returns the current state. Use it for a loop that checks its state and then updates it, where a `mut val` would have to be read twice (Section 7.4):
+
+  ```rust
+  val text = "a" until {
+      (it == "aaaa") then { Option::None } else { (it + "a") Option::Some }
+  }
+  ```
 - `std.char`: `is_ascii_digit`, `is_ascii_alpha`, `is_ascii_alphanumeric`, `is_ascii_whitespace`, `is_ascii_upper`, `is_ascii_lower`, `to_ascii_upper`, `to_ascii_lower`, `char_digit_value`
 - `std.math`: `clamp`, `signum`, `is_even`, `is_odd`, `gcd`, `lcm`, `abs_i64`, `min_i64`, `max_i64`, `clamp_i64`, `signum_i64`, `clamp_f`, `lerp_f`, `approx_eq_f`
 - `std.option`: `option_or`, `option_unwrap_or_else`, `option_and_then`, `option_ok_or`, `option_flatten`, `option_zip_with`

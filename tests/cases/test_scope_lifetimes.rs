@@ -595,9 +595,8 @@ export fun run: (n: Int32) -> Int32 = {{
 "#
         );
         // Both input elements are one array. No pass changes it, so each pass
-        // sees "initial" in it and "new value" in its own update. The array and
-        // the pass's new String must remain live for the next iteration even
-        // when only $iter_list retains the array.
+        // sees "initial" in it and "new value" in its own update. The input is
+        // older than every pass, so a pass exit leaves it where it is.
         run_in_codegen_modes(&source, 2);
     }
 }
@@ -622,9 +621,11 @@ export fun run: (n: Int32) -> Int32 = {
 }
 "#,
         // The Copy array capture is supported for repeated callbacks. The
-        // branch-local binding is gone; $iter_func is its only surviving root.
-        // The capture is never changed, so `previous` stays 0 and each pass
-        // adds its own item from the new array: 0 + 0 + 7, then 7 + 0 + 8.
+        // branch-local binding is gone; the closure environment holds the
+        // capture, and the closure is older than every pass, so a pass exit
+        // leaves both where they are. The capture is never changed, so
+        // `previous` stays 0 and each pass adds its own item from the new
+        // array: 0 + 0 + 7, then 7 + 0 + 8.
         15,
     );
 }

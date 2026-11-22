@@ -654,15 +654,16 @@ exit cannot silently become a full traversal.
 
 Findings:
 
-- **`until` is quadratic in what its block captures.** Each pass promotes the
-  `step` closure at several scope exits, and a function value is treated as a
-  type whose contents are not visible, so the closure and everything it
-  captured are copied each time. A search with `until` over a list captured by
-  the block is O(n²): building a 50-entry map with an `until`-based find took
-  125 ms against 6 ms with a `while` loop. `until` was therefore not used in
-  `std/`. The cause is the conservative "updatable" default for function types
-  in the scope-lifetime code (`type_may_hold_updatable_pointers`); turning it
-  off passes the whole test suite.
+- **`until` was slow.** Each pass promoted the `step` closure at several scope
+  exits, because a function value was treated as a type whose contents are not
+  visible. Building a 50-entry map with an `until`-based find took 125 ms
+  against 6 ms with a `while` loop in a debug build, so `until` was not used in
+  `std/`. The first report called this quadratic; a later measurement showed
+  the cost per pass is a constant factor, not proportional to the captured
+  data. The conservative default was removed afterwards (2026-11-22), which
+  cut the same program's instruction count from 2.37M to 1.34M; a `while`
+  loop takes 0.20M. The rest is the closure call and the scopes inside the
+  step, each promoting an `Option` result.
 - **`until` cannot stop with a different value.** The block can say `None`,
   which stops with the state it received, but it cannot hand back a value it
   found; a search has to store the hit and run one more pass.

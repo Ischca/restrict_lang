@@ -629,6 +629,85 @@ fn int_list_source() -> String {
     )
 }
 
+fn fold_loop_body(source: &str) -> String {
+    let (rest, ast) = parse_program(source).expect("parses");
+    assert!(rest.trim().is_empty());
+    let mut checker = TypeChecker::new();
+    checker.check_program(&ast).expect("typechecks");
+    let checked_ir = build_checked_ir(&ast, &checker).expect("checked IR should build");
+    let wat = WasmCodeGen::new()
+        .with_target_profile(WasmTargetProfile::WasmCore)
+        .generate_checked(&ast, &checked_ir)
+        .expect("generates");
+    let start = wat.find("(func $run ").expect("run is emitted");
+    let end = wat[start + 1..]
+        .find("\n  (func ")
+        .map_or(wat.len(), |at| start + 1 + at);
+    let body = &wat[start..end];
+    let loop_start = body.find("(loop $fold_loop").expect("fold loop");
+    let loop_body = &body[loop_start..];
+    loop_body[..loop_body.find("br $fold_loop").expect("loop branch")].to_string()
+}
+
+#[test]
+fn a_fold_with_a_scalar_accumulator_copies_nothing_however_much_the_reducer_captures() {
+    // The reducer allocates, so each pass takes a checkpoint. It captures a
+    // list and a closure; neither is replaced by a pass, so neither is a root
+    // and the pass exit only moves the cursor back.
+    let source = r#"
+export fun run: (n: Int32) -> Int32 = {
+    val names = ["a", "bb", "ccc"]
+    val bonus = |value: Int32| value + 1
+    val items = [1, 2, 3, 4]
+    (items, 0, |total, value| {
+        val label = "v" + (value |> display)
+        total + (label |> string_length) + ((value) bonus) + ((names[0]) |> string_length)
+    }) fold
+}
+"#;
+    let loop_body = fold_loop_body(source);
+    assert!(
+        !loop_body.contains("call $__restrict_scope$prepare"),
+        "a pass whose roots are all scalars only resets the cursor:\n{loop_body}"
+    );
+    assert!(
+        loop_body.contains("i32.store offset=4"),
+        "the pass exit resets the cursor:\n{loop_body}"
+    );
+}
+
+#[test]
+fn building_a_list_with_fold_costs_a_small_multiple_of_building_it_with_a_loop() {
+    let fold_source = r#"
+export fun run: (n: Int32, m: Int32) -> Int32 = {
+    val items = [0..n] map { it }
+    val built = (items, [0], |acc, x| { (acc, x) list_append }) fold
+    built |> list_length
+}
+"#;
+    let while_source = r#"
+export fun run: (n: Int32, m: Int32) -> Int32 = {
+    val items = [0..n] map { it }
+    mut val built = [0]
+    mut val i = 0
+    (i < n) while {
+        built = (built, items[i]) list_append
+        i = i + 1
+    }
+    built |> list_length
+}
+"#;
+    let by_fold = build_fuel(fold_source, 1600);
+    let by_loop = build_fuel(while_source, 1600);
+    // The reducer is a call through the function table and a loop pass is not,
+    // so fold costs more; copying the list at every pass instead of deferring
+    // costs well over five times as much.
+    assert!(
+        by_fold <= by_loop * 5,
+        "fold took {by_fold} instructions and the loop {by_loop}; fold defers compaction like a loop"
+    );
+}
+
 #[test]
 fn building_a_list_of_strings_costs_a_small_multiple_of_building_a_list_of_ints() {
     let strings = template(

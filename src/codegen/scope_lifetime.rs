@@ -8,50 +8,72 @@
 //! than a scope (below the scope's checkpoint) cannot point at an object
 //! created inside that scope**, so exit code returns an old pointer as it is
 //! and never visits its children. Exit cost depends on the data created in the
-//! scope, not on how much live data surrounds it.
+//! scope, not on how much live data surrounds it. There is no second path for
+//! "objects that may still change": no operation exists that would need one.
 //!
-//! No operation stores a pointer into an *existing* object, so the list of
-//! operations that would break the invariant is empty. In particular `array_set`
-//! (and `array_set_i64`, `array_set_f64`) allocates a new array, copies the
-//! argument into it and stores the new element in the copy; the argument is
-//! never written.
+//! No operation stores a pointer into an *existing* object. In particular
+//! `array_set` (and `array_set_i64`, `array_set_f64`) allocates a new array,
+//! copies the argument into it and stores the new element in the copy; the
+//! argument is never written.
 //!
 //! Everything that stores a pointer writes an object that is still being
 //! initialised in the scope that allocated it, with no scope exit between the
 //! allocation and the store: literals, constructors, `array_set` (the copy it
 //! returns), `list_*`, `string_*`, `range_to_list`, `map`/`filter` output lists
 //! (the callback's own scope has ended before its result is stored), closure
-//! environments (captures are copied at creation), and records and variants.
-//! Host imports write only into buffers allocated for them. `register_resource`
-//! links a new entry to a global list head that is not a heap object and is
-//! unreachable because experimental temporal cleanup fails closed.
+//! environments (the captures are copied when the closure is created, and a
+//! closure body copies them into locals; the checker rejects assignment to a
+//! captured `mut val`), and records and variants. Host imports write only
+//! into buffers allocated for them. `register_resource` links a new entry to a
+//! global list head that is not a heap object, and no generated code calls it.
 //!
-//! [`WasmCodeGen::type_may_hold_updatable_pointers`] is the static form of the
-//! (empty) exception list: it asks whether a value can reach an object that an
-//! operation may modify after creation. Because there is no such operation,
-//! the answer is "yes" only for types whose contents the type does not show: a
-//! closure (its environment is not part of its type), a temporal type, an
-//! unresolved type parameter, and a record whose layout is unknown. Those keep
-//! the older, slower in-place traversal as a conservative default, not because
-//! any operation modifies them. All other types, including an `Array` of heap
-//! values, have a promoter that returns old pointers immediately, and an
-//! immutable binding of such a type is not a root.
+//! # Types the exit code cannot see into
+//!
+//! Every type is handled alike; none is "conservative". A promoter returns an
+//! old pointer at once and copies a new object, then promotes the children
+//! that are new (`child_call`). What a promoter needs is the layout of one
+//! object:
+//!
+//! - a record, enum, `Option`, `Result`, `List`, `Array`, `Range`, `String`
+//!   and a temporal record (a temporal type is the record of its base name at
+//!   run time) have a layout that follows from the type;
+//! - a function value is a closure object `[table index, byte size, captures]`.
+//!   The type does not show the captures, so `generate_scope_helpers` emits
+//!   one promoter that dispatches on the table index and promotes the
+//!   captures with the types recorded in `scope_closures` when the lambda was
+//!   generated. A function value without captures (a thunk) has none;
+//! - a type whose layout the compiler cannot determine (an unresolved type
+//!   parameter, an unknown record, an `Array` without an element type) has no
+//!   promoter: `scope_promoter` returns an error, so a value that must be
+//!   preserved is a compile-time failure, never a guess.
+//!
+//! A binding that is not a root needs no layout at all, so such a type can
+//! appear there without error.
+//!
+//! # Roots
+//!
+//! Only a binding that the scope can reassign to a value it created needs
+//! promotion: a `mut val` of the enclosing function. An immutable binding
+//! points at storage older than the scope and keeps pointing at it, so it is
+//! not a root whatever its type. A variable captured by a closure is not a
+//! root either: the closure body takes it from the environment once and the
+//! checker rejects assigning to it (see `begin_scope_lifetime_if`).
 //!
 //! # Deferred compaction in loops
 //!
-//! A `while` loop whose roots are ordinary values (none can hold an updatable
-//! pointer) does not copy surviving data at every pass. See
-//! [`WasmCodeGen::emit_loop_iteration_end`] for the rule and for the state a
-//! deferred pass leaves behind (live data and garbage mixed between the loop's
-//! mark and the next pass's mark, which is safe because the loop's own exit and
-//! every `break` compact to the loop's mark).
+//! A `while` loop that has roots does not copy surviving data at every pass.
+//! See [`WasmCodeGen::emit_loop_iteration_end`] for the rule and for the state
+//! a deferred pass leaves behind (live data and garbage mixed between the
+//! loop's mark and the next pass's mark, which is safe because the loop's own
+//! exit and every `break` compact to the loop's mark).
 //!
 //! **Anyone adding a runtime operation or generated code that writes a pointer
-//! into an existing object must list it above, update the corresponding list in
-//! `docs/SCOPE_LIFETIME_IMPLEMENTATION.md`, and make
-//! `type_may_hold_updatable_pointers` answer "yes" for every type that can
-//! reach such an object.** Skipping that silently lets a scope
-//! exit reclaim storage that an older object still points to.
+//! into an existing object breaks the invariant above.** Exit code would then
+//! reclaim storage that an older object still points to, and there is no
+//! slower path to fall back on. Such an operation must allocate a new object
+//! instead; if it cannot, a mechanism that visits old objects has to be
+//! designed first, and this comment and `docs/SCOPE_LIFETIME_IMPLEMENTATION.md`
+//! updated with it.
 use super::*;
 
 #[derive(Clone)]
@@ -112,23 +134,23 @@ impl ScopeCheckpoint {
 
 impl WasmCodeGen {
     /// Roots that need a promoter at an exit, with that promoter.
-    fn root_helpers(
+    pub(super) fn root_helpers(
         &mut self,
         scope: &ScopeCheckpoint,
-    ) -> Result<Vec<(String, String, Type)>, CodeGenError> {
+    ) -> Result<Vec<(String, String)>, CodeGenError> {
         let mut helpers = Vec::new();
         for (local, ty) in &scope.roots {
             if let Some(helper) = self.scope_promoter(ty).map_err(|e| {
                 CodeGenError::UnsupportedFeature(format!("scope root {local}: {ty}: {e}"))
             })? {
-                helpers.push((local.clone(), helper, ty.clone()));
+                helpers.push((local.clone(), helper));
             }
         }
         Ok(helpers)
     }
 
-    /// Whether a loop defers compaction: it has roots that need copying and
-    /// none of them can hold an updatable pointer (see the module comment).
+    /// Whether a loop defers compaction: it takes a checkpoint and has roots
+    /// that need copying (see `emit_loop_iteration_end`).
     pub(super) fn loop_defers_compaction(
         &mut self,
         scope: &ScopeCheckpoint,
@@ -136,11 +158,7 @@ impl WasmCodeGen {
         if scope.mark.is_none() {
             return Ok(false);
         }
-        let helpers = self.root_helpers(scope)?;
-        Ok(!helpers.is_empty()
-            && helpers
-                .iter()
-                .all(|(_, _, ty)| !self.type_may_hold_updatable_pointers(ty)))
+        Ok(!self.root_helpers(scope)?.is_empty())
     }
 
     /// Moves the arena cursor back to `mark`.
@@ -161,10 +179,8 @@ impl WasmCodeGen {
     /// Whether the iteration must copy surviving data is decided here:
     ///
     /// 1. No root needs copying: the cursor goes back to the loop's mark.
-    /// 2. Some root can hold an updatable pointer: the body's exit and the
-    ///    loop's exit both run, as for any scope.
-    /// 3. Otherwise every root is an ordinary value that this iteration either
-    ///    replaced or left alone. At run time:
+    /// 2. Otherwise every root is a value that this iteration either replaced
+    ///    or left alone. At run time:
     ///    - if every root points below the iteration's mark, the iteration
     ///      replaced nothing that survives, so its storage is dropped by moving
     ///      the cursor back to that mark;
@@ -180,10 +196,7 @@ impl WasmCodeGen {
     /// loop's mark and the next iteration's mark. That is safe because skipping
     /// an exit only delays reclamation; the loop's own exit after the loop (and
     /// every `break`) compacts to the loop's mark.
-    pub(super) fn emit_loop_iteration_end(
-        &mut self,
-        at_body_end: bool,
-    ) -> Result<(), CodeGenError> {
+    pub(super) fn emit_loop_iteration_end(&mut self) -> Result<(), CodeGenError> {
         let Some(target) = self
             .exit_scopes
             .iter()
@@ -199,27 +212,41 @@ impl WasmCodeGen {
             return Ok(());
         };
         let helpers = self.root_helpers(&lifetime)?;
-        if helpers.is_empty() {
-            return self.end_scope_lifetime(&lifetime, None);
-        }
-        let deferred = live_end.is_some();
-        let body_mark = body.as_ref().and_then(|body| body.mark.clone());
-        let Some(body_mark) = body_mark.filter(|_| deferred) else {
-            if let (Some(body), true, false) = (&body, at_body_end, deferred) {
-                self.end_scope_lifetime(body, None)?;
-            }
-            self.end_scope_lifetime(&lifetime, None)?;
-            if let Some(live_end) = live_end {
-                // A compaction happened outside the deferral logic.
-                self.output.push_str(&format!(
-                    "    global.get $current_arena\n    i32.load offset=4\n    local.set ${live_end}\n"
+        let Some(live_end) = live_end else {
+            if !helpers.is_empty() {
+                return Err(CodeGenError::UnsupportedFeature(
+                    "a loop with roots to copy has no deferral state".to_string(),
                 ));
             }
+            return self.end_scope_lifetime(&lifetime, None);
+        };
+        let Some(body_mark) = body.and_then(|body| body.mark) else {
+            // The body allocates nothing, so there is no iteration mark to
+            // compare against; compact to the loop's mark, as for any scope.
+            self.end_scope_lifetime(&lifetime, None)?;
+            self.output.push_str(&format!(
+                "    global.get $current_arena\n    i32.load offset=4\n    local.set ${live_end}\n"
+            ));
             return Ok(());
         };
-        let live_end = live_end.expect("deferred loops have a live_end local");
+        self.emit_deferred_iteration_end(&loop_mark, &body_mark, &live_end, &helpers);
+        Ok(())
+    }
+
+    /// The run-time rule of case 2 in `emit_loop_iteration_end`: `loop_mark`
+    /// is the loop's checkpoint, `body_mark` the one taken at the start of the
+    /// iteration that is ending, `live_end` the frame local that holds the
+    /// cursor after the last compaction, and `helpers` the roots with their
+    /// promoters. Used by `while` loops and by `fold`.
+    pub(super) fn emit_deferred_iteration_end(
+        &mut self,
+        loop_mark: &str,
+        body_mark: &str,
+        live_end: &str,
+        helpers: &[(String, String)],
+    ) {
         let mut all_old = String::new();
-        for (index, (local, _, _)) in helpers.iter().enumerate() {
+        for (index, (local, _)) in helpers.iter().enumerate() {
             all_old.push_str(&format!(
                 "    local.get ${local}\n    local.get ${body_mark}\n    i32.lt_u\n"
             ));
@@ -229,7 +256,7 @@ impl WasmCodeGen {
         }
         self.output.push_str(&all_old);
         self.output.push_str("    (if\n      (then\n");
-        self.emit_cursor_reset(&body_mark);
+        self.emit_cursor_reset(body_mark);
         self.output.push_str("      )\n      (else\n");
         self.output.push_str(&format!(
             "    global.get $current_arena\n    i32.load offset=4\n    local.get ${live_end}\n    i32.sub\n    i32.const 2\n    i32.mul\n    global.get $current_arena\n    i32.const {}\n    i32.add\n    local.get ${live_end}\n    i32.sub\n    i32.ge_u\n    (if\n      (then\n",
@@ -238,7 +265,7 @@ impl WasmCodeGen {
         self.output.push_str(&format!(
             "    local.get ${loop_mark}\n    call $__restrict_scope$prepare\n"
         ));
-        for (local, helper, _) in &helpers {
+        for (local, helper) in helpers {
             self.output.push_str(&format!(
                 "    local.get ${local}\n    call ${helper}\n    local.set ${local}\n"
             ));
@@ -246,7 +273,6 @@ impl WasmCodeGen {
         self.output.push_str(&format!(
             "    call $__restrict_scope$finish\n    global.get $current_arena\n    i32.load offset=4\n    local.set ${live_end}\n      )\n    )\n      )\n    )\n"
         ));
-        Ok(())
     }
 
     /// Reclaims the innermost function scope before a `return`. The returned
@@ -512,64 +538,6 @@ impl WasmCodeGen {
         }
     }
 
-    /// Whether a value of type `ty` can reach an object into which a scope may
-    /// store a pointer after the object was created (see the module comment).
-    /// Types that cannot are never modified, so an old one never points into a
-    /// newer scope. Anything whose contents are not visible in the type counts
-    /// as reaching one.
-    pub(super) fn type_may_hold_updatable_pointers(&self, ty: &Type) -> bool {
-        self.reaches_updatable(ty, &mut HashSet::new())
-    }
-
-    fn reaches_updatable(&self, ty: &Type, visiting: &mut HashSet<String>) -> bool {
-        match ty {
-            Type::Named(name) if Self::is_scalar_type_name(name) || name == "String" => false,
-            // The environment of a closure is not part of its type.
-            Type::Function(_, _) | Type::Temporal(_, _) => true,
-            Type::Generic(name, args) => match name.as_str() {
-                // An array is never written after it is created, so it reaches
-                // an updatable object only through its elements. An `Array`
-                // without a visible element type counts as reaching one.
-                "Array" => args
-                    .first()
-                    .is_none_or(|element| self.reaches_updatable(element, visiting)),
-                "List" | "Option" | "Result" => {
-                    args.iter().any(|arg| self.reaches_updatable(arg, visiting))
-                }
-                "Range" => false,
-                _ => self.record_or_enum_reaches_updatable(ty, visiting),
-            },
-            Type::Named(_) => self.record_or_enum_reaches_updatable(ty, visiting),
-        }
-    }
-
-    fn record_or_enum_reaches_updatable(&self, ty: &Type, visiting: &mut HashSet<String>) -> bool {
-        // A type already being explored contributes nothing new: if it reaches
-        // an updatable object, the exploration above it finds that object.
-        if !visiting.insert(Self::source_type_identity(ty)) {
-            return false;
-        }
-        if let Type::Named(name) = ty {
-            if let Some(variants) = self.enums.get(name) {
-                return variants.iter().any(|variant| {
-                    variant
-                        .payload
-                        .as_ref()
-                        .is_some_and(|payload| self.reaches_updatable(payload, visiting))
-                });
-            }
-        }
-        let Some(record) = self.source_record_name(ty).map(str::to_string) else {
-            return true;
-        };
-        match self.instantiated_record_fields(&record, Some(ty)) {
-            Some(fields) => fields
-                .iter()
-                .any(|(_, field)| self.reaches_updatable(field, visiting)),
-            None => true,
-        }
-    }
-
     fn is_scalar_type_name(name: &str) -> bool {
         matches!(
             name,
@@ -616,20 +584,18 @@ impl WasmCodeGen {
                         let captured =
                             self.in_lambda_with_captures && self.captured_vars.contains(name);
                         // An immutable binding cannot be reassigned in the
-                        // scope and points at older storage. If its type also
-                        // cannot reach an updatable object, nothing in the
-                        // scope can change what it reaches, so it is not a root.
-                        if !captured
-                            && !self.mutable_bindings.contains(name)
-                            && !self.type_may_hold_updatable_pointers(&ty)
-                        {
+                        // scope and points at older storage, which nothing in
+                        // the scope can change, so it is not a root whatever
+                        // its type. A `mut val` may be assigned a value that
+                        // the scope creates, so it is. A captured variable is
+                        // a local that the closure body fills once from the
+                        // environment, and the checker rejects assignment to
+                        // a captured `mut val`, so it keeps the environment's
+                        // older storage and is not a root either.
+                        if captured || !self.mutable_bindings.contains(name) {
                             continue;
                         }
-                        let storage = if captured {
-                            format!("{name}_captured")
-                        } else {
-                            self.lookup_local_alias(name).unwrap_or(name).to_string()
-                        };
+                        let storage = self.lookup_local_alias(name).unwrap_or(name).to_string();
                         roots.push((storage, ty));
                     }
                 }
@@ -750,10 +716,12 @@ impl WasmCodeGen {
   (func $__restrict_scope$is_inner (param $p i32) (result i32)
     local.get $p global.get $__restrict_scope$mark i32.ge_u
     local.get $p global.get $__restrict_scope$end i32.lt_u i32.and)
+  ;; The scratch address of an object that `copy` placed at final address `p`.
   (func $__restrict_scope$scratch (param $p i32) (result i32)
-    local.get $p call $__restrict_scope$is_inner i32.eqz
-    (if (then local.get $p return))
     local.get $p global.get $__restrict_scope$mark i32.sub i32.const {data} i32.add)
+  ;; Copies the new object `p` (see `is_inner`; promoters return an old pointer
+  ;; before they get here) to the scratch region and returns its final address,
+  ;; or the final address recorded when it was copied before.
   (func $__restrict_scope$copy (param $p i32) (param $size i32) (result i32)
     (local $slot i32) (local $index i32) (local $entry i32) (local $out i32) (local $aligned i32)
     i32.const 0 global.set $__restrict_scope$existing
@@ -767,14 +735,11 @@ impl WasmCodeGen {
         (if (then i32.const 1 global.set $__restrict_scope$existing local.get $entry i32.load offset=4 return))
         local.get $slot i32.const 1 i32.add i32.const {mask} i32.and local.set $slot
         br $lookup))
-    local.get $p call $__restrict_scope$is_inner
-    (if (then
-      local.get $size i32.const 3 i32.add i32.const -4 i32.and local.set $aligned
-      global.get $__restrict_scope$bytes local.get $aligned i32.add i32.const {capacity} i32.gt_u
-      (if (then i32.const 1 global.set $arena_error_code local.get $size global.set $arena_error_requested_bytes unreachable))
-      global.get $__restrict_scope$mark global.get $__restrict_scope$bytes i32.add local.set $out
-      i32.const {data} global.get $__restrict_scope$bytes i32.add local.get $p local.get $size memory.copy
-    ) (else local.get $p local.set $out))
+    local.get $size i32.const 3 i32.add i32.const -4 i32.and local.set $aligned
+    global.get $__restrict_scope$bytes local.get $aligned i32.add i32.const {capacity} i32.gt_u
+    (if (then i32.const 1 global.set $arena_error_code local.get $size global.set $arena_error_requested_bytes unreachable))
+    global.get $__restrict_scope$mark global.get $__restrict_scope$bytes i32.add local.set $out
+    i32.const {data} global.get $__restrict_scope$bytes i32.add local.get $p local.get $size memory.copy
     global.get $__restrict_scope$entries i32.const {slots} i32.ge_u
     (if (then i32.const 1 global.set $arena_error_code unreachable))
     i32.const {map} global.get $__restrict_scope$entries i32.const 8 i32.mul i32.add local.tee $entry
@@ -816,16 +781,11 @@ impl WasmCodeGen {
         let helper = format!("__restrict_scope$value${}", self.scope_promoters.len());
         self.scope_promoters.insert(identity, helper.clone());
         let mut code = format!("  (func ${helper} (param $p i32) (result i32)\n    (local $out i32) (local $dst i32) (local $i i32) (local $v i32) (local $src i32) (local $stop i32)\n");
-        // An old object cannot point into the scope unless it can reach an
-        // updatable object, so it is returned without visiting its children.
-        if !matches!(ty, Type::Named(n) if n == "String")
-            && !self.type_may_hold_updatable_pointers(ty)
-        {
-            code.push_str("    local.get $p call $__restrict_scope$is_inner i32.eqz\n    (if (then local.get $p return))\n");
-        }
+        // An old object cannot point into the scope, so it is returned without
+        // visiting its children. Everything below sees only new objects.
+        code.push_str("    local.get $p call $__restrict_scope$is_inner i32.eqz\n    (if (then local.get $p return))\n");
         match ty {
             Type::Named(n) if n == "String" => {
-                code.push_str("    local.get $p call $__restrict_scope$is_inner i32.eqz\n    (if (then local.get $p return))\n");
                 code.push_str("    local.get $p local.get $p i32.load i32.const 4 i32.add call $__restrict_scope$copy local.set $out\n");
             }
             Type::Generic(n, args) if n == "List" || n == "Array" => {
@@ -842,14 +802,8 @@ impl WasmCodeGen {
                 if let Some(child) = self.scope_promoter(elem)? {
                     // The copy is already in place. Visit the children with
                     // the length read once and the addresses advanced by
-                    // addition. A child that cannot reach an updatable object
-                    // is touched only when it is new; other children are
-                    // visited and written back whether old or new.
-                    let visit = if self.type_may_hold_updatable_pointers(elem) {
-                        format!("      local.get $dst local.get $src i32.load call ${child} i32.store\n")
-                    } else {
-                        format!("      local.get $src i32.load local.tee $v global.get $__restrict_scope$mark i32.ge_u local.get $v global.get $__restrict_scope$end i32.lt_u i32.and\n      (if (then local.get $dst local.get $v call ${child} i32.store))\n")
-                    };
+                    // addition. A child is touched only when it is new.
+                    let visit = format!("      local.get $src i32.load local.tee $v global.get $__restrict_scope$mark i32.ge_u local.get $v global.get $__restrict_scope$end i32.lt_u i32.and\n      (if (then local.get $dst local.get $v call ${child} i32.store))\n");
                     code.push_str(&format!("    local.get $out call $__restrict_scope$scratch i32.const 8 i32.add local.set $dst\n    local.get $p i32.const 8 i32.add local.set $src\n    local.get $src local.get $p i32.load i32.const {size} i32.mul i32.add local.set $stop\n    (block $done (loop $items\n      local.get $src local.get $stop i32.ge_u br_if $done\n{visit}      local.get $src i32.const {size} i32.add local.set $src\n      local.get $dst i32.const {size} i32.add local.set $dst\n      br $items))\n"));
                 }
             }
@@ -913,23 +867,18 @@ impl WasmCodeGen {
         offset: usize,
     ) -> Result<(), CodeGenError> {
         if let Some(child) = self.scope_promoter(ty)? {
-            let call = self.child_call(ty, &child);
+            let call = Self::child_call(&child);
             code.push_str(&format!("    local.get $dst\n    local.get $p i32.load offset={offset} {call}\n    i32.store offset={offset}\n"));
         }
         Ok(())
     }
 
     /// Code that replaces the pointer on the stack by its promoted value. A
-    /// child that cannot reach an updatable object and is older than the scope
-    /// stays as it is, without a call.
-    fn child_call(&self, ty: &Type, helper: &str) -> String {
-        if self.type_may_hold_updatable_pointers(ty) {
-            format!("call ${helper}")
-        } else {
-            format!(
-                "local.tee $v global.get $__restrict_scope$mark i32.ge_u local.get $v global.get $__restrict_scope$end i32.lt_u i32.and (if (result i32) (then local.get $v call ${helper}) (else local.get $v))"
-            )
-        }
+    /// child that is older than the scope stays as it is, without a call.
+    fn child_call(helper: &str) -> String {
+        format!(
+            "local.tee $v global.get $__restrict_scope$mark i32.ge_u local.get $v global.get $__restrict_scope$end i32.lt_u i32.and (if (result i32) (then local.get $v call ${helper}) (else local.get $v))"
+        )
     }
 
     fn scope_variant_code(
@@ -949,7 +898,7 @@ impl WasmCodeGen {
     }
 
     pub(super) fn generate_scope_helpers(&mut self) -> Result<(), CodeGenError> {
-        let mut code = "  (func $__restrict_scope$closure (param $p i32) (result i32)\n    (local $out i32) (local $dst i32) (local $v i32)\n    local.get $p local.get $p i32.load offset=4 call $__restrict_scope$copy local.set $out\n    local.get $out call $__restrict_scope$scratch local.set $dst\n".to_string();
+        let mut code = "  (func $__restrict_scope$closure (param $p i32) (result i32)\n    (local $out i32) (local $dst i32) (local $v i32)\n    local.get $p call $__restrict_scope$is_inner i32.eqz\n    (if (then local.get $p return))\n    local.get $p local.get $p i32.load offset=4 call $__restrict_scope$copy local.set $out\n    local.get $out call $__restrict_scope$scratch local.set $dst\n".to_string();
         for (index, captures) in self.scope_closures.clone() {
             code.push_str(&format!(
                 "    local.get $p i32.load i32.const {index} i32.eq\n    (if (then\n"

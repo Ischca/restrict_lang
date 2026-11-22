@@ -23,19 +23,16 @@ Use an arena cursor checkpoint per executing scope, stored in Wasm frame
 locals. On normal exit, type-directed copying collects surviving new data
 into reusable scratch storage, rewrites only pointer fields, and compacts it
 at the checkpoint. Forwarding preserves sharing. Outer and static pointers
-are unchanged. A type whose contents the compiler cannot see (a function
-value, a temporal type, an unresolved type) is still traversed in place as a
-conservative default; no operation writes into an existing object any more
-(see below). Forwarding also records visited outer objects to avoid revisiting
-aliases after pointer fields have been rewritten. Scratch storage is shared across exits, never across a running
+are unchanged and never visited, whatever their type (see below). Scratch storage is shared across exits, never across a running
 callback: exits do not invoke source or host functions. No physical arena is
 reserved for every pair of braces. `with Arena` follows the same value rules.
 
-Enclosing mutable bindings are additional roots. Lexical locals that end with
-the scope are not roots. A discarded block result is not a root. Returning
-heap values must not be rejected merely because they were created inside.
-Fold also retains its input graph and reducer closure at each iteration exit,
-including values held only in compiler temporaries. Context fields have distinct
+Enclosing mutable bindings are additional roots. Immutable bindings, captured
+variables, and lexical locals that end with the scope are not roots. A
+discarded block result is not a root. Returning heap values must not be
+rejected merely because they were created inside. A `fold`'s input list and
+reducer closure are evaluated before its checkpoint, so they are older than
+every pass and are not roots; its accumulator is. Context fields have distinct
 lexical storage; all initializers see the enclosing environment, while completed
 initializer values remain live until the context body takes over their bindings.
 Later contextual types are propagated through aliases and branch results;
@@ -84,30 +81,41 @@ generated code emits outside a fresh allocation):
 | `register_resource` | runtime | Writes a global list head, not a heap object; experimental temporal cleanup fails closed. |
 | Host imports | host | Write into buffers allocated for them. |
 
-`type_may_hold_updatable_pointers` no longer has an operation behind it. It
-still answers yes for types whose contents are not visible in the type: a
-function (the environment is not in the type), a temporal type, a type the
-compiler cannot resolve, an `Array` with no element type, or a type that
-contains one of these through a `List`, `Array`, `Option`, `Result`, record or
-enum. That is a conservative default. With the function and temporal cases
-turned off the whole test suite still passes, so the slower in-place path, case
-2 of the loop rule below, and the root rule for such types are candidates for
-removal; they have been left in place until that is decided. For a type that
-does not answer yes:
+Every type is handled alike. Until 2026-11-22 a type whose contents are not
+visible in the type (a function value, a temporal type, an unresolved type)
+was treated as "may hold an updatable pointer" and took slower paths: in-place
+traversal of old objects, extra roots, and compaction on every pass of a loop.
+Each case was checked and found unnecessary, and the machinery
+(`type_may_hold_updatable_pointers`) was removed:
 
-- its promoter starts with the `is_inner` test and returns an old pointer at once;
-- a child that is an old pointer of such a type is left alone by a check inside
-  the parent's promoter, without calling the child's promoter;
-- an immutable binding of that type, which cannot be reassigned and points at
-  older storage, is not a root (`mut val`, captured variables, and bindings
-  whose type may reach an updatable object are still roots);
+- a closure environment is written once, when the closure is created, and the
+  checker rejects assignment to a captured `mut val`; a young closure is
+  promoted by a dispatcher on its table index that uses the capture types
+  recorded when the lambda was generated;
+- a temporal value is the record of its base type at run time and is never
+  written after creation;
+- a type whose layout the compiler cannot determine has no promoter, so a value
+  of that type that must be preserved is a compile-time error, never a guess.
+
+So:
+
+- every promoter starts with the `is_inner` test and returns an old pointer at
+  once;
+- a child that is an old pointer is left alone by a check inside the parent's
+  promoter, without calling the child's promoter;
+- only `mut val` bindings of the enclosing function are roots; an immutable
+  binding or a captured variable points at older storage and cannot be
+  reassigned;
 - an inline reducer or callback whose body cannot allocate runs without a
   per-iteration checkpoint.
 
 **Anyone who adds a runtime operation or generated code that writes a pointer
-into an existing object must update the table above, the comment at the top of
-`scope_lifetime.rs`, and `type_may_hold_updatable_pointers`.** Otherwise a scope
-exit can reclaim storage that an older object still points to. The tests that
+into an existing object breaks this invariant, and there is no slower path to
+fall back on. Such an operation must allocate a new object instead.** Otherwise
+a scope exit can reclaim storage that an older object still points to. The
+tests that guard the promotion of young closures are in
+`tests/closures_survive_scope_exit.rs`; they fail when the closure promoter
+returns its pointer unchanged or skips the captures. The tests that
 guard the promotion of a newly built array out of a scope are `array_*` in
 `tests/cases/test_scope_cost.rs`,
 `heap_replacements_of_an_outer_array_survive_inner_scope_exit_and_leave_the_original`
@@ -124,11 +132,7 @@ the end of each pass (the end of the body, and `continue`), in
 `emit_loop_iteration_end`:
 
 1. No root needs copying: the cursor goes back to the loop's mark.
-2. Some root has a type whose contents are not visible (see above): the body's
-   exit and the loop's exit both run, as for any scope. This case existed for
-   `array_set` writing into an older array; it now only covers the
-   conservative default.
-3. Otherwise every root is an ordinary value. At run time:
+2. Otherwise, at run time:
    - If every root points below the pass's mark (`B`), the pass replaced no
      surviving value, so the cursor goes back to `B`.
    - If a root was replaced, the new value is above `B`. It is left where it is
@@ -152,14 +156,16 @@ nothing never leave the cursor above their pass mark, so their peak is unchanged
 a loop that keeps replacing a heap-valued outer binding can reach about half the
 arena (the high-water mark in `--instrument-memory` grows accordingly).
 
-`fold` keeps compacting on every pass. Its roots include the reducer closure,
-whose type is a function type and so always counts as able to hold an updatable
-pointer; deferring would need the reducer's captured types.
+`fold` over a list follows the same rule since 2026-11-22: its accumulator is
+the only root, each pass has its own mark, and compaction is deferred in the
+same way, with one compaction after the loop. A `fold` that builds a string or
+a list can therefore reach a higher peak than before (about 14% for a
+100-item string build in an 8 KiB arena). `fold` over a range has no per-pass
+scope.
 
 Copying a new list or array copies the block at once and then visits only the
-children that are new (length read once, addresses advanced by addition); a
-child that cannot reach an updatable object and is old is neither called nor
-written back. The forwarding entries that keep shared objects shared are found
+children that are new (length read once, addresses advanced by addition); an
+old child is neither called nor written back. The forwarding entries that keep shared objects shared are found
 through an open-addressing index (one arena-sized region), so one compaction
 costs time proportional to the live data rather than to its square.
 

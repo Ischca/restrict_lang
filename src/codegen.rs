@@ -481,7 +481,8 @@ pub struct WasmCodeGen {
     /// Numbers the Wasm blocks that labelled returns branch to.
     labelled_block_counter: usize,
     /// Names bound with `mut val` in the function being generated. Immutable
-    /// bindings of types that cannot reach updatable objects are not roots.
+    /// bindings are not roots: they point at storage older than any scope that
+    /// can see them.
     mutable_bindings: HashSet<String>,
     /// Set by a function or callable generator immediately before it emits its
     /// body block; the block registers itself as the `return` target.
@@ -13583,7 +13584,7 @@ impl WasmCodeGen {
                 self.output.push_str("    br $while_break\n");
             }
             ExprKind::Continue => {
-                self.emit_loop_iteration_end(false)?;
+                self.emit_loop_iteration_end()?;
                 self.output.push_str("    br $while_loop\n");
             }
             ExprKind::Return(value) => {
@@ -18034,31 +18035,36 @@ impl WasmCodeGen {
             &call.args[2],
             &[acc_source_ty.clone(), item_source_ty.clone()],
         ));
-        // These values may exist only in compiler temporaries (an inline input
-        // or reducer need not have a source binding). Their outer graphs can
-        // acquire newly allocated children during a callback, so preserving
-        // just the accumulator would reclaim still-reachable array elements or
-        // captured state at the iteration checkpoint.
-        lifetime.roots.extend([
-            (
-                "iter_list".into(),
-                Type::Generic("List".into(), vec![item_source_ty.clone()]),
-            ),
-            (
-                "iter_func".into(),
-                Type::Function(
-                    vec![acc_source_ty.clone(), item_source_ty],
-                    Box::new(acc_source_ty.clone()),
-                ),
-            ),
-            (self.iter_acc_local(acc_ty).into(), acc_source_ty.clone()),
-        ]);
+        // The input and the reducer are evaluated before the checkpoint, so
+        // they are older than every iteration and keep their storage whatever
+        // the callback allocates. Only the accumulator is replaced by a value
+        // that an iteration creates.
+        lifetime
+            .roots
+            .push((self.iter_acc_local(acc_ty).into(), acc_source_ty.clone()));
+        // Like a `while` loop, copy the surviving data only when enough
+        // storage has piled up (see `emit_loop_iteration_end`); the compaction
+        // after the loop settles whatever is left.
+        let live_end = if self.loop_defers_compaction(&lifetime)? {
+            let local = self.scope_local(WasmType::I32);
+            let mark = lifetime.mark_name().expect("a deferring loop has a mark");
+            self.output
+                .push_str(&format!("    local.get ${mark}\n    local.set ${local}\n"));
+            Some(local)
+        } else {
+            None
+        };
         self.output.push_str("    (loop $fold_loop\n");
         self.output.push_str("      local.get $iter_index\n");
         self.output.push_str("      local.get $iter_len\n");
         self.output.push_str("      i32.lt_u\n");
         self.output.push_str("      (if\n");
         self.output.push_str("        (then\n");
+        let pass_mark = if live_end.is_some() {
+            self.begin_scope_lifetime().mark_name().map(str::to_string)
+        } else {
+            None
+        };
         self.output.push_str(&format!(
             "          local.get ${}\n",
             self.iter_acc_local(acc_ty)
@@ -18069,12 +18075,22 @@ impl WasmCodeGen {
             "          local.set ${}\n",
             self.iter_acc_local(acc_ty)
         ));
-        self.end_scope_lifetime(&lifetime, None)?;
+        if let (Some(live_end), Some(pass_mark), Some(loop_mark)) =
+            (&live_end, &pass_mark, lifetime.mark_name())
+        {
+            let helpers = self.root_helpers(&lifetime)?;
+            self.emit_deferred_iteration_end(loop_mark, pass_mark, live_end, &helpers);
+        } else {
+            self.end_scope_lifetime(&lifetime, None)?;
+        }
         self.increment_local("iter_index")?;
         self.output.push_str("          br $fold_loop\n");
         self.output.push_str("        )\n");
         self.output.push_str("      )\n");
         self.output.push_str("    )\n");
+        if live_end.is_some() {
+            self.end_scope_lifetime(&lifetime, None)?;
+        }
         self.output
             .push_str(&format!("    local.get ${}\n", self.iter_acc_local(acc_ty)));
 
@@ -24172,7 +24188,7 @@ impl WasmCodeGen {
         {
             self.output.push_str("    drop\n");
         }
-        self.emit_loop_iteration_end(true)?;
+        self.emit_loop_iteration_end()?;
 
         // Loop back
         self.output.push_str("            br $while_loop\n");

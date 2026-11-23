@@ -12,7 +12,11 @@
 //! up as a wrong result or a trap.
 //!
 //! The scope exit also relies on the checker rejecting assignment to a captured
-//! `mut val`, which is pinned at the end.
+//! `mut val`, which is pinned at the end. Those two tests are not about the
+//! surface language alone: if they start failing because the rule was relaxed
+//! on purpose, captured variables must become scope-exit roots again (see
+//! "Roots" in src/codegen/scope_lifetime.rs), which costs closure-heavy loops
+//! a measurable share of their run time.
 
 use restrict_lang::ir::builder::build_checked_ir;
 use restrict_lang::{
@@ -396,6 +400,16 @@ export fun run: (n: Int32) -> Int32 = {
     run_everywhere(source, 30, 90);
 }
 
+/// Shown when a test below fails: the scope-exit code depends on this rule.
+const CAPTURED_ASSIGNMENT_DEPENDENCY: &str =
+    "The checker now accepts assignment to a captured `mut val`. \
+Scope exits do not treat captured variables as roots because of that rule \
+(src/codegen/scope_lifetime.rs, \"Roots\"; docs/SCOPE_LIFETIME_IMPLEMENTATION.md, \
+\"Dependencies on the type checker\"). If the change is intended, make captured \
+variables roots again in `begin_scope_lifetime_if` and expect closure-heavy loops \
+to slow down; if the assignment must be visible through the closure, the \
+environment becomes a written object and the scope-exit invariant needs a new design.";
+
 fn check_error(source: &str) -> String {
     let (rest, program) = parse_program(source).expect("parses");
     assert!(rest.trim().is_empty(), "unparsed: {rest:?}");
@@ -426,7 +440,7 @@ export fun run: (n: Int32) -> Int32 = {
     );
     assert!(
         message.contains("cannot mutate captured variable 'text'"),
-        "{message}"
+        "{message}\n\n{CAPTURED_ASSIGNMENT_DEPENDENCY}"
     );
 }
 
@@ -448,6 +462,6 @@ export fun run: (n: Int32) -> Int32 = {
     );
     assert!(
         message.contains("cannot mutate captured variable 'text'"),
-        "{message}"
+        "{message}\n\n{CAPTURED_ASSIGNMENT_DEPENDENCY}"
     );
 }

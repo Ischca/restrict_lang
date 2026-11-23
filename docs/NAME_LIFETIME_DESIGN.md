@@ -423,8 +423,14 @@ be called.
   this relates to the resource declarations of the Component manifest. Cleanup
   for temporal types is not implemented; the specification says the destructor
   path fails closed.
-- **Closures.** A closure that captures a shared value has not been exercised.
-  The checker rejects such captures today.
+- **Closures that assign what they capture.** A closure cannot assign a
+  captured `mut val`. Scope exits rely on that rule: a captured variable is not
+  a root. Allowing the assignment would make captured variables roots again,
+  at a measured cost of 20 to 45 percent of the instructions of closure-heavy
+  loops, and making the assignment visible through the closure would mean an
+  environment written after its creation, which the scope-exit design does not
+  allow (`docs/SCOPE_LIFETIME_IMPLEMENTATION.md`, "Dependencies on the type
+  checker").
 - **State inside a context.** A connection pool holds mutable state and is
   shared by every request. How that is expressed is not designed.
 

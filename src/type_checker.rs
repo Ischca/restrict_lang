@@ -4794,6 +4794,21 @@ impl TypeChecker {
         // Look up variable without marking it as used (for assignment target).
         // Reject mutating outer `mut val` bindings across a lambda boundary,
         // since lambdas capture outer bindings by value.
+        //
+        // CODE GENERATION DEPENDS ON THIS REJECTION. Scope exits do not treat
+        // a captured variable as a root, because it can only hold the value it
+        // was given when the closure was created, which is older than every
+        // scope inside the closure body (see "Roots" in
+        // src/codegen/scope_lifetime.rs and "Dependencies on the type checker"
+        // in docs/SCOPE_LIFETIME_IMPLEMENTATION.md). If this rule is ever
+        // relaxed, captured variables must become roots again, and every
+        // closure body that allocates pays for promoting them at each scope
+        // exit (dropping them cut `until` and `fold` loops by 20 to 45 percent
+        // of their instructions). If the assignment is also meant to be seen
+        // through the closure, the environment becomes an object written after
+        // its creation, which breaks the invariant that scope exits rely on
+        // and needs a new design, not just a root.
+        // Pinned by tests/closures_survive_scope_exit.rs.
         let mut crossed_lambda_boundary = false;
         for scope in self.var_env.iter().rev() {
             if let Some(var) = scope.get(name) {

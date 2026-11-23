@@ -123,6 +123,20 @@ in `tests/cases/test_scope_lifetimes.rs`, and `tests/arrays_are_values.rs`;
 they fail when the array promoter returns its pointer unchanged or skips the
 array's children.
 
+## Dependencies on the type checker
+
+The scope-exit code relies on rules that the type checker enforces. A change
+to one of them is a change to memory reclamation, not only to the surface
+language.
+
+| Checker rule | Where | What scope exits rely on | If the rule is relaxed |
+| --- | --- | --- | --- |
+| Assignment to a captured `mut val` is rejected | `lookup_var_for_assignment` in `src/type_checker.rs` | A captured variable is not a root: it holds the value it had when the closure was created, which is older than every scope in the closure body | Captured variables must be roots again (`begin_scope_lifetime_if`). Dropping them cut the instructions of `until` and `fold` loops whose body allocates by 20 to 45 percent (2026-11-22), so restoring them costs about that much. If the assignment is also meant to be seen through the closure, the environment is written after its creation, which breaks the invariant above and needs a new design. |
+| A value is never written after it is initialised (arrays are values, `array_set` returns a copy) | the runtime and every builtin | Old objects are never visited | There is no slower path left; such an operation would have to allocate a new object. |
+
+The first rule is pinned by the last two tests of
+`tests/closures_survive_scope_exit.rs`; their failure message points here.
+
 ## Deferred compaction in accumulating loops
 
 A loop such as `names = (names, x) list_append` replaces an outer binding on

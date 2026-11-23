@@ -59,6 +59,16 @@
 //! root either: the closure body takes it from the environment once and the
 //! checker rejects assigning to it (see `begin_scope_lifetime_if`).
 //!
+//! **This depends on a type-checker rule.** `lookup_var_for_assignment` in
+//! src/type_checker.rs rejects assignment to a captured `mut val`. If that
+//! rule is relaxed, a captured variable can hold a value created inside the
+//! closure body and must be a root again, at a measured cost of 20 to 45
+//! percent of the instructions of `until` and `fold` loops whose body
+//! allocates. If the assignment is also meant to be visible through the
+//! closure, the environment is written after its creation, which breaks the
+//! invariant above. The tests that pin the rule are at the end of
+//! tests/closures_survive_scope_exit.rs.
+//!
 //! # Deferred compaction in loops
 //!
 //! A `while` loop that has roots does not copy surviving data at every pass.
@@ -591,7 +601,10 @@ impl WasmCodeGen {
                         // a local that the closure body fills once from the
                         // environment, and the checker rejects assignment to
                         // a captured `mut val`, so it keeps the environment's
-                        // older storage and is not a root either.
+                        // older storage and is not a root either. If the
+                        // checker ever allows that assignment, `captured`
+                        // must stop excluding the name here (see "Roots" in
+                        // the module comment for the cost).
                         if captured || !self.mutable_bindings.contains(name) {
                             continue;
                         }

@@ -689,6 +689,25 @@ Findings:
   read `text` at three places and keep their scope; a version over
   `[0..len]` with slices changes the result for multi-byte text.
 
+### The search verb `first_some` (2026-11-23)
+
+`first_some` was added as a compiler builtin beside `map`, `filter`, and
+`fold`, for lists and ranges: the block returns `Option<U>`, and the first
+`Some` ends the traversal. It is the early-exit search that Section 7 found
+missing; `list_find`, `list_any`, `list_all`, and the find loops of
+`std/map.rl` can each be written as one `first_some`.
+
+The library was **not** rewritten with it. A rewrite was made and measured:
+the code was simpler, but a scan cost 560 to 600 instructions per element
+against 30 to 190 for the `while` loops, so a miss in a 300-element list went
+from 13,559 to 174,104 instructions and a release program calling every helper
+grew from 34,595 to 46,243 bytes. The cost is not in `first_some`'s loop
+(about 15 instructions per element). The block returns a newly allocated
+`Option`, even `None`, and every scope it passes through on the way out (the
+block, the `then`/`else` branch) promotes it. Any block that returns a fresh
+heap value pays this. The rewrite is kept outside the repository until that
+cost is reduced.
+
 ## 8. Order of work
 
 This is a proposal, not a commitment.

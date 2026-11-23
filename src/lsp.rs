@@ -642,6 +642,11 @@ fn builtin_completion_items() -> Vec<CompletionItem> {
             "fun fold: <T, U>(values: List<T>, initial: U, reducer: (U, T) -> U) -> U".to_string(),
         ),
         CompletionItem::new_simple(
+            "first_some".to_string(),
+            "fun first_some: <T, U>(values: List<T>, finder: T -> Option<U>) -> Option<U>"
+                .to_string(),
+        ),
+        CompletionItem::new_simple(
             "assert".to_string(),
             "fun assert: (condition: Boolean, message: String) -> ()".to_string(),
         ),

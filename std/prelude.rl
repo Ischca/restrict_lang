@@ -1,7 +1,7 @@
 // Standard Library: Prelude
 //
-// Core compiler-registered builtins (identity, map, filter, fold, not, and, or,
-// assert, panic) are automatically available without importing. This module
+// Core compiler-registered builtins (identity, map, filter, fold, first_some, not,
+// and, or, assert, panic) are automatically available without importing. This module
 // exports pure-Restrict utility helpers that complement those builtins, and the
 // loop verb `until`.
 

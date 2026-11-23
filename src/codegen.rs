@@ -2352,7 +2352,7 @@ impl WasmCodeGen {
         self.generate_std_math_functions()?;
         self.generate_std_prelude_functions()?;
 
-        for (name, arity) in [("map", 2), ("filter", 2), ("fold", 3)] {
+        for (name, arity) in [("map", 2), ("filter", 2), ("fold", 3), ("first_some", 2)] {
             self.functions.insert(
                 name.to_string(),
                 FunctionSig {
@@ -12097,7 +12097,7 @@ impl WasmCodeGen {
         args: &[Box<Expr>],
     ) -> Option<Type> {
         match self.builtin_call_target(function_name) {
-            Some("map" | "filter") if args.len() >= 2 => {
+            Some("map" | "filter" | "first_some") if args.len() >= 2 => {
                 self.callable_param_source_type(&args[1], 0)
             }
             Some("fold") if container_name == "List" && args.len() >= 3 => {
@@ -15450,6 +15450,7 @@ impl WasmCodeGen {
                     Some("map") => return self.generate_map_call(call),
                     Some("filter") => return self.generate_filter_call(call),
                     Some("fold") => return self.generate_fold_call(call),
+                    Some("first_some") => return self.generate_first_some_call(call),
                     Some("identity") => {
                         if call.args.len() != 1 {
                             return Err(CodeGenError::UnsupportedFeature(
@@ -15497,6 +15498,7 @@ impl WasmCodeGen {
                 Some("map") => return self.generate_map_call(call),
                 Some("filter") => return self.generate_filter_call(call),
                 Some("fold") => return self.generate_fold_call(call),
+                Some("first_some") => return self.generate_first_some_call(call),
                 _ => {}
             }
         }
@@ -15980,6 +15982,7 @@ impl WasmCodeGen {
                         Some("map") => return self.generate_map_call(call),
                         Some("filter") => return self.generate_filter_call(call),
                         Some("fold") => return self.generate_fold_call(call),
+                        Some("first_some") => return self.generate_first_some_call(call),
                         _ => {}
                     }
                 }
@@ -16072,7 +16075,7 @@ impl WasmCodeGen {
             if let ExprKind::Ident(func_name) = &call.function.kind {
                 if !matches!(
                     self.builtin_call_target(func_name),
-                    Some("map" | "filter" | "fold")
+                    Some("map" | "filter" | "fold" | "first_some")
                 ) && self.functions.contains_key(func_name)
                 {
                     let target_name = self.resolve_named_function_call_target_with_expected(
@@ -16181,7 +16184,7 @@ impl WasmCodeGen {
                 ExprKind::Ident(func_name)
                     if matches!(
                         self.builtin_call_target(func_name),
-                        Some("map" | "filter" | "fold")
+                        Some("map" | "filter" | "fold" | "first_some")
                     ) || self.functions.contains_key(func_name)
             ) {
                 if let Ok(arg_source_tys) = call
@@ -18310,6 +18313,133 @@ impl WasmCodeGen {
         Ok(())
     }
 
+    /// `items first_some { |x| ... }` over a `List` or a `Range<Int32>`.
+    ///
+    /// Runs the callback on each element in order and leaves with the first
+    /// `Some` it returns, as that same Option; the remaining elements are not
+    /// visited. When no element gives `Some`, the result is a new `None`.
+    ///
+    /// The loop carries no state between passes, so a pass that returns `None`
+    /// has nothing that survives: its storage is reclaimed by moving the arena
+    /// cursor back to the loop's checkpoint, with no root to copy and so no
+    /// compaction to defer. A pass that returns `Some` leaves the loop with the
+    /// Option, which the callback's own scope exit already placed at the
+    /// checkpoint, so the enclosing scope's exit promotes it like any value.
+    fn generate_first_some_call(&mut self, call: &CallExpr) -> Result<(), CodeGenError> {
+        if call.args.len() != 2 {
+            return Err(CodeGenError::UnsupportedFeature(
+                "first_some expects container and finder arguments".to_string(),
+            ));
+        }
+        let is_range = match self.iteration_input_kind(call, "first_some")? {
+            IterationInputKind::Option => {
+                return Err(CodeGenError::UnsupportedFeature(
+                    "first_some code generation supports List and Range inputs, found Option"
+                        .to_string(),
+                ))
+            }
+            IterationInputKind::Range => true,
+            IterationInputKind::List | IterationInputKind::Unknown => false,
+        };
+        let item_source_ty = self.iteration_item_source_type(call, "first_some")?;
+        let item_ty = self.convert_type(&item_source_ty)?;
+        self.ensure_supported_closure_wasm_type(item_ty, "first_some input")?;
+        let result_source_ty = self
+            .infer_callable_return_source_type(&call.args[1], std::slice::from_ref(&item_source_ty))
+            .filter(|ty| matches!(ty, Type::Generic(name, _) if name == "Option"))
+            .ok_or_else(|| {
+                CodeGenError::CannotInferType(
+                    "cannot determine the Option type that the first_some block returns"
+                        .to_string(),
+                )
+            })?;
+
+        self.output.push_str(if is_range {
+            "    ;; first_some(range, finder)\n"
+        } else {
+            "    ;; first_some(list, finder)\n"
+        });
+        self.generate_expr(&call.args[0])?;
+        self.output.push_str("    local.set $iter_list\n");
+        self.generate_lambda_argument(
+            &call.args[1],
+            vec![item_ty],
+            WasmType::I32,
+            vec![item_source_ty.clone()],
+            result_source_ty,
+        )?;
+        self.output.push_str("    local.set $iter_func\n");
+
+        if is_range {
+            self.emit_range_loop_setup();
+        } else {
+            self.output.push_str("    local.get $iter_list\n");
+            self.output.push_str("    i32.load\n");
+            self.output.push_str("    local.set $iter_len\n");
+            self.output.push_str("    i32.const 0\n");
+            self.output.push_str("    local.set $iter_index\n");
+        }
+
+        // The list, the range and the callback are evaluated before the
+        // checkpoint, so they keep their storage whatever the callback
+        // allocates.
+        let mut lifetime = self.begin_scope_lifetime_if(
+            self.inline_callback_may_allocate(&call.args[1], std::slice::from_ref(&item_source_ty)),
+        );
+        // A callback cannot assign an outer `mut val` (the checker rejects
+        // assignment to a captured one), so no binding of the enclosing scope
+        // can come to hold a value that a pass creates. The only value that
+        // outlives a pass is the Option that ends the loop.
+        // DEPENDS ON A CHECKER RULE: if `lookup_var_for_assignment` ever allows
+        // assigning a captured `mut val`, this loop needs its roots back (see
+        // "Dependencies on the type checker" in
+        // docs/SCOPE_LIFETIME_IMPLEMENTATION.md).
+        lifetime.roots.clear();
+
+        self.output
+            .push_str("    (block $first_some_done (result i32)\n");
+        self.output.push_str("      (loop $first_some_loop\n");
+        self.output.push_str("        local.get $iter_index\n");
+        self.output.push_str("        local.get $iter_len\n");
+        self.output.push_str("        i32.lt_u\n");
+        self.output.push_str("        (if\n");
+        self.output.push_str("          (then\n");
+        if is_range {
+            self.output.push_str("            local.get $iter_value\n");
+        } else {
+            self.emit_current_iter_value(item_ty)?;
+        }
+        self.emit_iter_func_call(&[item_ty], WasmType::I32, "            ");
+        self.output.push_str("            local.set $iter_result\n");
+        self.output.push_str("            local.get $iter_result\n");
+        self.output
+            .push_str("            i32.load ;; load Option tag\n");
+        self.output
+            .push_str("            i32.const 1 ;; Some tag\n");
+        self.output.push_str("            i32.eq\n");
+        self.output.push_str("            (if\n");
+        self.output.push_str("              (then\n");
+        self.output
+            .push_str("                local.get $iter_result\n");
+        self.output
+            .push_str("                br $first_some_done\n");
+        self.output.push_str("              )\n");
+        self.output.push_str("            )\n");
+        self.end_scope_lifetime(&lifetime, None)?;
+        self.increment_local("iter_index")?;
+        if is_range {
+            self.increment_local("iter_value")?;
+        }
+        self.output.push_str("            br $first_some_loop\n");
+        self.output.push_str("          )\n");
+        self.output.push_str("        )\n");
+        self.output.push_str("      )\n");
+        self.generate_none_value_with_temp("option_value_tmp");
+        self.output.push_str("    )\n");
+
+        Ok(())
+    }
+
     fn iteration_input_kind(
         &self,
         call: &CallExpr,
@@ -19026,6 +19156,21 @@ impl WasmCodeGen {
             Some("fold") if args.len() == 3 => {
                 return self.infer_arg_source_type_with_bindings(args[1], bindings)
             }
+            Some("first_some") if args.len() == 2 => {
+                let item_ty = match self.infer_arg_source_type_with_bindings(args[0], bindings)? {
+                    Type::Generic(name, params) if name == "List" || name == "Range" => {
+                        params.into_iter().next()?
+                    }
+                    _ => return None,
+                };
+                return self
+                    .infer_callable_return_source_type_with_bindings(
+                        args[1],
+                        std::slice::from_ref(&item_ty),
+                        bindings,
+                    )
+                    .filter(|result| matches!(result, Type::Generic(name, _) if name == "Option"));
+            }
             _ => {}
         }
 
@@ -19098,7 +19243,7 @@ impl WasmCodeGen {
 
         matches!(
             self.builtin_call_target(name),
-            Some("map" | "filter" | "fold")
+            Some("map" | "filter" | "fold" | "first_some")
         ) || self.lookup_generic_function_alias(name).is_some()
             || self.function_source_sigs.contains_key(name)
     }
@@ -20544,14 +20689,14 @@ impl WasmCodeGen {
     /// The builtin that a call to `name` resolves to, or `None` when `name`
     /// is not a builtin call target.
     ///
-    /// Every code generation site that treats `identity`, `map`, `filter` or
-    /// `fold` as a builtin asks this one function. A top-level function that
+    /// Every code generation site that treats `identity`, `map`, `filter`,
+    /// `fold` or `first_some` as a builtin asks this one function. A top-level function that
     /// the program defines under one of these names shadows the builtin, so
     /// the name is then an ordinary user function. A reference that module
     /// resolution spelled with the builtin marker always names the builtin,
     /// because code of another module was written against it.
     fn builtin_call_target(&self, name: &str) -> Option<&'static str> {
-        const BUILTIN_CALL_TARGETS: [&str; 4] = crate::ast::SHADOWABLE_BUILTIN_FUNCTIONS;
+        const BUILTIN_CALL_TARGETS: [&str; 5] = crate::ast::SHADOWABLE_BUILTIN_FUNCTIONS;
         if let Some(builtin) = crate::ast::builtin_reference_target(name) {
             return BUILTIN_CALL_TARGETS
                 .into_iter()

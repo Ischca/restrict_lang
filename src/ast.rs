@@ -402,7 +402,8 @@ const BUILTIN_REFERENCE_PREFIX: &str = "builtin$";
 
 /// Builtins that a top-level function of the same name shadows all the way
 /// through code generation.
-pub const SHADOWABLE_BUILTIN_FUNCTIONS: [&str; 4] = ["identity", "map", "filter", "fold"];
+pub const SHADOWABLE_BUILTIN_FUNCTIONS: [&str; 5] =
+    ["identity", "map", "filter", "fold", "first_some"];
 
 /// The reference that always names the builtin `name`, even when the program
 /// defines a function called `name`.

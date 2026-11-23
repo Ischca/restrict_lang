@@ -2906,10 +2906,65 @@ impl TypeChecker {
                     ),
                 ],
                 return_type: TypedType::TypeParam("U".to_string()),
+                type_params: vec![t_param.clone(), u_param.clone()],
+                temporal_constraints: vec![],
+            },
+        );
+
+        // first_some<T, U>: List<T>, (T -> Option<U>) -> Option<U>
+        //
+        // The same verb over a `Range<Int32>` is typed at the call site (see
+        // `range_first_some_def`), like `filter` and `fold`.
+        self.functions.insert(
+            "first_some".to_string(),
+            FunctionDef {
+                params: vec![
+                    (
+                        "list".to_string(),
+                        TypedType::List(Box::new(TypedType::TypeParam("T".to_string()))),
+                    ),
+                    (
+                        "finder".to_string(),
+                        TypedType::Function {
+                            params: vec![TypedType::TypeParam("T".to_string())],
+                            return_type: Box::new(TypedType::Option(Box::new(
+                                TypedType::TypeParam("U".to_string()),
+                            ))),
+                        },
+                    ),
+                ],
+                return_type: TypedType::Option(Box::new(TypedType::TypeParam("U".to_string()))),
                 type_params: vec![t_param, u_param],
                 temporal_constraints: vec![],
             },
         );
+    }
+
+    /// `first_some<U>: Range<Int32>, (Int32 -> Option<U>) -> Option<U>`
+    fn range_first_some_def() -> FunctionDef {
+        FunctionDef {
+            params: vec![
+                ("range".to_string(), Self::range_int32_type()),
+                (
+                    "finder".to_string(),
+                    TypedType::Function {
+                        params: vec![TypedType::Int32],
+                        return_type: Box::new(TypedType::Option(Box::new(TypedType::TypeParam(
+                            "U".to_string(),
+                        )))),
+                    },
+                ),
+            ],
+            return_type: TypedType::Option(Box::new(TypedType::TypeParam("U".to_string()))),
+            type_params: vec![TypeParam {
+                name: "U".to_string(),
+                bounds: vec![],
+                derivation_bound: None,
+                of_forms: vec![],
+                is_temporal: false,
+            }],
+            temporal_constraints: vec![],
+        }
     }
 
     /// A top-level function replaces the builtin of the same name in
@@ -9786,6 +9841,15 @@ impl TypeChecker {
             .collect()
     }
 
+    /// Whether `definition` is the compiler's own `builtin` and not a program
+    /// function that shadows it. The builtin stays reachable under its
+    /// builtin reference, so the two are told apart by their signatures.
+    fn is_builtin_function_def(&self, builtin: &str, definition: &FunctionDef) -> bool {
+        self.functions
+            .get(&crate::ast::builtin_reference_name(builtin))
+            .is_some_and(|original| format!("{:?}", original) == format!("{:?}", definition))
+    }
+
     fn inline_callback_may_repeat(
         &self,
         func_name: &str,
@@ -9797,6 +9861,15 @@ impl TypeChecker {
             arg_index,
         ) {
             ("map" | "filter", 1) => {
+                matches!(
+                    checked_arg_types.first().and_then(Option::as_ref),
+                    Some(TypedType::List(_))
+                ) || matches!(
+                    checked_arg_types.first().and_then(Option::as_ref),
+                    Some(TypedType::Record { name, .. }) if name == "Range"
+                )
+            }
+            ("first_some", 1) => {
                 matches!(
                     checked_arg_types.first().and_then(Option::as_ref),
                     Some(TypedType::List(_))
@@ -10719,6 +10792,20 @@ impl TypeChecker {
                         };
                         return self.check_function_call_with_inference(
                             &range_fold,
+                            call,
+                            expected_return,
+                        );
+                    }
+                    if crate::ast::builtin_reference_target(name).unwrap_or(name) == "first_some"
+                        && call.args.len() == 2
+                        && self.is_builtin_function_def("first_some", &func_info)
+                        && matches!(
+                            self.infer_method_receiver_type_non_consuming(&call.args[0]),
+                            Some(TypedType::Record { name, .. }) if name == "Range"
+                        )
+                    {
+                        return self.check_function_call_with_inference(
+                            &Self::range_first_some_def(),
                             call,
                             expected_return,
                         );

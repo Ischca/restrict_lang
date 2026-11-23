@@ -2273,7 +2273,7 @@ An anonymous scope also receives the complete expression to its left, so
 ### 14.1 Collections
 - `List<T>` - Dynamic list (`list_get`; `xs[i]` is sugar for `(xs, i) list_get`, Section 5.13)
 - `Array<T, N>` - Fixed-size array (`array_get`, `array_length`, and `array_set`, which returns a new array; `xs[i]` is sugar for `(xs, i) array_get`, Section 5.13)
-- `Range<Int32>` - Range type from `[start..end]` with `Int32` endpoints (`map`, `filter`, `fold`, `range_start`, `range_end`, `range_to_list`)
+- `Range<Int32>` - Range type from `[start..end]` with `Int32` endpoints (`map`, `filter`, `fold`, `first_some`, `range_start`, `range_end`, `range_to_list`)
 
 ### 14.2 Error Handling
 - `Option<T>` - May contain `value Option::Some` or `Option::None`. Use
@@ -2346,6 +2346,27 @@ array_length: <T>(Array<T, N>) -> Int32
 range_start: (Range<Int32>) -> Int32
 range_end: (Range<Int32>) -> Int32
 range_to_list: (Range<Int32>) -> List<Int32>
+
+// Traversal verbs (also usable as scoped verb clauses: `values map { ... }`)
+map: <T, U>(List<T>, T -> U) -> List<U>               // and Range<Int32>
+filter: <T>(List<T>, T -> Boolean) -> List<T>         // and Range<Int32>
+fold: <T, A>(List<T>, A, (A, T) -> A) -> A            // and Range<Int32>
+first_some: <T, U>(List<T>, T -> Option<U>) -> Option<U>   // and Range<Int32>
+```
+
+`first_some` runs its block on the elements in order and returns the first
+`Some(value)` the block gives, without running the block on the remaining
+elements. If no element gives `Some`, the result is `None`. It is the search
+verb: a find, an "any", and a key lookup are each one `first_some`.
+
+```rust
+val long = names first_some {
+    (it.length > 2) then { (it) Option::Some } else { Option::None }
+}
+
+val price = [0..keys.length] first_some { |i|
+    (keys[i] == key) then { (prices[i]) Option::Some } else { Option::None }
+}
 ```
 
 `print` and `println` statically select the argument type's `Display` adoption.

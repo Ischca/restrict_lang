@@ -6,7 +6,7 @@
 ## モジュール構成
 
 ### `std.prelude` (`prelude.rl`)
-コンパイラ組み込みの `identity`、`map`、`filter`、`fold`、`not`、`and`、`or`、`assert`、`panic` に加え、
+コンパイラ組み込みの `identity`、`map`、`filter`、`fold`、`first_some`、`not`、`and`、`or`、`assert`、`panic` に加え、
 以下の純粋 Restrict ヘルパーを提供します。
 - `value |> identity_val`
 - `(left, right) bool_xor` / `(cond, consequent) bool_implies` / `flag |> bool_to_int`

@@ -1,5 +1,3 @@
-#![cfg(not(target_arch = "wasm32"))]
-
 use wasmtime::component::{Component, Linker};
 use wasmtime::{Engine, Store};
 use wit_component::{ComponentEncoder, StringEncoding};
@@ -12,7 +10,7 @@ wasmtime::component::bindgen!({
     world: "resource-probe",
 });
 
-const WIT: &str = include_str!("fixtures/resource_component_probe/wit/resource-probe.wit");
+const WIT: &str = include_str!("../fixtures/resource_component_probe/wit/resource-probe.wit");
 
 /// Minimal Standard32 guest-export resource module.
 ///

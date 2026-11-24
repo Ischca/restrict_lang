@@ -1,5 +1,3 @@
-#![cfg(not(target_arch = "wasm32"))]
-
 use restrict_lang::component::{
     compile_component, ComponentCompileRequest, ComponentExportSelection, ComponentSelection,
     COMPONENT_ABI_PROFILE,
@@ -17,7 +15,7 @@ wasmtime::component::bindgen!({
 
 use exports::test::component_rich_consumer::api::{Event, Packet, Status};
 
-const SOURCE: &str = include_str!("fixtures/component_rich_consumer/source/main.rl");
+const SOURCE: &str = include_str!("../fixtures/component_rich_consumer/source/main.rl");
 
 fn selection() -> ComponentSelection {
     let exports = [
@@ -69,7 +67,7 @@ fn independently_generated_rust_bindings_call_restrict_rich_component() {
     .expect("production Component compiler pipeline should support rich values");
     assert_eq!(
         artifact.normalized_wit,
-        include_str!("fixtures/component_rich_consumer/wit/component-rich-consumer.wit"),
+        include_str!("../fixtures/component_rich_consumer/wit/component-rich-consumer.wit"),
         "the independent Rust consumer must bind to the exact generated WIT contract"
     );
 

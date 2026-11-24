@@ -17,13 +17,21 @@ tests/
 ├── integration_03.rs
 ├── integration_05.rs
 ├── integration_07.rs
+├── language_features.rs   syntax, typing, and name-resolution features
+├── scopes_and_values.rs   scope exits, closures, arrays, and mutation
+├── programs_and_std.rs    std modules, showcase programs, CLI
+├── components.rs          component-model producers and consumers
 └── quality_gates.rs       focused merge-critical cases
 ```
 
 Every top-level Rust file directly under `tests/` becomes a separate Cargo test
 target and therefore a separately linked executable. Do not add one top-level
 file per feature. Put the implementation in `tests/cases/test_<topic>.rs` and
-register it as a module in one existing `integration_*.rs` harness.
+register it as a module in one existing harness (`integration_*.rs`,
+`language_features.rs`, `scopes_and_values.rs`, `programs_and_std.rs`, or
+`components.rs`). A file in `tests/cases/` that no harness declares is never
+compiled; `every_test_case_file_is_included_by_a_test_binary` in
+`quality_gates` fails when that happens.
 
 Add a new harness only when an existing harness cannot provide the isolation a
 test requires. A new harness needs a short explanation in the pull request
@@ -100,6 +108,7 @@ Focused examples:
 mise exec -- cargo test --lib parser::tests::
 mise exec -- cargo test --test integration_03 test_generics:: -- --test-threads=1
 mise exec -- cargo test --test quality_gates test_docs_hygiene:: -- --test-threads=1
+mise exec -- cargo test --test language_features semicolon_free:: -- --test-threads=1
 ```
 
 When adding `--exact`, include the module-qualified test name, for example

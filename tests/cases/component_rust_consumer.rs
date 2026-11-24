@@ -1,5 +1,3 @@
-#![cfg(not(target_arch = "wasm32"))]
-
 use restrict_lang::component::{
     compile_component, ComponentCompileRequest, ComponentExportSelection, ComponentSelection,
     COMPONENT_ABI_PROFILE,
@@ -87,7 +85,7 @@ fn independently_generated_rust_bindings_call_restrict_scalar_component() {
     .expect("production Component compiler pipeline should succeed");
     assert_eq!(
         artifact.normalized_wit,
-        include_str!("fixtures/component_scalar_consumer/wit/component-consumer.wit"),
+        include_str!("../fixtures/component_scalar_consumer/wit/component-consumer.wit"),
         "the independent Rust consumer must bind to the exact generated WIT contract"
     );
 

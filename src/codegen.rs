@@ -49,7 +49,7 @@ use thiserror::Error;
 /// functions, internal helpers and WASI imports). A program function with one
 /// of these names shadows the runtime function and is emitted as
 /// `$__restrict_user@name`, so the runtime keeps `$name` (see
-/// `plan_builtin_shadow_renames`). `tests/builtin_name_collision.rs` keeps this
+/// `plan_builtin_shadow_renames`). `tests/cases/builtin_name_collision.rs` keeps this
 /// list in sync with the emitted WAT.
 pub const RESERVED_WAT_FUNCTION_NAMES: &[&str] = &[
     "abs",
@@ -26125,7 +26125,7 @@ export fun main: () -> Int32 = {
         let legacy = WasmCodeGen::new().generate(&program).expect("legacy");
         // Both paths agree on every type in this program, so the output is
         // the same. Programs where they differ are pinned by
-        // tests/checked_expr_types_runtime.rs.
+        // tests/cases/checked_expr_types_runtime.rs.
         assert_eq!(wat, legacy);
     }
 

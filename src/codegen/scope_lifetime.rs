@@ -67,7 +67,7 @@
 //! allocates. If the assignment is also meant to be visible through the
 //! closure, the environment is written after its creation, which breaks the
 //! invariant above. The tests that pin the rule are at the end of
-//! tests/closures_survive_scope_exit.rs.
+//! tests/cases/closures_survive_scope_exit.rs.
 //!
 //! # Deferred compaction in loops
 //!

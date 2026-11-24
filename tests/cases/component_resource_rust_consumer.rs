@@ -1,5 +1,3 @@
-#![cfg(not(target_arch = "wasm32"))]
-
 use restrict_lang::component::{
     compile_component_contract, ComponentCompileContractRequest, COMPONENT_ABI_PROFILE,
 };
@@ -20,7 +18,7 @@ wasmtime::component::bindgen!({
     world: "component-resource-consumer",
 });
 
-const SOURCE: &str = include_str!("fixtures/component_resource_consumer/source/main.rl");
+const SOURCE: &str = include_str!("../fixtures/component_resource_consumer/source/main.rl");
 
 fn selection() -> ComponentSelectionContract {
     ComponentSelectionContract::try_new(
@@ -105,7 +103,7 @@ fn independent_rust_bindings_enforce_resource_and_callable_ownership() {
     .expect("production Component compiler pipeline should support resources and callables");
     assert_eq!(
         artifact.normalized_wit,
-        include_str!("fixtures/component_resource_consumer/wit/component-resource-consumer.wit"),
+        include_str!("../fixtures/component_resource_consumer/wit/component-resource-consumer.wit"),
         "Rust bindings and Restrict must use the exact normalized WIT contract"
     );
 

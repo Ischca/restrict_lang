@@ -1,5 +1,3 @@
-#![cfg(not(target_arch = "wasm32"))]
-
 use restrict_lang::component_external::{
     compile_external_wit_component, ExternalWitAdapterMetadata, ExternalWitArrayLengthMetadata,
     ExternalWitCompileRequest, ExternalWitContract, ExternalWitExportImplementation,
@@ -14,9 +12,9 @@ use wit_component::ComponentEncoder;
 
 const FIXTURE_ROOT: &str = "tests/fixtures/external_wit_rust_producer";
 const RUST_PRODUCER_CORE: &[u8] =
-    include_bytes!("fixtures/external_wit_rust_producer/rust-producer.core.wasm");
+    include_bytes!("../fixtures/external_wit_rust_producer/rust-producer.core.wasm");
 const RESTRICT_CONSUMER_SOURCE: &str =
-    include_str!("fixtures/external_wit_rust_producer/consumer.rl");
+    include_str!("../fixtures/external_wit_rust_producer/consumer.rl");
 
 #[test]
 fn rust_produced_component_calls_through_restrict_consumer_via_wit_only() {

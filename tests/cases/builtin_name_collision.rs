@@ -1,5 +1,5 @@
 //! A program function that shadows a runtime function is emitted under its own
-//! WebAssembly name (`tests/builtin_shadowing.rs` covers the shadowing itself).
+//! WebAssembly name (`tests/cases/builtin_shadowing.rs` covers the shadowing itself).
 //! These tests keep the list of runtime names complete and check that methods,
 //! whose emitted names are mangled, never clash with the runtime.
 

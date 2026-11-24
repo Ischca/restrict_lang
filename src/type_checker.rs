@@ -4863,7 +4863,7 @@ impl TypeChecker {
         // through the closure, the environment becomes an object written after
         // its creation, which breaks the invariant that scope exits rely on
         // and needs a new design, not just a root.
-        // Pinned by tests/closures_survive_scope_exit.rs.
+        // Pinned by tests/cases/closures_survive_scope_exit.rs.
         let mut crossed_lambda_boundary = false;
         for scope in self.var_env.iter().rev() {
             if let Some(var) = scope.get(name) {

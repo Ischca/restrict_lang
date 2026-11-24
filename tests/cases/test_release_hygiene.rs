@@ -120,6 +120,42 @@ fn release_workflow_marks_only_semver_prereleases() {
     );
 }
 
+#[test]
+fn every_test_case_file_is_included_by_a_test_binary() {
+    // A file in tests/cases/ is only compiled when some tests/*.rs declares it
+    // with `#[path = "cases/<file>"]`; an unreferenced file silently never runs.
+    let tests_dir = workspace_root().join("tests");
+    let mut group_sources = String::new();
+    for entry in fs::read_dir(&tests_dir).expect("tests/ should be readable") {
+        let path = entry.expect("tests/ entry should be readable").path();
+        if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+            group_sources.push_str(
+                &fs::read_to_string(&path)
+                    .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display())),
+            );
+            group_sources.push('\n');
+        }
+    }
+
+    let mut orphans = Vec::new();
+    for entry in fs::read_dir(tests_dir.join("cases")).expect("tests/cases should be readable") {
+        let path = entry.expect("tests/cases entry should be readable").path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
+            continue;
+        }
+        let file_name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if !group_sources.contains(&format!("#[path = \"cases/{file_name}\"]")) {
+            orphans.push(file_name);
+        }
+    }
+    orphans.sort();
+
+    assert!(
+        orphans.is_empty(),
+        "these tests/cases files are not included by any tests/*.rs and never run: {orphans:?}"
+    );
+}
+
 fn read_fixture(path: &str) -> String {
     fs::read_to_string(workspace_root().join(path))
         .unwrap_or_else(|err| panic!("failed to read {path}: {err}"))

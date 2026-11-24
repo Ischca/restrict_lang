@@ -114,12 +114,12 @@ into an existing object breaks this invariant, and there is no slower path to
 fall back on. Such an operation must allocate a new object instead.** Otherwise
 a scope exit can reclaim storage that an older object still points to. The
 tests that guard the promotion of young closures are in
-`tests/closures_survive_scope_exit.rs`; they fail when the closure promoter
+`tests/cases/closures_survive_scope_exit.rs`; they fail when the closure promoter
 returns its pointer unchanged or skips the captures. The tests that
 guard the promotion of a newly built array out of a scope are `array_*` in
 `tests/cases/test_scope_cost.rs`,
 `heap_replacements_of_an_outer_array_survive_inner_scope_exit_and_leave_the_original`
-in `tests/cases/test_scope_lifetimes.rs`, and `tests/arrays_are_values.rs`;
+in `tests/cases/test_scope_lifetimes.rs`, and `tests/cases/arrays_are_values.rs`;
 they fail when the array promoter returns its pointer unchanged or skips the
 array's children.
 
@@ -135,7 +135,7 @@ language.
 | A value is never written after it is initialised (arrays are values, `array_set` returns a copy) | the runtime and every builtin | Old objects are never visited | There is no slower path left; such an operation would have to allocate a new object. |
 
 The first rule is pinned by the last two tests of
-`tests/closures_survive_scope_exit.rs`; their failure message points here.
+`tests/cases/closures_survive_scope_exit.rs`; their failure message points here.
 
 ## Deferred compaction in accumulating loops
 

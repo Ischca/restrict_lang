@@ -93,3 +93,8 @@ tat = []
 
 [package.metadata.wasm-pack.profile.release]
 wasm-opt = ["-Oz", "--enable-mutable-globals"]
+
+[profile.dev]
+# Line tables keep file:line in panics and backtraces while cutting the size
+# of target/debug; variable-level debug info is rarely needed here.
+debug = "line-tables-only"

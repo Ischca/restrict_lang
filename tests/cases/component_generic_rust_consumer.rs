@@ -1,5 +1,3 @@
-#![cfg(not(target_arch = "wasm32"))]
-
 use restrict_lang::component::{
     compile_component_contract, ComponentCompileContractRequest, COMPONENT_ABI_PROFILE,
 };
@@ -62,7 +60,7 @@ fn explicit_generic_instances_are_real_component_exports() {
     .expect("explicit generic instances should compile through Component packaging");
     assert_eq!(
         artifact.normalized_wit,
-        include_str!("fixtures/component_generic_consumer/wit/generic-consumer.wit")
+        include_str!("../fixtures/component_generic_consumer/wit/generic-consumer.wit")
     );
 
     let engine = Engine::default();

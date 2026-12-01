@@ -1100,3 +1100,155 @@ export fun run: (n: Int32) -> Int32 = {
         1002 + 90 + 1 + 1 + 3100000,
     );
 }
+
+// ---------------------------------------------------------------------------
+// Fresh results that pass through several scopes
+// ---------------------------------------------------------------------------
+//
+// A block's `then`, `match` and nested `{ }` in tail position share the
+// block's storage and its single exit. These programs allocate garbage before
+// the value, so the exit has to move the value down, and then overwrite the
+// reclaimed storage before reading the value.
+
+const CHURN: &str = r#"
+fun churn: (n: Int32) -> Int32 = {
+    val a = [n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n]
+    val s = "churn" + (n |> display) + "-padding-padding-padding"
+    (a |> list_count) + (s |> string_length)
+}
+
+fun churn_many: (count: Int32) -> Int32 = {
+    mut val j = 0
+    mut val noise = 0
+    (j < count) while {
+        noise = noise + (j |> churn)
+        j = j + 1
+    }
+    noise
+}
+"#;
+
+#[test]
+fn a_fresh_result_from_nested_tail_scopes_survives() {
+    let source = format!(
+        r#"{CHURN}
+export fun run: (n: Int32) -> Int32 = {{
+    val hit = [0..12] first_some {{ |i|
+        val junk = "junk-junk-junk-" + (i |> display)
+        {{
+            (junk |> string_length) > 0 then {{
+                {{
+                    (i == n) then {{ ("found-" + (i |> display)) Option::Some }} else {{ Option::None }}
+                }}
+            }} else {{
+                Option::None
+            }}
+        }}
+    }}
+    val noise = 40 churn_many
+    hit match {{
+        Some (text) => {{
+            val same = text == ("found-" + (n |> display))
+            (noise > 0) && same then {{ 1 }} else {{ 0 }}
+        }}
+        None => {{ -1 }}
+    }}
+}}
+"#
+    );
+    run_cases(&source, &[(0, 1), (7, 1), (11, 1), (12, -1)]);
+}
+
+#[test]
+fn a_then_inside_a_match_inside_the_block_keeps_its_fresh_result() {
+    let source = format!(
+        r#"{CHURN}
+export fun run: (n: Int32) -> Int32 = {{
+    val words = ["aa", "bbb", "c", "dddd", "ee"]
+    val hit = words first_some {{ |word|
+        val size = (word |> string_length) Option::Some
+        size match {{
+            Some (s) => {{
+                (s == n) then {{ (word + "-" + word) Option::Some }} else {{ Option::None }}
+            }}
+            None => {{ Option::None }}
+        }}
+    }}
+    val noise = 40 churn_many
+    hit match {{
+        Some (text) => {{ (noise > 0) then {{ text |> string_length }} else {{ 0 }} }}
+        None => {{ -1 }}
+    }}
+}}
+"#
+    );
+    // "aa-aa" for n = 2 (the first two-letter word), "dddd-dddd" for n = 4.
+    run_cases(&source, &[(2, 5), (4, 9), (1, 3), (5, -1)]);
+}
+
+#[test]
+fn payload_free_variants_keep_their_meaning_in_records_lists_and_options() {
+    let source = format!(
+        r#"{CHURN}
+enum Mode {{
+    Fast
+    Slow
+    Custom(Int32)
+}}
+
+enum Phase {{ Start Done }}
+
+record Slot {{
+    label: String,
+    value: Option<Int32>,
+    mode: Mode
+}}
+
+fun slot: (i: Int32) -> Slot = {{
+    (i % 2 == 0) then {{
+        Slot {{ label: "even" + (i |> display), value: Option::None, mode: () Mode::Fast }}
+    }} else {{
+        Slot {{ label: "odd" + (i |> display), value: (i) Option::Some, mode: () Mode::Slow }}
+    }}
+}}
+
+fun score: (s: Slot) -> Int32 = {{
+    s match {{
+        Slot {{ label, value, mode }} => {{
+            val from_value = value match {{
+                Some (v) => {{ v * 100 }}
+                None => {{ 1 }}
+            }}
+            val from_mode = mode match {{
+                Mode::Fast => {{ 10 }}
+                Mode::Slow => {{ 20 }}
+                Mode::Custom(c) => {{ c }}
+            }}
+            from_value + from_mode + (label |> string_length)
+        }}
+    }}
+}}
+
+export fun run: (n: Int32) -> Int32 = {{
+    val slots = [0..n] map {{ it |> slot }}
+    val phases = [0..n] map {{ |i| (i == 0) then {{ () Phase::Done }} else {{ () Phase::Start }} }}
+    val nested: Option<Option<Int32>> = (Option::None) Option::Some
+    val none_found = [1, 3, 5] first_some {{ |x| (x == 4) then {{ (x) Option::Some }} else {{ Option::None }} }}
+    val noise = 40 churn_many
+    val total = (slots map {{ it |> score }}, 0) fold {{ |sum, value| sum + value }}
+    val inner = nested match {{
+        Some (o) => {{ o match {{ Some (v) => {{ v }} None => {{ 1000 }} }} }}
+        None => {{ 2000 }}
+    }}
+    val done = (phases map {{ (it == () Phase::Done) then {{ 1 }} else {{ 0 }} }}, 0) fold {{ |sum, v| sum + v }}
+    val same_mode = done == 1
+    val missed = none_found ?? 3000
+    (noise > 0) && same_mode then {{ total + inner + missed }} else {{ 0 }}
+}}
+"#
+    );
+    // n = 4: slots 0 and 2 score 1 + 10 + 5 ("even0"), slots 1 and 3 score
+    // 100 + 20 + 4 and 300 + 20 + 4: 16 + 124 + 16 + 324 = 480; plus 1000
+    // for the inner None and 3000 for the missed search. n = 2: 16 + 124.
+    run_cases(&source, &[(4, 4480), (2, 4140)]);
+}

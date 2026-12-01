@@ -123,6 +123,31 @@ in `tests/cases/test_scope_lifetimes.rs`, and `tests/cases/arrays_are_values.rs`
 they fail when the array promoter returns its pointer unchanged or skips the
 array's children.
 
+## Shortcuts at an exit (2026-12-02)
+
+Each shortcut follows from the invariant above. It changes how much work an
+exit does, never what survives.
+
+- **Tail scopes merge.** A `then`/`else` branch, a `match` arm, a `{ }`, or a
+  lambda body whose value is the value of the scope around it, with nothing
+  after it there, has no checkpoint and no exit of its own. The enclosing
+  scope's exit reclaims the same storage and promotes the same value once.
+  Early exits are unaffected: they reclaim to the checkpoint of the function,
+  loop, or labelled scope they leave.
+- **Old survivors skip the copy.** When the result and every root lie below the
+  scope's mark, the exit only moves the cursor back.
+- **A lone new string stays put.** When the result is a `String` at the mark
+  and nothing else was allocated after it, it is already where promotion would
+  put it.
+- **Payload-free variants are static.** `Option::None` and every payload-free
+  enum variant is one object per tag in a data segment below every arena, so
+  it is never allocated and always old.
+
+Measured with wasmi instruction counts: a `first_some` miss over 300 strings
+went from 177,563 to 15,242 (a `while` loop takes 14,914), and a `map` block
+building strings from 105,158 to 36,454. Scope exits per element in
+`first_some` went from 5 to 2.
+
 ## Dependencies on the type checker
 
 The scope-exit code relies on rules that the type checker enforces. A change

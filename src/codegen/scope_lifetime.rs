@@ -69,6 +69,22 @@
 //! invariant above. The tests that pin the rule are at the end of
 //! tests/cases/closures_survive_scope_exit.rs.
 //!
+//! # Shortcuts at an exit
+//!
+//! Each follows from the invariant above and changes only how much work an
+//! exit does, never what survives:
+//!
+//! - a `then`, `match` or `{ }` that is the value of the scope around it, with
+//!   nothing after it there, is merged into that scope and has no exit of its
+//!   own (`begin_scope_lifetime_merging`);
+//! - when every survivor (the result and the roots) lies below the mark, it
+//!   is old with everything it points to, and the exit only moves the cursor
+//!   back;
+//! - a new string that is the only thing the scope allocated is already where
+//!   promotion would put it, and the exit leaves it there;
+//! - a payload-free variant is a static object, below every arena, so it is
+//!   always old (`generate_nullary_variant`).
+//!
 //! # Deferred compaction in loops
 //!
 //! A `while` loop that has roots does not copy surviving data at every pass.
@@ -88,10 +104,50 @@ use super::*;
 
 #[derive(Clone)]
 pub(super) struct ScopeCheckpoint {
-    /// `None` for a scope whose code provably allocates nothing: it needs no
-    /// checkpoint and no exit code.
+    /// `None` for a scope whose code provably allocates nothing, and for a
+    /// scope merged into the enclosing one: it needs no checkpoint and no exit
+    /// code.
     mark: Option<String>,
     pub(super) roots: Vec<(String, Type)>,
+    /// The scope is the value of its enclosing scope, with nothing after it
+    /// there, and leaves its storage to that scope's exit (see
+    /// `begin_scope_lifetime_merging`).
+    merged: bool,
+}
+
+/// A scope that can be merged into the scope enclosing it, named by the
+/// address of its syntax node. The kind keeps a node from being taken for
+/// another one at the same address (a block that is the first field of the
+/// node around it).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum TailScope {
+    Block(usize),
+    Then(usize),
+    Match(usize),
+}
+
+impl TailScope {
+    pub(super) fn block(block: &BlockExpr) -> Self {
+        Self::Block(block as *const BlockExpr as usize)
+    }
+
+    pub(super) fn then(then: &ThenExpr) -> Self {
+        Self::Then(then as *const ThenExpr as usize)
+    }
+
+    pub(super) fn match_expr(match_expr: &MatchExpr) -> Self {
+        Self::Match(match_expr as *const MatchExpr as usize)
+    }
+
+    /// The scope that `expr` opens, if it is one that can be merged.
+    pub(super) fn of_expr(expr: &Expr) -> Option<Self> {
+        match &expr.kind {
+            ExprKind::Block(block) => Some(Self::block(block)),
+            ExprKind::Then(then) => Some(Self::then(then)),
+            ExprKind::Match(match_expr) => Some(Self::match_expr(match_expr)),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -139,6 +195,12 @@ pub(super) struct ExitScope {
 impl ScopeCheckpoint {
     pub(super) fn mark_name(&self) -> Option<&str> {
         self.mark.as_deref()
+    }
+
+    /// Whether storage the scope's code allocates is reclaimed when the scope
+    /// ends: by its own exit, or by the exit of the scope it is merged into.
+    pub(super) fn reclaims(&self) -> bool {
+        self.mark.is_some() || self.merged
     }
 }
 
@@ -571,6 +633,58 @@ impl WasmCodeGen {
         self.begin_scope_lifetime_if(true)
     }
 
+    /// Starts the lifetime of the scope of `node`, merged into the enclosing
+    /// scope when that scope allowed it with `allow_tail_merge`.
+    ///
+    /// A merged scope takes no checkpoint and emits no exit code: its value is
+    /// the value of the enclosing scope, and nothing runs there after it, so
+    /// the enclosing scope's exit reclaims the same storage and promotes the
+    /// same value, one exit instead of two. Its roots are not lost: a root of
+    /// the merged scope that is not a root of the enclosing one is a `mut val`
+    /// declared in the enclosing scope, which ends with it. Early exits are
+    /// unaffected, because they reclaim to the checkpoint of the function,
+    /// loop or labelled scope they leave, and a labelled scope that is merged
+    /// has its value promoted by the enclosing exit like any other value.
+    pub(super) fn begin_scope_lifetime_merging(
+        &mut self,
+        node: TailScope,
+        may_allocate: bool,
+    ) -> ScopeCheckpoint {
+        if self.tail_scopes.remove(&node) && may_allocate {
+            return ScopeCheckpoint {
+                mark: None,
+                roots: Vec::new(),
+                merged: true,
+            };
+        }
+        self.begin_scope_lifetime_if(may_allocate)
+    }
+
+    /// Lets the scopes `nodes`, which must each be the value of the scope
+    /// `enclosing` with nothing after them in it, merge into it while
+    /// `generate` runs. Only a scope whose storage is reclaimed can take
+    /// others in: a merged scope in a scope that reclaims nothing would leave
+    /// its storage to an exit further out, possibly after many loop passes.
+    pub(super) fn allow_tail_merge<T>(
+        &mut self,
+        enclosing: &ScopeCheckpoint,
+        nodes: impl IntoIterator<Item = TailScope>,
+        generate: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        if !enclosing.reclaims() {
+            return generate(self);
+        }
+        let added: Vec<TailScope> = nodes
+            .into_iter()
+            .filter(|node| self.tail_scopes.insert(*node))
+            .collect();
+        let result = generate(self);
+        for node in added {
+            self.tail_scopes.remove(&node);
+        }
+        result
+    }
+
     /// Starts a scope's lifetime. With `may_allocate` false the scope's code
     /// is known to allocate nothing, so no checkpoint is taken.
     pub(super) fn begin_scope_lifetime_if(&mut self, may_allocate: bool) -> ScopeCheckpoint {
@@ -578,6 +692,7 @@ impl WasmCodeGen {
             return ScopeCheckpoint {
                 mark: None,
                 roots: Vec::new(),
+                merged: false,
             };
         }
         let mark = self.scope_local(WasmType::I32);
@@ -618,6 +733,7 @@ impl WasmCodeGen {
         ScopeCheckpoint {
             mark: Some(mark),
             roots,
+            merged: false,
         }
     }
 
@@ -647,15 +763,7 @@ impl WasmCodeGen {
             // Nothing that survives can point into the scope's storage, so
             // dropping it is just moving the cursor back. The result, if any,
             // stays on the Wasm stack untouched.
-            if self.instrument_memory {
-                self.output.push_str(&format!(
-                    "    local.get ${mark}\n    call $__restrict_scope$release\n"
-                ));
-            } else {
-                self.output.push_str(&format!(
-                    "    global.get $current_arena\n    local.get ${mark}\n    i32.store offset=4\n"
-                ));
-            }
+            self.emit_cursor_reset(mark);
             return Ok(());
         }
         let result_local = if let Some(ty) = result {
@@ -665,6 +773,50 @@ impl WasmCodeGen {
         } else {
             None
         };
+        // A survivor below the mark is older than the scope, and so is
+        // everything it points to. When every survivor is old, nothing the
+        // scope allocated is reachable and the exit only moves the cursor
+        // back.
+        let survivors = result_helper
+            .as_ref()
+            .and(result_local.as_ref())
+            .into_iter()
+            .chain(root_helpers.iter().map(|(local, _)| local));
+        let mut all_old = String::new();
+        for (index, local) in survivors.enumerate() {
+            all_old.push_str(&format!(
+                "    local.get ${local}\n    local.get ${mark}\n    i32.lt_u\n"
+            ));
+            if index > 0 {
+                all_old.push_str("    i32.and\n");
+            }
+        }
+        self.output.push_str(&all_old);
+        self.output.push_str("    (if\n      (then\n");
+        self.emit_cursor_reset(mark);
+        self.output.push_str("      )\n      (else\n");
+        // A new string that is the only thing the scope allocated already
+        // lies at the mark with nothing after it, which is where promotion
+        // would put it: the exit leaves the cursor where it is.
+        let only_string = match (result, &result_local) {
+            (Some(Type::Named(name)), Some(local))
+                if name == "String" && root_helpers.is_empty() =>
+            {
+                Some(local.clone())
+            }
+            _ => None,
+        };
+        if let Some(local) = &only_string {
+            self.output.push_str(&format!(
+                "    local.get ${local}\n    local.get ${mark}\n    i32.eq\n    global.get $current_arena\n    i32.load offset=4\n    local.get ${mark}\n    local.get ${local}\n    i32.load\n    i32.const 7\n    i32.add\n    i32.const -4\n    i32.and\n    i32.add\n    i32.eq\n    i32.and\n    (if\n      (then\n"
+            ));
+            if self.instrument_memory {
+                self.output.push_str(
+                    "    global.get $current_arena\n    i32.load offset=4\n    call $__restrict_scope$release\n",
+                );
+            }
+            self.output.push_str("      )\n      (else\n");
+        }
         self.output.push_str(&format!(
             "    local.get ${mark}\n    call $__restrict_scope$prepare\n"
         ));
@@ -678,7 +830,11 @@ impl WasmCodeGen {
                 "    local.get ${local}\n    call ${helper}\n    local.set ${local}\n"
             ));
         }
-        self.output.push_str("    call $__restrict_scope$finish\n");
+        self.output
+            .push_str("    call $__restrict_scope$finish\n      )\n    )\n");
+        if only_string.is_some() {
+            self.output.push_str("      )\n    )\n");
+        }
         if let Some(local) = result_local {
             self.output.push_str(&format!("    local.get ${local}\n"));
         }

@@ -404,6 +404,14 @@ pub struct WasmCodeGen {
     string_offsets: HashMap<String, u32>,
     /// Next available memory offset for allocation
     next_mem_offset: u32,
+    /// Static data that holds one payload-free variant object per tag: the
+    /// address of tag 0 and the number of tags. A payload-free variant is
+    /// never allocated: it lies below every arena, so scope exits return it
+    /// as it is.
+    nullary_variants: Option<(u32, u32)>,
+    /// Whether generated code uses `nullary_variants`, so that the module
+    /// needs their data.
+    nullary_variants_used: bool,
     /// Current function being generated
     current_function: Option<String>,
     /// Finalized checker expression types for the program being generated,
@@ -472,6 +480,9 @@ pub struct WasmCodeGen {
     scope_local_declarations: String,
     scope_frame_base: usize,
     scope_promoters: HashMap<String, String>,
+    /// Scopes allowed to merge into the scope enclosing them (see
+    /// `allow_tail_merge`).
+    tail_scopes: HashSet<scope_lifetime::TailScope>,
     scope_helper_code: String,
     scope_closures: Vec<(usize, Vec<Type>)>,
     /// Scopes that `return`, `break`, and `continue` leave early. Each entry
@@ -626,6 +637,8 @@ impl WasmCodeGen {
             strings: Vec::new(),
             string_offsets: HashMap::new(),
             next_mem_offset: 1024, // Start at 1024 to leave room for other data
+            nullary_variants: None,
+            nullary_variants_used: false,
             current_function: None,
             checked_expr_types: None,
             scalar_fact_nodes: HashSet::new(),
@@ -656,6 +669,7 @@ impl WasmCodeGen {
             scope_local_declarations: String::new(),
             scope_frame_base: 0,
             scope_promoters: HashMap::new(),
+            tail_scopes: HashSet::new(),
             scope_helper_code: String::new(),
             scope_closures: Vec::new(),
             exit_scopes: Vec::new(),
@@ -925,6 +939,7 @@ impl WasmCodeGen {
         // Collect string constants first
         self.collect_strings(program)?;
         self.collect_display_runtime_strings()?;
+        self.reserve_nullary_variants(program)?;
         self.place_arena_region_after_static_data()?;
 
         // Generate string data section
@@ -1155,6 +1170,19 @@ impl WasmCodeGen {
         // Restrict function with its declared ABI.
         if self.component_internal_exports.is_none() && self.should_generate_start_wrapper() {
             self.generate_start_wrapper()?;
+        }
+
+        if let Some((base, count)) = self.nullary_variants.filter(|_| self.nullary_variants_used) {
+            self.output
+                .push_str("\n  ;; Payload-free variant objects, one per tag\n");
+            self.output
+                .push_str(&format!("  (data (i32.const {base}) \""));
+            for tag in 0..count {
+                for byte in tag.to_le_bytes() {
+                    self.output.push_str(&format!("\\{byte:02x}"));
+                }
+            }
+            self.output.push_str("\")\n");
         }
 
         self.output.push_str(")\n");
@@ -11549,7 +11577,10 @@ impl WasmCodeGen {
     ) -> Result<(), CodeGenError> {
         let function_exit = self.pending_function_exit.take();
         let registered_exit = function_exit.is_some();
-        let scope = self.begin_scope_lifetime_if(self.block_may_allocate(block));
+        let scope = self.begin_scope_lifetime_merging(
+            scope_lifetime::TailScope::block(block),
+            self.block_may_allocate(block),
+        );
         if let Some(result) = function_exit {
             self.exit_scopes.push(scope_lifetime::ExitScope {
                 kind: scope_lifetime::ExitKind::Function,
@@ -11566,7 +11597,17 @@ impl WasmCodeGen {
             .cloned()
             .or_else(|| self.infer_block_source_type(block));
         self.push_scope();
-        let emitted = self.generate_block_contents(block, as_expression, expected_source);
+        let tail = block
+            .expr
+            .as_deref()
+            .or_else(|| match block.statements.last() {
+                Some(Stmt::Expr(expr)) => Some(expr),
+                _ => None,
+            })
+            .and_then(scope_lifetime::TailScope::of_expr);
+        let emitted = self.allow_tail_merge(&scope, tail, |this| {
+            this.generate_block_contents(block, as_expression, expected_source)
+        });
         if registered_exit {
             self.exit_scopes.pop();
         }
@@ -14144,8 +14185,11 @@ impl WasmCodeGen {
             wasm_label: None,
             label_used: false,
         });
-        let mut body_result =
-            self.generate_expr_with_expected_source(&lambda.body, &abi.source_result);
+        let mut body_result = self.allow_tail_merge(
+            &lifetime,
+            scope_lifetime::TailScope::of_expr(&lambda.body),
+            |this| this.generate_expr_with_expected_source(&lambda.body, &abi.source_result),
+        );
         self.exit_scopes = outer_exit_scopes;
         if body_result.is_ok()
             && Self::is_unit_source_type(&abi.source_result)
@@ -15089,16 +15133,55 @@ impl WasmCodeGen {
         Ok(())
     }
 
+    /// Reserves the static objects of `nullary_variants`: one per tag that any
+    /// enum of the program, `Option` or `Result` can have.
+    fn reserve_nullary_variants(&mut self, program: &Program) -> Result<(), CodeGenError> {
+        let count = program
+            .declarations
+            .iter()
+            .filter_map(|decl| match Self::decl_codegen_item(decl) {
+                TopDecl::Enum(enum_decl) => Some(enum_decl.variants.len()),
+                _ => None,
+            })
+            .fold(2, usize::max);
+        let count = u32::try_from(count).map_err(|_| {
+            CodeGenError::UnsupportedFeature("an enum has too many variants".to_string())
+        })?;
+        let base = self.next_mem_offset;
+        self.next_mem_offset = count
+            .checked_mul(4)
+            .and_then(|bytes| base.checked_add(bytes))
+            .ok_or_else(|| {
+                CodeGenError::UnsupportedFeature(
+                    "static data exceeds the WebAssembly linear-memory address space".to_string(),
+                )
+            })?;
+        self.nullary_variants = Some((base, count));
+        self.nullary_variants_used = false;
+        Ok(())
+    }
+
+    /// A payload-free variant is the static object of its tag (see
+    /// `nullary_variants`). Nothing writes a variant after it is built, so
+    /// every use can share it.
     fn generate_nullary_variant(&mut self, label: &str, tag: i32) -> Result<(), CodeGenError> {
-        self.output.push_str(&format!("    ;; {} literal\n", label));
-        self.output.push_str("    i32.const 4\n");
-        self.output.push_str("    call $allocate\n");
-        self.output.push_str("    local.set $match_tmp\n");
-        self.output.push_str("    local.get $match_tmp\n");
-        self.output
-            .push_str(&format!("    i32.const {} ;; {} tag\n", tag, label));
-        self.output.push_str("    i32.store\n");
-        self.output.push_str("    local.get $match_tmp\n");
+        let address = self
+            .nullary_variants
+            .and_then(|(base, count)| {
+                u32::try_from(tag)
+                    .ok()
+                    .filter(|tag| *tag < count)
+                    .map(|tag| base + tag * 4)
+            })
+            .ok_or_else(|| {
+                CodeGenError::InvalidCheckedIr(format!(
+                    "no static object was reserved for variant {label} (tag {tag})"
+                ))
+            })?;
+        self.nullary_variants_used = true;
+        self.output.push_str(&format!(
+            "    ;; {label} literal (static, tag {tag})\n    i32.const {address}\n"
+        ));
         Ok(())
     }
 
@@ -17810,7 +17893,7 @@ impl WasmCodeGen {
         self.generate_variant_from_stack("Some", 1, result_ty)?;
         self.output.push_str("      )\n");
         self.output.push_str("      (else\n");
-        self.generate_none_value_with_temp("option_value_tmp");
+        self.generate_nullary_variant("None", 0)?;
         self.output.push_str("      )\n");
         self.output.push_str("    )\n");
 
@@ -17963,7 +18046,7 @@ impl WasmCodeGen {
         self.output.push_str("            local.get $match_tmp\n");
         self.output.push_str("          )\n");
         self.output.push_str("          (else\n");
-        self.generate_none_value_with_temp("option_value_tmp");
+        self.generate_nullary_variant("None", 0)?;
         self.output.push_str("          )\n");
         self.output.push_str("        )\n");
         self.output.push_str("      )\n");
@@ -18434,7 +18517,7 @@ impl WasmCodeGen {
         self.output.push_str("          )\n");
         self.output.push_str("        )\n");
         self.output.push_str("      )\n");
-        self.generate_none_value_with_temp("option_value_tmp");
+        self.generate_nullary_variant("None", 0)?;
         self.output.push_str("    )\n");
 
         Ok(())
@@ -18490,18 +18573,6 @@ impl WasmCodeGen {
             context,
             self.wasm_type_str(ty)
         )))
-    }
-
-    fn generate_none_value_with_temp(&mut self, temp_local: &str) {
-        self.output.push_str("        ;; None literal\n");
-        self.output.push_str("        i32.const 8\n");
-        self.output.push_str("        call $allocate\n");
-        self.output
-            .push_str(&format!("        local.tee ${}\n", temp_local));
-        self.output.push_str("        i32.const 0\n");
-        self.output.push_str("        i32.store\n");
-        self.output
-            .push_str(&format!("        local.get ${}\n", temp_local));
     }
 
     fn store_iter_out_header(&mut self, len_local: &str) -> Result<(), CodeGenError> {
@@ -23392,7 +23463,10 @@ impl WasmCodeGen {
         match_expr: &MatchExpr,
         expected_source: Option<&Type>,
     ) -> Result<(), CodeGenError> {
-        let lifetime = self.begin_scope_lifetime_if(self.match_may_allocate(match_expr));
+        let lifetime = self.begin_scope_lifetime_merging(
+            scope_lifetime::TailScope::match_expr(match_expr),
+            self.match_may_allocate(match_expr),
+        );
         let result = expected_source
             .cloned()
             .or_else(|| self.infer_match_source_type_with_bindings(match_expr, &HashMap::new()))
@@ -23424,8 +23498,13 @@ impl WasmCodeGen {
                 result.clone(),
             );
         }
-        let contents =
-            self.generate_match_contents_with_expected_source(expr_id, match_expr, expected_source);
+        let arms = match_expr
+            .arms
+            .iter()
+            .map(|arm| scope_lifetime::TailScope::block(&arm.body));
+        let contents = self.allow_tail_merge(&lifetime, arms, |this| {
+            this.generate_match_contents_with_expected_source(expr_id, match_expr, expected_source)
+        });
         if labelled {
             // The branch target ends before the match's own scope exit below.
             let wrapped = self.pop_labelled_exit_scope(block_start, labelled_wasm_ty);
@@ -24157,11 +24236,20 @@ impl WasmCodeGen {
         then: &ThenExpr,
         expected_source: Option<&Type>,
     ) -> Result<(), CodeGenError> {
-        let lifetime = self.begin_scope_lifetime_if(self.then_may_allocate(then));
+        let lifetime = self.begin_scope_lifetime_merging(
+            scope_lifetime::TailScope::then(then),
+            self.then_may_allocate(then),
+        );
         let result = expected_source
             .cloned()
             .or_else(|| self.infer_then_source_type(then));
-        self.generate_then_contents_with_expected_source(then, expected_source)?;
+        let branches = std::iter::once(&then.then_block)
+            .chain(then.else_ifs.iter().map(|(_, block)| block))
+            .chain(then.else_block.iter())
+            .map(scope_lifetime::TailScope::block);
+        self.allow_tail_merge(&lifetime, branches, |this| {
+            this.generate_then_contents_with_expected_source(then, expected_source)
+        })?;
         match result {
             Some(result) => self.end_scope_lifetime(&lifetime, Some(&result)),
             // Nothing runs after a conditional whose branches all leave early.

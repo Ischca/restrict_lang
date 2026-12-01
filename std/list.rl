@@ -38,21 +38,7 @@ pub fun list_all: <T>(items: List<T>, pred: T -> Boolean) -> Boolean = {
 }
 
 pub fun list_find: <T>(items: List<T>, pred: T -> Boolean) -> Option<T> = {
-    val len = items.length
-    mut val i = 0
-    mut val found = false
-    mut val hit: Option<T> = Option::None
-    (i < len) && (found |> not) while {
-        items[i] { |item|
-            (item |> pred) then {
-                hit = item Option::Some
-                found = true
-            } else {
-                i = i + 1
-            }
-        }
-    }
-    hit
+    items first_some { (it |> pred) then { (it) Option::Some } else { Option::None } }
 }
 
 pub fun list_take: <T>(items: List<T>, count: Int32) -> List<T> = {

@@ -705,8 +705,17 @@ grew from 34,595 to 46,243 bytes. The cost is not in `first_some`'s loop
 (about 15 instructions per element). The block returns a newly allocated
 `Option`, even `None`, and every scope it passes through on the way out (the
 block, the `then`/`else` branch) promotes it. Any block that returns a fresh
-heap value pays this. The rewrite is kept outside the repository until that
-cost is reduced.
+heap value pays this.
+
+That cost was reduced on 2026-12-02 (`docs/SCOPE_LIFETIME_IMPLEMENTATION.md`,
+"Shortcuts at an exit"): a miss in a 300-element list now costs 15,242
+instructions against 14,914 for the `while` loop. The library was then
+rewritten where `first_some` is within 1.5 times the `while` loop in every
+case measured: `list_find`, and the put and remove functions of both maps.
+`list_any`, `list_all`, and the contains and get functions of the maps keep
+their `while` loops. They scan as fast with `first_some`, but a hit on the
+first element costs 150 to 190 more instructions (the closure, the range, and
+one promoting exit), which is 1.7 to 3.4 times the loop for that case.
 
 ## 8. Order of work
 

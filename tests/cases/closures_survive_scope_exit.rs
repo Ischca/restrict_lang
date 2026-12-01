@@ -400,6 +400,128 @@ export fun run: (n: Int32) -> Int32 = {
     run_everywhere(source, 30, 90);
 }
 
+// ---------------------------------------------------------------------------
+// Fresh values through merged tail scopes
+// ---------------------------------------------------------------------------
+//
+// A `then`, `match` or `{ }` that is the value of the scope around it has no
+// exit of its own: that scope's exit reclaims its storage and promotes the
+// value. These programs allocate garbage before each value, so the exit has
+// to move it, then overwrite the reclaimed storage before reading it.
+
+#[test]
+fn map_blocks_return_fresh_strings_from_nested_tail_scopes() {
+    let source = format!(
+        r#"{CHURN}
+export fun run: (n: Int32) -> Int32 = {{
+    val texts = [0..n] map {{ |i|
+        val junk = "junk-junk-junk-" + (i |> display)
+        {{
+            (junk |> string_length) > 100 then {{
+                "never"
+            }} else {{
+                (i % 2 == 0) then {{ {{ "even" + (i |> display) }} }} else {{ "odd" + (i |> display) }}
+            }}
+        }}
+    }}
+    val noise = 200 churn_many
+    val expected = [0..n] map {{ |i| (i % 2 == 0) then {{ "even" + (i |> display) }} else {{ "odd" + (i |> display) }} }}
+    val same = ([0..n] map {{ |i| (texts[i] == expected[i]) then {{ 1 }} else {{ 0 }} }}, 0) fold {{ |sum, v| sum + v }}
+    (noise > 0) then {{ same }} else {{ -1 }}
+}}
+"#
+    );
+    run_everywhere(&source, 12, 12);
+}
+
+#[test]
+fn a_lone_string_followed_by_garbage_is_still_compacted() {
+    // Each block's result is the first thing it allocates, and garbage
+    // follows it. Keeping the garbage with the result would need about three
+    // times the live data, which does not fit in the 1024-byte arena.
+    let source = r#"
+export fun run: (n: Int32) -> Int32 = {
+    val texts = [0..n] map { |k|
+        val text = k |> display
+        val pad = "padding-padding-padding-" + (k |> display)
+        (pad |> string_length) > 0 then { text } else { "" }
+    }
+    (texts map { it |> string_length }, 0) fold { |sum, v| sum + v }
+}
+"#;
+    // 0..9 have one digit, 10..39 two: 10 + 60.
+    run_everywhere(source, 40, 70);
+}
+
+#[test]
+fn early_exits_from_merged_scopes_keep_their_values() {
+    let source = format!(
+        r#"{CHURN}
+fun pick: (n: Int32) -> String = {{
+    val junk = "junk-junk-junk-" + (n |> display)
+    val key = (n % 3) Option::Some
+    key match {{
+        Some (r) => {{
+            (r == 0) then {{
+                return "zero-" + (n |> display)
+            }} else {{
+                (r == 1) then {{ "one-" + ((junk |> string_length) |> display) }} else {{ "two" }}
+            }}
+        }}
+        None => {{ "none" }}
+    }}
+}}
+
+fun labelled: (n: Int32) -> String = {{
+    val key = (n) Option::Some
+    key match {{
+        Some (v) => {{
+            val junk = "junk-junk-junk-" + (v |> display)
+            (v > 5) then {{
+                return@match "big-" + (v |> display)
+            }} else {{
+                "small-" + ((junk |> string_length) |> display)
+            }}
+        }}
+        None => {{ "none" }}
+    }}
+}}
+
+fun last_long: (n: Int32) -> String = {{
+    mut val best = "none"
+    mut val i = 0
+    (i < n) while {{
+        val text = "item-" + (i |> display)
+        val long = i >= 10
+        i = i + 1
+        long then {{
+            best = text + "!"
+            (i > 12) then {{ break }} else {{ continue }}
+        }} else {{
+            best = "short"
+        }}
+    }}
+    best
+}}
+
+export fun run: (n: Int32) -> Int32 = {{
+    val a = n pick
+    val b = (n + 1) pick
+    val c = (n + 2) pick
+    val d = n labelled
+    val e = (n - 4) labelled
+    val f = 20 last_long
+    val g = n last_long
+    val noise = 200 churn_many
+    val ok = (a == "zero-6") && (b == "one-16") && (c == "two") && (d == "big-6")
+        && (e == "small-16") && (f == "item-12!") && (g == "short")
+    (noise > 0) && ok then {{ 1 }} else {{ 0 }}
+}}
+"#
+    );
+    run_everywhere(&source, 6, 1);
+}
+
 /// Shown when a test below fails: the scope-exit code depends on this rule.
 const CAPTURED_ASSIGNMENT_DEPENDENCY: &str =
     "The checker now accepts assignment to a captured `mut val`. \

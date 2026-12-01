@@ -81,29 +81,26 @@ pub fun smap_put: <V>(m: StringMap<V>, key: String, value: V) -> StringMap<V> = 
         StringMap { keys, values } => {
             key { |target|
                 val len = keys |> list_length
-                mut val i = 0
-                mut val found_idx = -1
-                (i < len) && (found_idx < 0) while {
-                    (keys[i] == target) then {
-                        found_idx = i
-                    } else {
-                        i = i + 1
-                    }
+                val found = [0..len] first_some { |i|
+                    (keys[i] == target) then { (i) Option::Some } else { Option::None }
                 }
-                found_idx < 0 then {
-                    StringMap {
-                        keys: (keys, target) list_append,
-                        values: (values, value) list_append
-                    }
-                } else {
-                    StringMap {
-                        keys: keys,
-                        values: [0..len] map {
-                            (it == found_idx) then {
-                                value
-                            } else {
-                                values[it]
+                found match {
+                    Some (found_idx) => {
+                        StringMap {
+                            keys: keys,
+                            values: [0..len] map {
+                                (it == found_idx) then {
+                                    value
+                                } else {
+                                    values[it]
+                                }
                             }
+                        }
+                    }
+                    None => {
+                        StringMap {
+                            keys: (keys, target) list_append,
+                            values: (values, value) list_append
                         }
                     }
                 }
@@ -116,24 +113,21 @@ pub fun smap_remove: <V>(m: StringMap<V>, key: String) -> StringMap<V> = {
     m match {
         StringMap { keys, values } => {
             val len = keys |> list_length
-            mut val i = 0
-            mut val found_idx = -1
-            (i < len) && (found_idx < 0) while {
-                (keys[i] == key) then {
-                    found_idx = i
-                } else {
-                    i = i + 1
-                }
+            val found = [0..len] first_some { |i|
+                (keys[i] == key) then { (i) Option::Some } else { Option::None }
             }
-            found_idx < 0 then {
-                StringMap {
-                    keys: keys,
-                    values: values
+            found match {
+                Some (found_idx) => {
+                    StringMap {
+                        keys: [0..len] filter { it != found_idx } map { keys[it] },
+                        values: [0..len] filter { it != found_idx } map { values[it] }
+                    }
                 }
-            } else {
-                StringMap {
-                    keys: [0..len] filter { it != found_idx } map { keys[it] },
-                    values: [0..len] filter { it != found_idx } map { values[it] }
+                None => {
+                    StringMap {
+                        keys: keys,
+                        values: values
+                    }
                 }
             }
         }
@@ -206,29 +200,26 @@ pub fun imap_put: <V>(m: IntMap<V>, key: Int32, value: V) -> IntMap<V> = {
     m match {
         IntMap { keys, values } => {
             val len = keys |> list_length
-            mut val i = 0
-            mut val found_idx = -1
-            (i < len) && (found_idx < 0) while {
-                (keys[i] == key) then {
-                    found_idx = i
-                } else {
-                    i = i + 1
-                }
+            val found = [0..len] first_some { |i|
+                (keys[i] == key) then { (i) Option::Some } else { Option::None }
             }
-            found_idx < 0 then {
-                IntMap {
-                    keys: (keys, key) list_append,
-                    values: (values, value) list_append
-                }
-            } else {
-                IntMap {
-                    keys: keys,
-                    values: [0..len] map {
-                        (it == found_idx) then {
-                            value
-                        } else {
-                            values[it]
+            found match {
+                Some (found_idx) => {
+                    IntMap {
+                        keys: keys,
+                        values: [0..len] map {
+                            (it == found_idx) then {
+                                value
+                            } else {
+                                values[it]
+                            }
                         }
+                    }
+                }
+                None => {
+                    IntMap {
+                        keys: (keys, key) list_append,
+                        values: (values, value) list_append
                     }
                 }
             }
@@ -240,24 +231,21 @@ pub fun imap_remove: <V>(m: IntMap<V>, key: Int32) -> IntMap<V> = {
     m match {
         IntMap { keys, values } => {
             val len = keys |> list_length
-            mut val i = 0
-            mut val found_idx = -1
-            (i < len) && (found_idx < 0) while {
-                (keys[i] == key) then {
-                    found_idx = i
-                } else {
-                    i = i + 1
-                }
+            val found = [0..len] first_some { |i|
+                (keys[i] == key) then { (i) Option::Some } else { Option::None }
             }
-            found_idx < 0 then {
-                IntMap {
-                    keys: keys,
-                    values: values
+            found match {
+                Some (found_idx) => {
+                    IntMap {
+                        keys: [0..len] filter { it != found_idx } map { keys[it] },
+                        values: [0..len] filter { it != found_idx } map { values[it] }
+                    }
                 }
-            } else {
-                IntMap {
-                    keys: [0..len] filter { it != found_idx } map { keys[it] },
-                    values: [0..len] filter { it != found_idx } map { values[it] }
+                None => {
+                    IntMap {
+                        keys: keys,
+                        values: values
+                    }
                 }
             }
         }
